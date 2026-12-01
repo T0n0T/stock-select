@@ -303,6 +303,94 @@ uv run stock-select-ml model rollback <archive-version> --method "$METHOD"
 
 Optuna baseline 保留全部适用因子，最多 12 组、连续 4 组不改善停止；消融固定最佳模型参数，比较训练窗口时固定相同的 OOF 日期，记录实际训练日期数和被剔除的跨期标签。末段留出结果只用于最终检验，不能重排 trial；已观察过的留出区间应明确标记为探索性检验。汇报基线、最佳 trial 的 OOF 和留出净收益/回撤，以及各自的标签指标。该路径已导出最终模型和留出信号 CSV，无需再执行会重训的通用 `score export-lgbm`。promote dry-run 通过只表示结构合法，收益不达标则明确建议不发布。
 
+## 收益校准与 open-only 研究回测
+
+收益模型输出的是连续分数，不能直接把分数当作生产仓位或开仓概率。需要把分数转换为 `discard`（丢弃）、`observe`（观察）和 `open`（开仓）时，使用同一套 AKQuant 退出状态机产生的实际 `exit_net_return` 做动作校准，并把校准和回测分开记录。
+
+### 校准数据和动作标签
+
+校准输入至少包含 `date`、`code`、`model_score`、每日横截面排名、`env` 和 `exit_net_return`。按日期在全部已评分候选上计算排名；没有有限实际退出收益的候选可以保留在排名分母中，但必须从阈值拟合样本中排除。只允许使用：
+
+- `exit_label_status=closed` 且 `exit_date` 已早于当前训练折或校准截止日的样本；
+- 与目标回测相同的退出规则、行情截止日和手续费配置；
+- 不重复利用尚未成熟的右删失标签，也不把缺失收益回填为 0。
+
+在每个交易日的成熟候选横截面内，对 `exit_net_return` 做四分位标记，并映射为三类动作：
+
+| 退出收益分位 | 动作 | 代码值 |
+|---|---|---|
+| 第 0 分位 | 丢弃 | `discard` |
+| 第 1、2 分位 | 观察 | `observe` |
+| 第 3 分位 | 开仓 | `open` |
+
+分位数只是默认口径；如果用户指定了绝对收益阈值或业务分层，必须在产物中记录实际边界，不能把自定义阈值伪装成四分位标签。
+
+### 阈值拟合
+
+在模型分数上搜索两个单调阈值：
+
+```text
+score < discard_below_score             -> discard
+discard_below_score <= score < open_min_score -> observe
+score >= open_min_score                 -> open
+```
+
+搜索时要求 `discard_below_score <= open_min_score`，并且三类预测动作都不能为空。默认优化三分类 `macro-F1`，以准确率作为次级排序；若动作门控还要求每日 `TopN` 和市场环境，则只有 `rank <= TopN` 且 `env ∈ {weak, neutral, strong}` 的候选才有资格被判为 `open`，其余候选最多判为 `observe`。校准产物至少记录：
+
+```text
+model_id
+label_column=exit_net_return
+exit_policy_path/hash
+calibration_start_date / calibration_end_date
+mature_label_filter
+return_quantile_boundaries
+top_n
+thresholds.discard_below_score
+thresholds.open_min_score
+objective
+action_counts / label_counts / confusion_matrix
+fit_date_range / evaluation_date_range
+same_oof_used_for_fit_and_evaluation
+```
+
+阈值应在每个训练折的可用成熟训练标签上拟合，再固定应用到该折验证日，或在开发 OOF 上拟合后固定应用到未参与拟合的留出期。若为了诊断而在同一批 OOF 上拟合并评估，报告必须明确写出 `same_oof_used_for_fit_and_evaluation=true`，结果只能作为研究性分析，不得作为无偏验证、生产开仓阈值或发布依据。
+
+### 只放行 `open` 的研究性回测
+
+完成动作校准后，再基于固定阈值生成一份 gated signal：只保留预测动作为 `open` 的候选，`observe` 和 `discard` 一律不进组合；每日 `open` 候选少于 `TopN` 时不使用观察票补足。gated 回测必须复用未门控基线的：
+
+- 候选日期、模型分数和每日排序；
+- `TopN`、资金配置、次日开盘买入和 T+1；
+- 手续费、滑点近似和 AKQuant 退出状态机；
+- 行情估值截止日和未成熟持仓处理。
+
+同时输出未门控基线与 gated 结果的组合净收益、最大回撤、已平仓/成交笔数、期末持仓、动作数量和每笔退出收益统计。推荐产物布局为：
+
+```text
+diagnostics/ml/<method>/<run-id>/calibration/<model>.json
+diagnostics/ml/<method>/<run-id>/backtests/<model>.json
+diagnostics/ml/<method>/<run-id>/backtests/gated_<model>.json
+```
+
+gated 结果的用途是检查动作门控是否改变组合风险和交易密度，不能因同一 OOF 上的校准结果较好就自动替换全票模型或发布。训练汇报中应单列：
+
+```text
+action_calibration:
+  thresholds
+  label_counts / action_counts
+  macro_f1 / accuracy
+  fit_date_range / evaluation_date_range
+  same_oof_used_for_fit_and_evaluation
+gated_open_only_backtest:
+  portfolio_return
+  max_drawdown
+  closed_trade_count
+  open_position_count
+  open_candidate_count
+  comparison_to_ungated_baseline
+  research_only: true
+```
+
 ## 训练完成汇报
 
 规则退出的连续收益对照追加 `--learning-task return-regression`；LightGBM 使用 `exit_net_return` 有符号浮点标签，搜索 L2/L1 损失，最终仍按 AKQuant 开发区间 OOF 组合净收益选择。报告应比较同参数排序/L2/L1 控制组与受限调参候选，并固定特征、窗口和 OOF 日期。收益分数需检查偏差、误差和分组实得收益，未校准前不进入仓位决策。已观察的留出区间只标记探索性检验，不据此重排候选。

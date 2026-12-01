@@ -128,7 +128,20 @@ uv run stock-select-ml model archives --method "$METHOD"
 
 ## 验证
 
-连续收益对照使用 `--learning-task return-regression`，同时要求 `--objective akquant --exit-policy <JSON>`。目标为 `exit_net_return`，保留负数和小数，Optuna 搜索 L2/L1 损失。对照时固定此前选定的特征、训练窗口、OOF 日期和交易策略；不得用最终模型的类别水平回填早期训练折。分数单位为收益百分点，未经检验不视为可靠预期收益，不据此自动设置开仓阈值。导出候选后只做 promote dry-run，完整汇报见 reference。
+连续收益对照使用 `--learning-task return-regression`，同时要求 `--objective akquant --exit-policy <JSON>`。目标为 `exit_net_return`，保留负数和小数，Optuna 搜索 L2/L1 损失。对照时固定此前选定的特征、训练窗口、OOF 日期和交易策略；不得用最终模型的类别水平回填早期训练折。分数单位为收益百分点，未经独立收益校准不视为可靠预期收益，也不据此自动设置开仓阈值。导出候选后只做 promote dry-run，完整汇报见 reference。
+
+### 收益校准与动作门控
+
+当用户要求把模型分数用于开仓决策，或要求使用 AKQuant 退出收益做校准时，在模型比较之后增加以下步骤：
+
+1. 用与回测完全相同的 `--exit-policy` 生成 `exit_net_return`。只使用已经实际退出且标签完整的样本；右删失、不可交易和没有入场日的样本不参与阈值拟合，不能把它们填成零收益。
+2. 在每日候选内按实际退出净收益分位生成三类动作标签：最低分位为 `discard`（丢弃），中间分位为 `observe`（观察），最高分位为 `open`（开仓）。分位边界、退出规则、手续费、样本日期和成熟标签过滤条件都写入校准产物。
+3. 用 OOF 模型分数搜索两个分数阈值：`discard_below_score` 和 `open_min_score`，保持 `discard <= observe <= open`，并保留三类动作。默认以三分类 macro-F1 为主目标、准确率为次目标；`open` 还必须满足既定的每日排名和环境条件（例如 `Top3` 与有效市场环境）。
+4. 阈值只能在开发 OOF 或训练折内拟合，然后固定应用到独立留出期。若阈值拟合和效果评估使用同一 OOF 区间，必须标记为“研究性校准”，不能当作无偏泛化结果，也不能据此自动发布或设置生产阈值。
+5. 固定阈值后再做一次“只放行 `open` 票”的研究性回测：`observe` 和 `discard` 票都不进入组合，交易数量不足 `TopN` 时不使用观察票补位；资金比例、次日开盘、T+1、手续费和 AKQuant 退出状态机必须与基线相同。报告组合净收益、最大回撤、成交/平仓笔数、期末持仓和动作数量，并与未门控的全票基线并列。
+6. 校准不修改模型文件和训练标签。校准阈值、动作混淆矩阵、拟合/评估日期、是否复用 OOF、只放行 `open` 的回测结果均保存到 diagnostics；不能只在最终模型上拟合阈值后再宣称经过验证。
+
+具体标签映射、阈值搜索、校准产物字段和 open-only 回测要求见 `references/model-maintenance.md` 的“收益校准与 open-only 研究回测”。
 
 ```bash
 python -m unittest tests/test_candidate_backfill.py tests/test_rank_dataset.py tests/test_rank_lgbm.py tests/test_lgbm_score_export.py tests/test_lgbm_model_promotion.py

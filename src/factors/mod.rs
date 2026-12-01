@@ -1,4 +1,5 @@
 pub mod abnormal_volume;
+pub mod candlestick;
 pub mod cyq;
 pub mod cyq_chips;
 pub mod czsc;

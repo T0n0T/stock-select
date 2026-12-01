@@ -27,7 +27,7 @@ DEFAULT_METHOD = "b2"
 RUNTIME_ROOT_ENV = "STOCK_SELECT_RUNTIME_ROOT"
 DEFAULT_BENCHMARK_INDEX_CODE = "000300.SH"
 EXPECTED_FACTOR_ARTIFACT_VERSION = 2
-EXPECTED_FACTOR_LIBRARY_VERSION = "rust-factor-library-v11"
+EXPECTED_FACTOR_LIBRARY_VERSION = "rust-factor-library-v12"
 INDEX_CONTEXT_FACTOR_PREFIXES = ("market_index_", "sw_l2_main_index_", "sw_l2_main_moneyflow_")
 INDEX_BENCHMARK_ALIASES = (
     "sse50",
@@ -113,6 +113,9 @@ RAW_FACTOR_COLUMNS = [
     "latest_bar_position_pct",
     "volume_to_ma5_ratio",
     "volume_to_ma20_ratio",
+    "volume_ma60_to_ma1y_ratio",
+    "bullish_reclaim_bearish_count_20d",
+    "bullish_reclaim_bearish_count_10w",
     "volume_ma5_to_ma20_ratio",
     "close_to_close_ma5_pct",
     "close_to_20d_max_close_pct",

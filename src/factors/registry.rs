@@ -10,6 +10,9 @@ use serde::ser::{SerializeMap, SerializeSeq};
 use serde_json::{Value, json};
 
 use crate::factors::abnormal_volume::push_abnormal_volume_event_factors;
+use crate::factors::candlestick::{
+    bullish_reclaim_bearish_count_10w, bullish_reclaim_bearish_count_20d,
+};
 use crate::factors::czsc::push_czsc_factors;
 use crate::factors::ma::push_ma_support_factors;
 use crate::factors::macd::{macd_lines, push_macd_numeric_factors};
@@ -18,12 +21,12 @@ use crate::factors::semantic::{push_b2_semantic_factors, push_ma25_semantic_fact
 use crate::factors::series::{FactorList, mean_tail, push_number, rolling_mean_series};
 use crate::factors::stk_factor_pro::push_stk_factor_pro_factors;
 use crate::factors::types::{FactorInputRow, FactorRow, FactorValue};
-use crate::factors::volume::push_volume_turnover_factors;
+use crate::factors::volume::{push_volume_turnover_factors, volume_ma60_to_ma1y_ratio};
 use crate::factors::zx::{push_zx_pullback_factors, zx_lines};
 use crate::model::{Candidate, DbDataGap, Method, PreparedRow};
 
 pub const FACTOR_ARTIFACT_VERSION: u32 = 2;
-pub const FACTOR_LIBRARY_VERSION: &str = "rust-factor-library-v11";
+pub const FACTOR_LIBRARY_VERSION: &str = "rust-factor-library-v12";
 pub(crate) const RAW_MARKET_AMOUNT_FACTOR: &str = "_raw_market_amount";
 
 const SW_L2_MEMBERSHIP_SOURCE: &str = "index_sw_member";
@@ -200,6 +203,22 @@ fn history_factor_fields_for_profile(
     for bundle in profile.bundles {
         match bundle {
             FactorBundle::RawCommon => {
+                push_number(
+                    &mut factors,
+                    "bullish_reclaim_bearish_count_20d",
+                    bullish_reclaim_bearish_count_20d(&open, &close),
+                );
+                let dated_candles = history
+                    .iter()
+                    .map(|row| row.trade_date.map(|date| (date, row.open, row.close)))
+                    .collect::<Option<Vec<_>>>();
+                push_number(
+                    &mut factors,
+                    "bullish_reclaim_bearish_count_10w",
+                    dated_candles
+                        .as_deref()
+                        .and_then(bullish_reclaim_bearish_count_10w),
+                );
                 push_ma_support_factors(
                     &mut factors,
                     latest_close,
@@ -236,6 +255,18 @@ fn history_factor_fields_for_profile(
                     avg_volume20,
                     latest_turnover_rate,
                     avg_turnover5,
+                );
+                let dated_volume = history
+                    .iter()
+                    .filter_map(|row| row.trade_date.map(|date| (date, row.volume)))
+                    .collect::<Vec<_>>();
+                push_number(
+                    &mut factors,
+                    "volume_ma60_to_ma1y_ratio",
+                    history
+                        .last()
+                        .and_then(|row| row.trade_date)
+                        .and_then(|date| volume_ma60_to_ma1y_ratio(&dated_volume, date)),
                 );
                 push_macd_numeric_factors(
                     &mut factors,

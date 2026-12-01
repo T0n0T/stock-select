@@ -939,3 +939,134 @@ fn prepared_row(ts_code: &str, trade_date: NaiveDate, close: f64, volume: f64) -
         db_factors: Default::default(),
     }
 }
+
+#[test]
+fn annual_volume_reaches_each_method_without_future_history() {
+    let date = NaiveDate::from_ymd_opt(2026, 11, 12).unwrap();
+    let mut prepared = (0..=365)
+        .map(|i| {
+            prepared_row(
+                "300829.SZ",
+                date - Duration::days(i),
+                10.0,
+                if i < 60 { 200.0 } else { 100.0 },
+            )
+        })
+        .collect::<Vec<_>>();
+    prepared.reverse();
+    prepared.push(prepared_row(
+        "300829.SZ",
+        date + Duration::days(1),
+        10.0,
+        1e9,
+    ));
+    let candidate = Candidate {
+        code: "300829.SZ".to_string(),
+        pick_date: date,
+        close: 10.0,
+        turnover_n: 1.0,
+        signal: None,
+    };
+    for method in [Method::B2, Method::Scm, Method::Pbm] {
+        let result =
+            build_candidate_factor_rows(std::slice::from_ref(&candidate), &prepared, method, None);
+        assert_eq!(
+            result[0].factors.get("volume_ma60_to_ma1y_ratio"),
+            Some(&FactorValue::Number(1.7183))
+        );
+    }
+}
+
+#[test]
+fn bullish_reclaim_reaches_each_method_without_future_history() {
+    let date = NaiveDate::from_ymd_opt(2026, 11, 12).unwrap();
+    let mut prepared = (0..35)
+        .map(|i| {
+            let (open, close) = match i {
+                30 => (12.0, 11.0),
+                31 => (11.0, 10.0),
+                32 => (10.0, 9.0),
+                33 => (9.0, 10.0),
+                34 => (10.0, 11.0),
+                _ => (10.0, 10.0),
+            };
+            let mut row = prepared_row("300829.SZ", date - Duration::days(34 - i), close, 1000.0);
+            row.open = open;
+            row.high = open.max(close);
+            row.low = open.min(close);
+            row
+        })
+        .collect::<Vec<_>>();
+    // 次日才收回最后一根阴线；不能计入信号日的结果。
+    let mut future = prepared_row("300829.SZ", date + Duration::days(1), 13.0, 1000.0);
+    future.open = 11.0;
+    prepared.push(future);
+    let candidate = Candidate {
+        code: "300829.SZ".to_string(),
+        pick_date: date,
+        close: 11.0,
+        turnover_n: 1.0,
+        signal: None,
+    };
+    for method in [Method::B2, Method::Scm, Method::Pbm] {
+        let result =
+            build_candidate_factor_rows(std::slice::from_ref(&candidate), &prepared, method, None);
+        assert_eq!(
+            result[0].factors.get("bullish_reclaim_bearish_count_20d"),
+            Some(&FactorValue::Number(2.0))
+        );
+        assert!(
+            !result[0]
+                .factors
+                .contains_key("bullish_reclaim_bearish_count_30d")
+        );
+    }
+}
+
+#[test]
+fn weekly_bullish_reclaim_uses_current_week_asof_without_future_close_for_each_method() {
+    let start = NaiveDate::from_ymd_opt(2026, 9, 21).unwrap();
+    let mut prepared = Vec::new();
+    for week in 0..9 {
+        let (open, close) = if week == 8 {
+            (12.0, 10.0)
+        } else {
+            (10.0, 10.0)
+        };
+        let monday = start + Duration::weeks(week);
+        let mut first = prepared_row("300829.SZ", monday, 11.0, 1000.0);
+        first.open = open;
+        prepared.push(first);
+        let mut last = prepared_row("300829.SZ", monday + Duration::days(4), close, 1000.0);
+        last.open = 10.0;
+        prepared.push(last);
+    }
+    let monday = start + Duration::weeks(9);
+    let date = monday + Duration::days(2);
+    let mut first = prepared_row("300829.SZ", monday, 10.0, 1000.0);
+    first.open = 9.0;
+    prepared.push(first);
+    prepared.push(prepared_row("300829.SZ", date, 12.0, 1000.0));
+    // 周五收8会使本周变阴；周三信号只能看到周三收12形成的阳周K。
+    prepared.push(prepared_row(
+        "300829.SZ",
+        monday + Duration::days(4),
+        8.0,
+        1000.0,
+    ));
+    let candidate = Candidate {
+        code: "300829.SZ".to_string(),
+        pick_date: date,
+        close: 12.0,
+        turnover_n: 1.0,
+        signal: None,
+    };
+    for method in [Method::B2, Method::Scm, Method::Pbm] {
+        let result =
+            build_candidate_factor_rows(std::slice::from_ref(&candidate), &prepared, method, None);
+        assert_eq!(
+            result[0].factors.get("bullish_reclaim_bearish_count_10w"),
+            Some(&FactorValue::Number(1.0))
+        );
+    }
+}

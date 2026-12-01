@@ -1812,7 +1812,7 @@ fn screen_can_export_runtime_factor_artifact_before_selection() {
     assert_eq!(manifest["factor_source"], "rust_factor_library");
     assert_eq!(
         manifest["factor_library_version"],
-        "rust-factor-library-v11"
+        "rust-factor-library-v12"
     );
 }
 

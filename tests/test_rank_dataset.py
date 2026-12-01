@@ -38,7 +38,7 @@ from ml.dataset import schema as rank_dataset_schema
 from ml.dataset import rank_dataset
 
 TEST_FACTOR_ARTIFACT_VERSION = 2
-TEST_FACTOR_LIBRARY_VERSION = "rust-factor-library-v11"
+TEST_FACTOR_LIBRARY_VERSION = "rust-factor-library-v12"
 
 
 class RankDatasetTest(unittest.TestCase):
