@@ -19,9 +19,10 @@ use crate::environment::{normalize_environment_state, prepared_market_state};
 use crate::factors::cyq::{enrich_factor_rows_from_tushare, log_cyq_enrichment};
 use crate::factors::cyq_chips::enrich_chip_factor_rows_from_tushare;
 use crate::factors::registry::{
-    RAW_MARKET_AMOUNT_FACTOR, build_candidate_factor_rows_from_refs,
-    write_factor_artifact_with_db_data_gaps,
+    MarketStateByDateAccumulator, RAW_MARKET_AMOUNT_FACTOR, build_candidate_factor_rows_from_refs,
+    build_candidate_factor_rows_with_market_state, write_factor_artifact_with_db_data_gaps,
 };
+use crate::factors::series::FactorList;
 use crate::indicators::{kdj, macd, rolling_mean, rolling_sum, zx_lines};
 use crate::intraday::{
     IntradaySnapshotProvider, MacdPeriodState, build_intraday_market_rows,
@@ -154,9 +155,10 @@ where
     run_screen_with_loaders(request, loader, true)
 }
 
+/// 兼容旧的 SCM 流式选股入口：保留 SCM + recompute 校验，内部委托到通用实现。
 pub fn run_db_native_scm_screen_with_stream_loader<F>(
     request: ScreenRequest,
-    mut loader: F,
+    loader: F,
 ) -> anyhow::Result<PathBuf>
 where
     F: for<'a> FnMut(
@@ -170,6 +172,30 @@ where
     if request.method != Method::Scm || !request.recompute {
         anyhow::bail!("streaming screen requires SCM recompute.");
     }
+    run_db_native_screen_with_stream_loader(request, loader)
+}
+
+/// 按股票分组流式重算的通用选股入口，支持 B2 / SCM / PBM。
+///
+/// 加载器按 `ts_code`、`trade_date` 有序推送行情行；本函数逐股票完成 prepare、
+/// 策略判定和 prepared cache 写入，并在需要导出因子时用增量市场状态聚合器
+/// [`MarketStateByDateAccumulator`] 复现全量路径的市场状态因子。
+pub fn run_db_native_screen_with_stream_loader<F>(
+    request: ScreenRequest,
+    mut loader: F,
+) -> anyhow::Result<PathBuf>
+where
+    F: for<'a> FnMut(
+        &str,
+        NaiveDate,
+        NaiveDate,
+        StreamOrder,
+        &'a mut dyn FnMut(MarketRow) -> anyhow::Result<()>,
+    ) -> anyhow::Result<BTreeMap<String, DbDataGap>>,
+{
+    if !request.recompute {
+        anyhow::bail!("streaming screen requires recompute.");
+    }
     let (start_date, end_date) = screen_window(request.pick_date);
     let mut cache_writer = if request.write_prepared_cache {
         Some(DbNativePreparedCacheStreamWriter::new(
@@ -179,7 +205,7 @@ where
             start_date,
             end_date,
             0,
-            scm_prepared_cache_factor_keys(),
+            stream_prepared_cache_factor_keys(),
             BTreeMap::new(),
         )?)
     } else {
@@ -187,9 +213,10 @@ where
     };
     let cache_write_started = Instant::now();
     let mut strategy_by_code = Vec::new();
-    let mut pick_date_turnovers = Vec::new();
-    let mut factor_history_rows = Vec::new();
-    let mut factor_pick_date_rows = Vec::new();
+    let mut turnover_top_candidates = Vec::new();
+    let mut pick_date_available_codes = BTreeSet::new();
+    let mut factor_candidate_rows = Vec::new();
+    let mut market_state_accumulator = MarketStateByDateAccumulator::new();
     let summary = timed_stage("stream_prepare_strategy", || {
         stream_market_symbol_groups(
             &mut loader,
@@ -199,29 +226,22 @@ where
             |rows| {
                 let prepared = prepare_symbol_rows(rows)?;
                 let code = prepared[0].ts_code.clone();
-                pick_date_turnovers.extend(
-                    prepared
-                        .iter()
-                        .filter(|row| row.trade_date == request.pick_date)
-                        .map(|row| (row.turnover_n, row.ts_code.clone())),
-                );
-                let references = prepared.iter().collect::<Vec<_>>();
-                let strategy = run_screen_strategy(Method::Scm, &references, request.pick_date)?;
-                if request.export_factors {
-                    if !strategy.candidates.is_empty() {
-                        factor_history_rows.extend(
-                            prepared
-                                .iter()
-                                .filter(|row| row.trade_date < request.pick_date)
-                                .cloned(),
-                        );
+                for row in &prepared {
+                    if request.export_factors {
+                        market_state_accumulator.observe_row(row);
                     }
-                    factor_pick_date_rows.extend(
-                        prepared
-                            .iter()
-                            .filter(|row| row.trade_date == request.pick_date)
-                            .cloned(),
-                    );
+                    if row.trade_date == request.pick_date {
+                        pick_date_available_codes.insert(row.ts_code.clone());
+                        if turnover_top_pool_row_allowed(row, request.method) {
+                            turnover_top_candidates.push((row.turnover_n, row.ts_code.clone()));
+                        }
+                    }
+                }
+                let references = prepared.iter().collect::<Vec<_>>();
+                let strategy = run_screen_strategy(request.method, &references, request.pick_date)?;
+                if request.export_factors && !strategy.candidates.is_empty() {
+                    // 仅保留候选股的完整历史行，供因子导出使用。
+                    factor_candidate_rows.extend(prepared.iter().cloned());
                 }
                 strategy_by_code.push((code, strategy));
                 if let Some(writer) = cache_writer.as_mut() {
@@ -258,17 +278,13 @@ where
     }
 
     let (pool_codes, resolved_pool_file) = match request.pool_source {
-        PoolSource::TurnoverTop => (scm_turnover_top_pool_codes(pick_date_turnovers, 5000), None),
+        PoolSource::TurnoverTop => (turnover_top_pool_codes(turnover_top_candidates, 5000), None),
         PoolSource::Custom => {
             let resolved = resolve_custom_pool(&request)?;
-            let available = pick_date_turnovers
-                .iter()
-                .map(|(_, code)| code.as_str())
-                .collect::<BTreeSet<_>>();
             let effective = resolved
                 .codes
                 .iter()
-                .filter(|code| available.contains(code.as_str()))
+                .filter(|code| pick_date_available_codes.contains(code.as_str()))
                 .cloned()
                 .collect::<BTreeSet<_>>();
             if effective.is_empty() {
@@ -313,16 +329,22 @@ where
     })?;
     if request.export_factors {
         timed_stage("export_factors", || {
-            factor_history_rows.retain(|row| pool_codes.contains(row.ts_code.as_str()));
-            factor_history_rows.extend(factor_pick_date_rows);
-            let prepared_refs = factor_history_rows.iter().collect::<Vec<_>>();
-            write_screen_factor_artifact(
+            factor_candidate_rows.retain(|row| pool_codes.contains(row.ts_code.as_str()));
+            let prepared_refs = factor_candidate_rows.iter().collect::<Vec<_>>();
+            let market_state_by_date = market_state_accumulator.finish();
+            let environment_state = match request.environment_state.as_deref() {
+                Some(state) => Some(normalize_environment_state(state)?),
+                None => market_state_accumulator.market_state_for_date(request.pick_date),
+            };
+            write_screen_factor_artifact_with_market_state(
                 &request,
                 &result.candidates,
                 &prepared_refs,
                 &output_path,
                 false,
                 &summary.db_data_gaps,
+                environment_state.as_deref(),
+                &market_state_by_date,
             )
         })?;
     }
@@ -348,7 +370,7 @@ const LOCAL_PREPARED_FACTOR_KEYS: [&str; 8] = [
     "dist_to_down_limit_pct",
 ];
 
-fn scm_prepared_cache_factor_keys() -> Vec<String> {
+fn stream_prepared_cache_factor_keys() -> Vec<String> {
     let mut factor_keys = DB_NATIVE_FACTOR_COLUMNS
         .iter()
         .chain(DB_NATIVE_SW_L2_FACTOR_COLUMNS.iter())
@@ -461,7 +483,7 @@ fn ensure_streamed_db_native_window(
     }
 }
 
-fn scm_turnover_top_pool_codes(mut ranked: Vec<(f64, String)>, top_m: usize) -> BTreeSet<String> {
+fn turnover_top_pool_codes(mut ranked: Vec<(f64, String)>, top_m: usize) -> BTreeSet<String> {
     ranked.sort_by(|left, right| right.0.total_cmp(&left.0).then(left.1.cmp(&right.1)));
     ranked
         .into_iter()
@@ -931,17 +953,48 @@ fn write_screen_factor_artifact(
     intraday: bool,
     db_data_gaps: &BTreeMap<String, DbDataGap>,
 ) -> anyhow::Result<PathBuf> {
-    let artifact_key = screen_artifact_key(request.pick_date, intraday);
     let environment_state = match request.environment_state.as_deref() {
         Some(state) => Some(normalize_environment_state(state)?),
         None => prepared_market_state(prepared_rows.iter().copied(), request.pick_date),
     };
-    let mut rows = build_candidate_factor_rows_from_refs(
+    let rows = build_candidate_factor_rows_from_refs(
         candidates,
         prepared_rows,
         request.method,
         environment_state.as_deref(),
     );
+    write_screen_factor_rows(request, rows, candidate_artifact, intraday, db_data_gaps)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_screen_factor_artifact_with_market_state(
+    request: &ScreenRequest,
+    candidates: &[crate::model::Candidate],
+    prepared_rows: &[&PreparedRow],
+    candidate_artifact: &Path,
+    intraday: bool,
+    db_data_gaps: &BTreeMap<String, DbDataGap>,
+    environment_state: Option<&str>,
+    market_state_by_date: &BTreeMap<NaiveDate, FactorList>,
+) -> anyhow::Result<PathBuf> {
+    let rows = build_candidate_factor_rows_with_market_state(
+        candidates,
+        prepared_rows,
+        request.method,
+        environment_state,
+        market_state_by_date,
+    );
+    write_screen_factor_rows(request, rows, candidate_artifact, intraday, db_data_gaps)
+}
+
+fn write_screen_factor_rows(
+    request: &ScreenRequest,
+    mut rows: Vec<crate::factors::types::FactorRow>,
+    candidate_artifact: &Path,
+    intraday: bool,
+    db_data_gaps: &BTreeMap<String, DbDataGap>,
+) -> anyhow::Result<PathBuf> {
+    let artifact_key = screen_artifact_key(request.pick_date, intraday);
     if !intraday {
         let report =
             enrich_factor_rows_from_tushare(&request.runtime_root, request.pick_date, &mut rows);

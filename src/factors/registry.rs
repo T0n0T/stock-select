@@ -555,12 +555,34 @@ pub fn build_candidate_factor_rows_from_refs(
     method: Method,
     environment_state: Option<&str>,
 ) -> Vec<FactorRow> {
+    let market_state_by_date = market_state_factors_by_date(prepared_rows);
+    build_candidate_factor_rows_with_market_state(
+        candidates,
+        prepared_rows,
+        method,
+        environment_state,
+        &market_state_by_date,
+    )
+}
+
+/// 用预先聚合好的市场状态因子构建候选股因子行。
+///
+/// 流式路径只需要传入候选股历史行（`candidate_prepared_rows`）和提前由
+/// [`MarketStateByDateAccumulator`] 聚合好的 `market_state_by_date`，无需保留
+/// 全市场窗口行。
+pub fn build_candidate_factor_rows_with_market_state(
+    candidates: &[Candidate],
+    candidate_prepared_rows: &[&PreparedRow],
+    method: Method,
+    environment_state: Option<&str>,
+    market_state_by_date: &BTreeMap<NaiveDate, FactorList>,
+) -> Vec<FactorRow> {
     let candidate_pick_dates = candidates
         .iter()
         .map(|candidate| (candidate.code.as_str(), candidate.pick_date))
         .collect::<BTreeMap<_, _>>();
-    let rows_by_code = candidate_history_rows_by_code(prepared_rows, &candidate_pick_dates);
-    let market_state_by_date = market_state_factors_by_date(prepared_rows);
+    let rows_by_code =
+        candidate_history_rows_by_code(candidate_prepared_rows, &candidate_pick_dates);
 
     candidates
         .iter()
@@ -735,17 +757,13 @@ struct MarketStateAccumulator {
     approx_limit_down_count: usize,
 }
 
-fn market_state_factors_by_date_with_accumulators(
-    rows: &[&PreparedRow],
-) -> BTreeMap<NaiveDate, FactorList> {
-    let mut accumulators: BTreeMap<NaiveDate, MarketStateAccumulator> = BTreeMap::new();
-    for row in rows.iter().copied() {
-        let entry = accumulators.entry(row.trade_date).or_default();
+impl MarketStateAccumulator {
+    fn observe(&mut self, row: &PreparedRow) {
         if let Some(pct_change) = row.chg_d.filter(|value| value.is_finite()) {
-            entry.pct_changes.push(pct_change);
+            self.pct_changes.push(pct_change);
         }
         if let Some(amount) = market_amount(row).filter(|value| value.is_finite()) {
-            entry.amount_total += amount;
+            self.amount_total += amount;
         }
         if let Some(net_mf) = row
             .db_factors
@@ -753,18 +771,66 @@ fn market_state_factors_by_date_with_accumulators(
             .copied()
             .filter(|value| value.is_finite())
         {
-            entry.net_mf_total += net_mf;
-            entry.net_mf_count += 1;
+            self.net_mf_total += net_mf;
+            self.net_mf_count += 1;
         }
         if near_limit_factor(row, "dist_to_up_limit_pct") {
-            entry.approx_limit_up_count += 1;
+            self.approx_limit_up_count += 1;
         }
         if near_limit_factor(row, "dist_to_down_limit_pct") {
-            entry.approx_limit_down_count += 1;
+            self.approx_limit_down_count += 1;
         }
     }
+}
 
-    let amount_ma5_by_date = market_amount_ma5_ratio_by_date(&accumulators);
+/// 增量市场状态聚合器：逐行喂入 `PreparedRow`，最后产出按交易日聚合的市场状态因子。
+///
+/// 它与 [`market_state_factors_by_date`] 使用完全相同的聚合逻辑，因此流式路径无需保留
+/// 全市场窗口行也能得到与全量路径一致的结果。
+#[derive(Default)]
+pub struct MarketStateByDateAccumulator {
+    accumulators: BTreeMap<NaiveDate, MarketStateAccumulator>,
+}
+
+impl MarketStateByDateAccumulator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn observe_row(&mut self, row: &PreparedRow) {
+        self.accumulators
+            .entry(row.trade_date)
+            .or_default()
+            .observe(row);
+    }
+
+    pub fn finish(&self) -> BTreeMap<NaiveDate, FactorList> {
+        market_state_factors_from_accumulators(&self.accumulators)
+    }
+
+    pub fn market_state_for_date(&self, pick_date: NaiveDate) -> Option<String> {
+        let accumulator = self.accumulators.get(&pick_date);
+        let pct_changes = accumulator
+            .map(|accumulator| accumulator.pct_changes.clone())
+            .unwrap_or_default();
+        crate::environment::market_state_from_pct_changes(accumulator.is_some(), pct_changes)
+    }
+}
+
+fn market_state_factors_by_date_with_accumulators(
+    rows: &[&PreparedRow],
+) -> BTreeMap<NaiveDate, FactorList> {
+    let mut accumulator = MarketStateByDateAccumulator::new();
+    for row in rows.iter().copied() {
+        accumulator.observe_row(row);
+    }
+    accumulator.finish()
+}
+
+fn market_state_factors_from_accumulators(
+    accumulators: &BTreeMap<NaiveDate, MarketStateAccumulator>,
+) -> BTreeMap<NaiveDate, FactorList> {
+    let amount_ma5_by_date = market_amount_ma5_ratio_by_date(accumulators);
     accumulators
         .iter()
         .map(|(trade_date, accumulator)| {
@@ -1882,5 +1948,194 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    fn market_state_ratio(factors: &FactorList, key: &str) -> FactorValue {
+        factors
+            .iter()
+            .find(|(factor_key, _)| factor_key == key)
+            .map(|(_, value)| value.clone())
+            .unwrap_or(FactorValue::Missing)
+    }
+
+    #[test]
+    fn incremental_market_state_accumulator_matches_full_window_build() {
+        let day1 = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+        let days = (0..6)
+            .map(|offset| day1 + Duration::days(offset))
+            .collect::<Vec<_>>();
+        let specs = [
+            (
+                "000001.SZ",
+                [1.0, 2.0, 3.0, 4.0, 5.0, 10.0],
+                100.0,
+                [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+                Some(2),
+                Some(4),
+            ),
+            (
+                "000002.SZ",
+                [-1.0, -2.0, -3.0, -4.0, -6.0, 0.0],
+                100.0,
+                [2.0, 4.0, 6.0, 8.0, 10.0, 12.0],
+                Some(4),
+                Some(3),
+            ),
+            (
+                "000003.SZ",
+                [0.0, 1.0, -1.0, 2.0, -2.0, 0.0],
+                1_000.0,
+                [3.0, 6.0, 9.0, 12.0, 15.0, 18.0],
+                Some(5),
+                None,
+            ),
+        ];
+        let mut rows = Vec::new();
+        for (code, changes, amount, net_mf, limit_up_day, limit_down_day) in specs {
+            for (idx, trade_date) in days.iter().copied().enumerate() {
+                let mut row = test_prepared_row(
+                    code,
+                    trade_date,
+                    10.0 + idx as f64,
+                    1_000.0,
+                    Some(changes[idx]),
+                );
+                row.db_factors
+                    .insert(RAW_MARKET_AMOUNT_FACTOR.to_string(), amount);
+                row.db_factors
+                    .insert("net_mf_amount_to_amount_pct".to_string(), net_mf[idx]);
+                if limit_up_day == Some(idx) {
+                    row.db_factors
+                        .insert("dist_to_up_limit_pct".to_string(), 0.1);
+                }
+                if limit_down_day == Some(idx) {
+                    row.db_factors
+                        .insert("dist_to_down_limit_pct".to_string(), 0.1);
+                }
+                rows.push(row);
+            }
+        }
+
+        let pick_date = days[5];
+        let candidates = vec![
+            Candidate {
+                code: "000001.SZ".to_string(),
+                pick_date,
+                close: rows[5].close,
+                turnover_n: rows[5].turnover_n,
+                signal: Some("B2".to_string()),
+            },
+            Candidate {
+                code: "000002.SZ".to_string(),
+                pick_date,
+                close: rows[11].close,
+                turnover_n: rows[11].turnover_n,
+                signal: Some("B2".to_string()),
+            },
+        ];
+
+        let all_refs = rows.iter().collect::<Vec<_>>();
+        let full_rows =
+            build_candidate_factor_rows_from_refs(&candidates, &all_refs, Method::B2, None);
+
+        let mut accumulator = MarketStateByDateAccumulator::new();
+        for row in &rows {
+            accumulator.observe_row(row);
+        }
+        assert_eq!(accumulator.market_state_for_date(pick_date).is_some(), true);
+        let market_state_by_date = accumulator.finish();
+        assert_eq!(
+            market_state_by_date,
+            market_state_factors_by_date_with_accumulators(&all_refs)
+        );
+
+        let candidate_refs = rows
+            .iter()
+            .filter(|row| row.ts_code != "000003.SZ")
+            .collect::<Vec<_>>();
+        let streaming_rows = build_candidate_factor_rows_with_market_state(
+            &candidates,
+            &candidate_refs,
+            Method::B2,
+            None,
+            &market_state_by_date,
+        );
+        assert_eq!(streaming_rows, full_rows);
+        assert_eq!(
+            full_rows[0].factors.get("market_amount_ma5_ratio"),
+            Some(&FactorValue::Number(1.0))
+        );
+
+        // 旧流式路径只保留非候选股的 pick_date 行，会让 MA5 成交额比例偏离全量结果。
+        let truncated_refs = rows
+            .iter()
+            .filter(|row| row.ts_code != "000003.SZ" || row.trade_date == pick_date)
+            .collect::<Vec<_>>();
+        let truncated_state = market_state_factors_by_date_with_accumulators(&truncated_refs);
+        assert_eq!(
+            market_state_ratio(
+                truncated_state.get(&pick_date).unwrap(),
+                "market_amount_ma5_ratio"
+            ),
+            FactorValue::Number(3.0)
+        );
+    }
+
+    #[test]
+    fn market_state_for_date_matches_prepared_market_state_across_scenarios() {
+        let base = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+        let strong = base;
+        let weak = base + Duration::days(1);
+        let neutral = base + Duration::days(2);
+        let missing_chg = base + Duration::days(3);
+        let no_rows = base + Duration::days(4);
+
+        let mut rows = Vec::new();
+        for (trade_date, changes) in [
+            (strong, [Some(3.0), Some(2.0), Some(1.0), Some(0.5)]),
+            (weak, [Some(-3.0), Some(-2.0), Some(-1.0), Some(-0.5)]),
+            (neutral, [Some(0.5), Some(-0.5), Some(0.2), Some(-0.2)]),
+            (missing_chg, [None, Some(f64::NAN), None, None]),
+        ] {
+            for (idx, chg_d) in changes.into_iter().enumerate() {
+                rows.push(test_prepared_row(
+                    &format!("{}-{idx:02}.SZ", trade_date.format("%m%d")),
+                    trade_date,
+                    10.0,
+                    1_000.0,
+                    chg_d,
+                ));
+            }
+        }
+
+        let mut accumulator = MarketStateByDateAccumulator::default();
+        for row in &rows {
+            accumulator.observe_row(row);
+        }
+
+        for trade_date in [strong, weak, neutral, missing_chg, no_rows] {
+            assert_eq!(
+                accumulator.market_state_for_date(trade_date),
+                crate::environment::prepared_market_state(rows.iter(), trade_date),
+                "mismatch for {trade_date}"
+            );
+        }
+        assert_eq!(
+            accumulator.market_state_for_date(strong).as_deref(),
+            Some("strong")
+        );
+        assert_eq!(
+            accumulator.market_state_for_date(weak).as_deref(),
+            Some("weak")
+        );
+        assert_eq!(
+            accumulator.market_state_for_date(neutral).as_deref(),
+            Some("neutral")
+        );
+        assert_eq!(
+            accumulator.market_state_for_date(missing_chg).as_deref(),
+            Some("neutral")
+        );
+        assert_eq!(accumulator.market_state_for_date(no_rows), None);
     }
 }
