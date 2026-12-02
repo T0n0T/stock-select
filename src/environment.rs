@@ -323,8 +323,20 @@ pub fn prepared_market_state<'a>(
             pct_changes.push(value);
         }
     }
+    market_state_from_pct_changes(has_pick_date_rows, pct_changes)
+}
+
+/// 由单个交易日的涨跌幅样本判定市场状态。
+///
+/// `has_rows` 表示该交易日是否至少观测到一行数据：观测到但没有有效涨跌幅时
+/// 返回 `Some("neutral")`，完全没有观测到时返回 `None`。全量路径与流式聚合器
+/// 共用该判定，保证两者结果一致。
+pub(crate) fn market_state_from_pct_changes(
+    has_rows: bool,
+    pct_changes: Vec<f64>,
+) -> Option<String> {
     if pct_changes.is_empty() {
-        return has_pick_date_rows.then(|| "neutral".to_string());
+        return has_rows.then(|| "neutral".to_string());
     }
     let total = pct_changes.len() as f64;
     let up_ratio = pct_changes.iter().filter(|value| **value > 0.0).count() as f64 / total;

@@ -10,8 +10,9 @@ use stock_select::screening::{
     PoolSource, ScreenRequest, StreamOrder, load_db_native_prepared_window_with_loader,
     prepared_cache_start_date, run_db_native_intraday_screen_with_loaders,
     run_db_native_scm_screen_with_stream_loader, run_db_native_screen_with_dataset_loader,
-    run_db_native_screen_with_loader, run_intraday_screen_with_loaders,
-    run_intraday_screen_with_provider, run_screen_with_loader, screen_window,
+    run_db_native_screen_with_loader, run_db_native_screen_with_stream_loader,
+    run_intraday_screen_with_loaders, run_intraday_screen_with_provider, run_screen_with_loader,
+    screen_window,
 };
 
 #[test]
@@ -1325,6 +1326,182 @@ fn scm_streaming_screen_matches_dataset_screen_and_cache_rows() {
     assert_eq!(factor_values["mfi_qfq"], 62.5);
     assert_eq!(factor_values["atr_qfq_to_close_pct"], 5.0);
     assert!(factor_values.get("_stk_close_qfq").is_none());
+}
+
+#[test]
+fn pbm_streaming_screen_matches_dataset_screen_and_cache_rows() {
+    let pick_date = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+    let start_date = prepared_cache_start_date(pick_date);
+    let market_rows = pbm_streaming_market_rows(start_date, pick_date);
+    let expected_root = tempfile::tempdir().unwrap();
+    let streamed_root = tempfile::tempdir().unwrap();
+    let request = |runtime_root: &std::path::Path| ScreenRequest {
+        method: Method::Pbm,
+        pick_date,
+        runtime_root: runtime_root.to_path_buf(),
+        duckdb_path: "fixture.duckdb".to_string(),
+        recompute: true,
+        write_prepared_cache: true,
+        pool_source: PoolSource::TurnoverTop,
+        pool_file: None,
+        export_factors: true,
+        environment_state: None,
+    };
+
+    let expected_path =
+        run_db_native_screen_with_dataset_loader(request(expected_root.path()), |_, _, _| {
+            Ok(MarketDataset::complete(market_rows.clone()))
+        })
+        .unwrap();
+    let streamed_path = run_db_native_screen_with_stream_loader(
+        request(streamed_root.path()),
+        streaming_rows_loader(&market_rows),
+    )
+    .unwrap();
+
+    assert_streamed_artifacts_match(
+        expected_root.path(),
+        streamed_root.path(),
+        &expected_path,
+        &streamed_path,
+        pick_date,
+        Method::Pbm,
+    );
+    let payload: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&streamed_path).unwrap()).unwrap();
+    assert_eq!(payload["count"], 1, "payload={payload}");
+    assert_eq!(payload["candidates"][0]["code"], "000001.SZ");
+    assert_eq!(payload["candidates"][0]["signal"], "PBM");
+}
+
+#[test]
+fn b2_streaming_screen_matches_dataset_screen_and_market_amount_ratio() {
+    let pick_date = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+    let start_date = prepared_cache_start_date(pick_date);
+    let market_rows = b2_streaming_market_rows(start_date, pick_date);
+    let expected_root = tempfile::tempdir().unwrap();
+    let streamed_root = tempfile::tempdir().unwrap();
+    let request = |runtime_root: &std::path::Path| ScreenRequest {
+        method: Method::B2,
+        pick_date,
+        runtime_root: runtime_root.to_path_buf(),
+        duckdb_path: "fixture.duckdb".to_string(),
+        recompute: true,
+        write_prepared_cache: true,
+        pool_source: PoolSource::TurnoverTop,
+        pool_file: None,
+        export_factors: true,
+        environment_state: None,
+    };
+
+    let expected_path =
+        run_db_native_screen_with_dataset_loader(request(expected_root.path()), |_, _, _| {
+            Ok(MarketDataset::complete(market_rows.clone()))
+        })
+        .unwrap();
+    let streamed_path = run_db_native_screen_with_stream_loader(
+        request(streamed_root.path()),
+        streaming_rows_loader(&market_rows),
+    )
+    .unwrap();
+
+    assert_streamed_artifacts_match(
+        expected_root.path(),
+        streamed_root.path(),
+        &expected_path,
+        &streamed_path,
+        pick_date,
+        Method::B2,
+    );
+    let payload: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&streamed_path).unwrap()).unwrap();
+    assert_eq!(payload["count"], 1, "payload={payload}");
+    assert_eq!(payload["candidates"][0]["code"], "000001.SZ");
+    assert_eq!(payload["candidates"][0]["signal"], "B2");
+
+    let prepared_rows = load_prepared_cache(
+        expected_root.path(),
+        Method::B2,
+        pick_date,
+        start_date,
+        pick_date,
+    )
+    .unwrap()
+    .unwrap();
+    let expected_ratio = expected_market_amount_ma5_ratio(&prepared_rows, pick_date);
+    let factors_payload: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(
+            expected_root
+                .path()
+                .join("factors")
+                .join(format!("{pick_date}.b2"))
+                .join("factors.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let exported_ratio = factors_payload["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["code"] == "000001.SZ")
+        .unwrap()["factors"]["market_amount_ma5_ratio"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        (exported_ratio - expected_ratio).abs() < 1e-3,
+        "exported_ratio={exported_ratio}, expected_ratio={expected_ratio}"
+    );
+}
+
+#[test]
+fn b2_custom_pool_streaming_keeps_ma25_below_ma60_stock_available() {
+    let pick_date = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+    let start_date = prepared_cache_start_date(pick_date);
+    let market_rows = b2_streaming_market_rows(start_date, pick_date);
+    let expected_root = tempfile::tempdir().unwrap();
+    let streamed_root = tempfile::tempdir().unwrap();
+    let pool_root = tempfile::tempdir().unwrap();
+    let pool_file = pool_root.path().join("custom-pool.txt");
+    // 000003.SZ 在 pick_date 不满足 ma25 > ma60，但它仍应被视为自定义池可用股票。
+    std::fs::write(&pool_file, "000003\n").unwrap();
+    let request = |runtime_root: &std::path::Path| ScreenRequest {
+        method: Method::B2,
+        pick_date,
+        runtime_root: runtime_root.to_path_buf(),
+        duckdb_path: "fixture.duckdb".to_string(),
+        recompute: true,
+        write_prepared_cache: true,
+        pool_source: PoolSource::Custom,
+        pool_file: Some(pool_file.clone()),
+        export_factors: true,
+        environment_state: None,
+    };
+
+    let expected_path =
+        run_db_native_screen_with_dataset_loader(request(expected_root.path()), |_, _, _| {
+            Ok(MarketDataset::complete(market_rows.clone()))
+        })
+        .unwrap();
+    let streamed_path = run_db_native_screen_with_stream_loader(
+        request(streamed_root.path()),
+        streaming_rows_loader(&market_rows),
+    )
+    .unwrap();
+
+    assert_streamed_artifacts_match(
+        expected_root.path(),
+        streamed_root.path(),
+        &expected_path,
+        &streamed_path,
+        pick_date,
+        Method::B2,
+    );
+    let payload: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&streamed_path).unwrap()).unwrap();
+    assert_eq!(payload["count"], 0, "payload={payload}");
+    assert_eq!(payload["pool_source"], "custom");
+    assert_eq!(payload["stats"]["total_symbols"], 1, "payload={payload}");
 }
 
 #[test]
@@ -2994,4 +3171,190 @@ fn selection_fallback_returns_none_when_window_is_too_short() {
     .unwrap();
 
     assert!(prepared.is_none());
+}
+
+fn streaming_rows_loader(
+    market_rows: &[MarketRow],
+) -> impl for<'a> FnMut(
+    &str,
+    NaiveDate,
+    NaiveDate,
+    StreamOrder,
+    &'a mut dyn FnMut(MarketRow) -> anyhow::Result<()>,
+) -> anyhow::Result<std::collections::BTreeMap<String, DbDataGap>>
++ '_ {
+    move |_, _, _, order, consume| {
+        let mut rows = market_rows.to_vec();
+        match order {
+            StreamOrder::SymbolAndDate => rows.sort_unstable_by(|left, right| {
+                left.ts_code
+                    .cmp(&right.ts_code)
+                    .then(left.trade_date.cmp(&right.trade_date))
+            }),
+            StreamOrder::Unordered => rows.reverse(),
+        }
+        for row in rows {
+            consume(row)?;
+        }
+        Ok(std::collections::BTreeMap::new())
+    }
+}
+
+fn assert_streamed_artifacts_match(
+    expected_root: &std::path::Path,
+    streamed_root: &std::path::Path,
+    expected_path: &std::path::Path,
+    streamed_path: &std::path::Path,
+    pick_date: NaiveDate,
+    method: Method,
+) {
+    assert_eq!(
+        std::fs::read(expected_path).unwrap(),
+        std::fs::read(streamed_path).unwrap()
+    );
+    let factors_path = |root: &std::path::Path| {
+        root.join("factors")
+            .join(format!("{pick_date}.{}", method.as_str()))
+            .join("factors.json")
+    };
+    let expected_factors: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(factors_path(expected_root)).unwrap()).unwrap();
+    let streamed_factors: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(factors_path(streamed_root)).unwrap()).unwrap();
+    assert_eq!(streamed_factors, expected_factors);
+
+    let expected_metadata: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(prepared_cache_meta_path(expected_root, pick_date)).unwrap(),
+    )
+    .unwrap();
+    let streamed_metadata: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(prepared_cache_meta_path(streamed_root, pick_date)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(streamed_metadata, expected_metadata);
+
+    let start_date = prepared_cache_start_date(pick_date);
+    let expected_rows =
+        load_prepared_cache(expected_root, method, pick_date, start_date, pick_date)
+            .unwrap()
+            .unwrap();
+    let streamed_rows =
+        load_prepared_cache(streamed_root, method, pick_date, start_date, pick_date)
+            .unwrap()
+            .unwrap();
+    assert_eq!(streamed_rows, expected_rows);
+}
+
+fn pbm_streaming_market_rows(start_date: NaiveDate, pick_date: NaiveDate) -> Vec<MarketRow> {
+    let days = (pick_date - start_date).num_days() as usize + 1;
+    (0..days)
+        .map(|offset| {
+            let trade_date = start_date + Duration::days(offset as i64);
+            let close = 10.0 + offset as f64 * 0.03;
+            let is_latest = offset + 1 == days;
+            let ma25 = if is_latest { close - 0.5 } else { close + 1.0 };
+            let month_key = i64::from(trade_date.year()) * 100 + i64::from(trade_date.month());
+            let db_factors = std::collections::BTreeMap::from([
+                ("rolling_ma25_qfq".to_string(), ma25),
+                ("macd_monthly_hist".to_string(), month_key as f64),
+                ("macd_weekly_hist".to_string(), 0.2),
+            ]);
+            MarketRow {
+                ts_code: "000001.SZ".to_string(),
+                trade_date,
+                open: close - 0.5,
+                high: close + 0.2,
+                low: close - 0.6,
+                close,
+                vol: if offset + 1 == days { 5000.0 } else { 1000.0 },
+                turnover_rate: Some(1.0),
+                adj_factor: None,
+                db_factors,
+            }
+        })
+        .collect()
+}
+
+fn b2_streaming_market_rows(start_date: NaiveDate, pick_date: NaiveDate) -> Vec<MarketRow> {
+    let days = (pick_date - start_date).num_days() as usize + 1;
+    let mut rows = (0..days)
+        .map(|offset| {
+            let trade_date = start_date + Duration::days(offset as i64);
+            let close = 10.0 + offset as f64 * 0.03;
+            let db_factors = std::collections::BTreeMap::from([("kdj_j_qfq".to_string(), 30.0)]);
+            MarketRow {
+                ts_code: "000001.SZ".to_string(),
+                trade_date,
+                open: close - 0.8,
+                high: close,
+                low: close - 1.0,
+                close,
+                vol: 1000.0,
+                turnover_rate: Some(1.0),
+                adj_factor: None,
+                db_factors,
+            }
+        })
+        .collect::<Vec<_>>();
+
+    let prev2 = rows.len() - 3;
+    let prev = rows.len() - 2;
+    let latest = rows.len() - 1;
+    rows[prev2].close = rows[prev].close - 0.05;
+    rows[prev2].open = rows[prev2].close - 0.2;
+    rows[prev2].high = rows[prev2].close;
+    rows[prev2].low = rows[prev2].close - 0.3;
+    rows[prev2].db_factors.insert("kdj_j_qfq".to_string(), 30.0);
+    rows[prev].close = rows[prev2].close + 0.10;
+    rows[prev].open = rows[prev].close - 0.2;
+    rows[prev].high = rows[prev].close;
+    rows[prev].low = rows[prev].close - 0.3;
+    rows[prev].db_factors.insert("kdj_j_qfq".to_string(), 35.0);
+    rows[latest].close = rows[prev].close * 1.04;
+    rows[latest].open = rows[latest].close - 0.8;
+    rows[latest].high = rows[latest].close;
+    rows[latest].low = rows[latest].close - 0.3;
+    rows[latest].vol = rows[prev].vol + 500.0;
+    rows[latest]
+        .db_factors
+        .insert("kdj_j_qfq".to_string(), 45.0);
+    rows[latest]
+        .db_factors
+        .insert("macd_monthly_dea".to_string(), 0.5);
+
+    // 非候选股：pick_date 的 ma25 == ma60，被成交额池过滤，但其成交额仍参与市场状态因子。
+    let others = (0..days)
+        .map(|offset| MarketRow {
+            ts_code: "000003.SZ".to_string(),
+            trade_date: start_date + Duration::days(offset as i64),
+            open: 19.2,
+            high: 20.0,
+            low: 19.0,
+            close: 20.0,
+            vol: if offset + 5 >= days { 5000.0 } else { 1000.0 },
+            turnover_rate: Some(1.0),
+            adj_factor: None,
+            db_factors: Default::default(),
+        })
+        .collect::<Vec<_>>();
+    rows.extend(others);
+    rows
+}
+
+fn expected_market_amount_ma5_ratio(rows: &[PreparedRow], pick_date: NaiveDate) -> f64 {
+    let mut amounts = std::collections::BTreeMap::<NaiveDate, f64>::new();
+    let mut dates = std::collections::BTreeSet::new();
+    for row in rows {
+        dates.insert(row.trade_date);
+        let amount = row
+            .db_factors
+            .get("_raw_market_amount")
+            .copied()
+            .filter(|value| value.is_finite())
+            .unwrap_or_else(|| ((row.open + row.close) / 2.0) * row.volume);
+        *amounts.entry(row.trade_date).or_default() += amount;
+    }
+    let window = dates.iter().rev().take(5).copied().collect::<Vec<_>>();
+    let base = window.iter().map(|date| amounts[date]).sum::<f64>() / window.len() as f64;
+    amounts[&pick_date] / base
 }

@@ -41,7 +41,7 @@ use stock_select::model::{InstrumentInfo, MarketDataset, Method, PreparedRow};
 use stock_select::record::{RunRecordConfig, update_run_record};
 use stock_select::screening::{
     PoolSource, ScreenRequest, StreamOrder, run_db_native_intraday_screen_with_loaders,
-    run_db_native_scm_screen_with_stream_loader, run_db_native_screen_with_dataset_loader,
+    run_db_native_screen_with_dataset_loader, run_db_native_screen_with_stream_loader,
 };
 
 #[derive(Debug, Parser)]
@@ -428,8 +428,8 @@ fn run_model_predict_command(args: ModelPredictArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn should_use_streaming_scm_screen(request: &ScreenRequest) -> bool {
-    request.method == Method::Scm && request.recompute
+fn should_use_streaming_screen(request: &ScreenRequest) -> bool {
+    request.recompute
 }
 
 fn run_screen_command(args: ScreenArgs) -> anyhow::Result<()> {
@@ -464,8 +464,8 @@ fn run_screen_command(args: ScreenArgs) -> anyhow::Result<()> {
         let provider = TushareRestProvider::new(token)?;
         run_db_native_intraday_screen(request, &provider)?
     } else {
-        if should_use_streaming_scm_screen(&request) {
-            run_db_native_scm_screen_with_stream_loader(
+        if should_use_streaming_screen(&request) {
+            run_db_native_screen_with_stream_loader(
                 request,
                 fetch_db_native_daily_rows_stream_if_configured,
             )?
@@ -525,6 +525,11 @@ fn run_selection_command(args: RunArgs) -> anyhow::Result<()> {
                     })?;
                 let provider = TushareRestProvider::new(token)?;
                 run_db_native_intraday_screen(request, &provider)?
+            } else if should_use_streaming_screen(&request) {
+                run_db_native_screen_with_stream_loader(
+                    request,
+                    fetch_db_native_daily_rows_stream_if_configured,
+                )?
             } else {
                 run_db_native_screen_with_dataset_loader(
                     request,
@@ -1812,22 +1817,33 @@ fn run_db_native_intraday_screen(
 mod tests {
     use super::*;
 
-    #[test]
-    fn scm_recompute_with_factor_export_uses_streaming_screen() {
-        let request = ScreenRequest {
-            method: Method::Scm,
+    fn screen_request(method: Method, recompute: bool) -> ScreenRequest {
+        ScreenRequest {
+            method,
             pick_date: NaiveDate::from_ymd_opt(2026, 1, 5).unwrap(),
             runtime_root: PathBuf::new(),
             duckdb_path: String::new(),
-            recompute: true,
+            recompute,
             write_prepared_cache: false,
             pool_source: PoolSource::TurnoverTop,
             pool_file: None,
             export_factors: true,
             environment_state: None,
-        };
+        }
+    }
 
-        assert!(should_use_streaming_scm_screen(&request));
+    #[test]
+    fn recompute_with_factor_export_uses_streaming_screen_for_all_methods() {
+        for method in [Method::B2, Method::Scm, Method::Pbm] {
+            assert!(
+                should_use_streaming_screen(&screen_request(method, true)),
+                "method={method:?}"
+            );
+            assert!(
+                !should_use_streaming_screen(&screen_request(method, false)),
+                "method={method:?}"
+            );
+        }
     }
 
     #[test]
