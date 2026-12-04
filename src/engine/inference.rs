@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::engine::preprocess::BatchPreprocessor;
 use crate::engine::types::{FactorRow, FactorValue};
 use crate::model::Method;
 
@@ -56,6 +57,7 @@ pub trait RankingModel {
 }
 
 pub const DEFAULT_MODEL_FORMAT: &str = "lightgbm_text";
+pub const LINEAR_JSON_MODEL_FORMAT: &str = "linear_json";
 pub const DEFAULT_MODEL_FILE: &str = "model.txt";
 pub const DEFAULT_MODEL_PREPROCESS: &str = "none";
 
@@ -71,21 +73,41 @@ fn default_model_preprocess() -> String {
     DEFAULT_MODEL_PREPROCESS.to_string()
 }
 
+fn build_preprocessed_feature_batch(
+    rows: &[FactorRow],
+    metadata: &ModelFeatureMetadata,
+    preprocessor: &BatchPreprocessor,
+) -> anyhow::Result<Vec<BuiltFeatureVector>> {
+    let mut vectors = Vec::with_capacity(rows.len());
+    for row in rows {
+        vectors.push(build_feature_vector(row, metadata)?);
+    }
+    preprocessor.transform_batch(&mut vectors, metadata.numeric_columns.len());
+    Ok(vectors)
+}
+
 pub struct LightGbmModel {
     runtime_model: LightGbmRuntimeModel,
     metadata: ModelFeatureMetadata,
+    preprocessor: BatchPreprocessor,
 }
 
 impl LightGbmModel {
     pub fn load(model_path: &Path, metadata_path: &Path) -> anyhow::Result<Self> {
         let metadata: ModelFeatureMetadata =
             serde_json::from_slice(&std::fs::read(metadata_path)?)?;
+        Self::from_metadata(model_path, metadata)
+    }
+
+    pub fn from_metadata(model_path: &Path, metadata: ModelFeatureMetadata) -> anyhow::Result<Self> {
+        let preprocessor = BatchPreprocessor::from_name(&metadata.preprocess)?;
         let model_path_text = model_path.to_str().ok_or_else(|| {
             anyhow::anyhow!("model path is not valid UTF-8: {}", model_path.display())
         })?;
         Ok(Self {
             runtime_model: LightGbmRuntimeModel::from_file(model_path_text)?,
             metadata,
+            preprocessor,
         })
     }
 
@@ -108,10 +130,148 @@ impl RankingModel for LightGbmModel {
     }
 
     fn score_batch(&self, rows: &[FactorRow]) -> anyhow::Result<Vec<ScoredRow>> {
+        let vectors = build_preprocessed_feature_batch(rows, &self.metadata, &self.preprocessor)?;
         let mut scored = Vec::with_capacity(rows.len());
-        for row in rows {
-            let vector = build_feature_vector(row, &self.metadata)?;
+        for (row, vector) in rows.iter().zip(vectors) {
             let raw_score = self.runtime_model.predict(&vector.values)?;
+            scored.push(ScoredRow {
+                code: row.code.clone(),
+                raw_score,
+                feature_vector: Some(vector),
+            });
+        }
+        Ok(scored)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinearModelSpec {
+    pub schema_version: u32,
+    pub intercept: f64,
+    pub feature_names: Vec<String>,
+    pub weights: Vec<f64>,
+    #[serde(default)]
+    pub feature_means: Option<Vec<f64>>,
+    #[serde(default)]
+    pub feature_stds: Option<Vec<f64>>,
+}
+
+impl LinearModelSpec {
+    pub fn validate(&self, metadata: &ModelFeatureMetadata) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.schema_version == 1,
+            "unsupported linear_json schema_version: {}",
+            self.schema_version
+        );
+        anyhow::ensure!(
+            self.intercept.is_finite(),
+            "linear_json intercept must be finite"
+        );
+        anyhow::ensure!(
+            !self.feature_names.is_empty(),
+            "linear_json feature_names cannot be empty"
+        );
+        anyhow::ensure!(
+            self.weights.len() == self.feature_names.len(),
+            "linear_json weights length ({}) does not match feature_names length ({})",
+            self.weights.len(),
+            self.feature_names.len()
+        );
+        anyhow::ensure!(
+            self.weights.iter().all(|w| w.is_finite()),
+            "linear_json weights must all be finite"
+        );
+        anyhow::ensure!(
+            self.feature_names == metadata.feature_names,
+            "linear_json feature_names do not match model_metadata.json feature_names"
+        );
+        match (&self.feature_means, &self.feature_stds) {
+            (Some(means), Some(stds)) => {
+                anyhow::ensure!(
+                    means.len() == self.weights.len() && stds.len() == self.weights.len(),
+                    "linear_json feature_means/feature_stds length must match weights"
+                );
+                anyhow::ensure!(
+                    means.iter().all(|v| v.is_finite())
+                        && stds.iter().all(|v| v.is_finite() && *v > 0.0),
+                    "linear_json feature_means must be finite and feature_stds must be positive finite"
+                );
+            }
+            (None, None) => {}
+            _ => anyhow::bail!(
+                "linear_json feature_means and feature_stds must be provided together"
+            ),
+        }
+        Ok(())
+    }
+}
+
+pub struct LinearRankModel {
+    spec: LinearModelSpec,
+    metadata: ModelFeatureMetadata,
+    preprocessor: BatchPreprocessor,
+}
+
+impl LinearRankModel {
+    pub fn load(model_path: &Path, metadata_path: &Path) -> anyhow::Result<Self> {
+        let metadata: ModelFeatureMetadata =
+            serde_json::from_slice(&std::fs::read(metadata_path)?)?;
+        Self::from_metadata(model_path, metadata)
+    }
+
+    pub fn from_metadata(model_path: &Path, metadata: ModelFeatureMetadata) -> anyhow::Result<Self> {
+        let preprocessor = BatchPreprocessor::from_name(&metadata.preprocess)?;
+        let spec: LinearModelSpec = serde_json::from_slice(&std::fs::read(model_path)?)?;
+        spec.validate(&metadata)?;
+        Ok(Self {
+            spec,
+            metadata,
+            preprocessor,
+        })
+    }
+
+    fn predict_values(&self, values: &[f64]) -> f64 {
+        let mut score = self.spec.intercept;
+        match (&self.spec.feature_means, &self.spec.feature_stds) {
+            (Some(means), Some(stds)) => {
+                for (((&x, &w), &m), &s) in values
+                    .iter()
+                    .zip(&self.spec.weights)
+                    .zip(means)
+                    .zip(stds)
+                {
+                    score += ((x - m) / s) * w;
+                }
+            }
+            _ => {
+                for (&x, &w) in values.iter().zip(&self.spec.weights) {
+                    score += x * w;
+                }
+            }
+        }
+        score
+    }
+}
+
+impl RankingModel for LinearRankModel {
+    fn model_format(&self) -> &'static str {
+        LINEAR_JSON_MODEL_FORMAT
+    }
+
+    fn required_features(&self) -> &[String] {
+        &self.metadata.feature_names
+    }
+
+    fn metadata(&self) -> Option<&ModelFeatureMetadata> {
+        Some(&self.metadata)
+    }
+
+    fn score_batch(&self, rows: &[FactorRow]) -> anyhow::Result<Vec<ScoredRow>> {
+        let vectors = build_preprocessed_feature_batch(rows, &self.metadata, &self.preprocessor)?;
+        let mut scored = Vec::with_capacity(rows.len());
+        for (row, vector) in rows.iter().zip(vectors) {
+            let raw_score = self.predict_values(&vector.values);
             scored.push(ScoredRow {
                 code: row.code.clone(),
                 raw_score,
@@ -134,7 +294,12 @@ impl ModelRegistry {
         let metadata: ModelFeatureMetadata =
             serde_json::from_slice(&std::fs::read(metadata_path)?)?;
         match metadata.model_format.as_str() {
-            DEFAULT_MODEL_FORMAT => Ok(Box::new(LightGbmModel::load(model_path, metadata_path)?)),
+            DEFAULT_MODEL_FORMAT => {
+                Ok(Box::new(LightGbmModel::from_metadata(model_path, metadata)?))
+            }
+            LINEAR_JSON_MODEL_FORMAT => {
+                Ok(Box::new(LinearRankModel::from_metadata(model_path, metadata)?))
+            }
             other => anyhow::bail!("unsupported model_format: {other}"),
         }
     }
@@ -144,7 +309,15 @@ impl ModelRegistry {
         let metadata: ModelFeatureMetadata =
             serde_json::from_slice(&std::fs::read(&metadata_path)?)?;
         let model_path = model_dir.join(&metadata.model_file);
-        Self::load_from_paths(&model_path, &metadata_path)
+        match metadata.model_format.as_str() {
+            DEFAULT_MODEL_FORMAT => {
+                Ok(Box::new(LightGbmModel::from_metadata(&model_path, metadata)?))
+            }
+            LINEAR_JSON_MODEL_FORMAT => {
+                Ok(Box::new(LinearRankModel::from_metadata(&model_path, metadata)?))
+            }
+            other => anyhow::bail!("unsupported model_format: {other}"),
+        }
     }
 
     pub fn resolve_model_file(model_dir: &Path) -> anyhow::Result<PathBuf> {
@@ -367,6 +540,10 @@ fn resolve_complete_model_dir(
     } else {
         model_dir.join(DEFAULT_MODEL_FILE)
     };
+    let expected_model_file = model_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(DEFAULT_MODEL_FILE);
     match (model_path.exists(), metadata_path.exists()) {
         (true, true) => Ok(ResolvedMethodModelArtifacts {
             model_path: Some(model_path),
@@ -376,15 +553,17 @@ fn resolve_complete_model_dir(
         }),
         (false, false) => {
             anyhow::bail!(
-                "missing default {} model artifacts under {}: expected model.txt and model_metadata.json",
+                "missing default {} model artifacts under {}: expected {} and model_metadata.json",
                 method.as_str(),
-                model_dir.display()
+                model_dir.display(),
+                expected_model_file
             )
         }
         _ => anyhow::bail!(
-            "incomplete default {} model artifacts under {}: expected model.txt and model_metadata.json",
+            "incomplete default {} model artifacts under {}: expected {} and model_metadata.json",
             method.as_str(),
-            model_dir.display()
+            model_dir.display(),
+            expected_model_file
         ),
     }
 }

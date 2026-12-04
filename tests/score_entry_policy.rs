@@ -118,4 +118,82 @@ fn metadata_policy_checks_actual_model_file_before_applying_thresholds() {
     );
 }
 
+#[test]
+fn breadth_and_sentiment_cycle_gates_operate_independently_of_raw_score_for_debeta_models() {
+    use chrono::NaiveDate;
+    use stock_select::engine::entry::EntryContext;
+
+    let gate: ScoreEntryGate = serde_json::from_value(serde_json::json!({
+        "open_min_score": 0.0,
+        "discard_below_score": -0.2,
+        "top_n": 3,
+        "blocked_environments": ["weak"],
+        "min_candidates": 6,
+        "blocked_sentiment_phases": ["ebb", "climax"],
+        "score_threshold_enabled": false
+    }))
+    .unwrap();
+    gate.validate().unwrap();
+
+    let day = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+    let ok_ctx = EntryContext {
+        pick_date: day,
+        candidate_count: 8,
+        environment_state: Some("neutral"),
+        sentiment_phase: Some("launch"),
+        intraday: false,
+    };
+    // De-Beta model raw_score can be negative and still Open when rank, env, breadth & sentiment pass.
+    assert_eq!(
+        gate.decide_with_context(Some(-0.5), Some(1), &ok_ctx).action,
+        EntryAction::Open
+    );
+
+    // Cold day breadth < min_candidates -> Observe
+    let cold_ctx = EntryContext {
+        candidate_count: 4,
+        ..ok_ctx.clone()
+    };
+    let cold = gate.decide_with_context(Some(0.5), Some(1), &cold_ctx);
+    assert_eq!(cold.action, EntryAction::Observe);
+    assert!(cold.reason.contains("广度"));
+
+    // Blocked sentiment phase -> Observe
+    let ebb_ctx = EntryContext {
+        sentiment_phase: Some("ebb"),
+        ..ok_ctx.clone()
+    };
+    let ebb = gate.decide_with_context(Some(0.5), Some(1), &ebb_ctx);
+    assert_eq!(ebb.action, EntryAction::Observe);
+    assert!(ebb.reason.contains("情绪"));
+
+    // Missing sentiment phase when blocked_sentiment_phases is configured -> Observe
+    let missing_sent_ctx = EntryContext {
+        sentiment_phase: None,
+        ..ok_ctx.clone()
+    };
+    let missing_sent = gate.decide_with_context(Some(0.5), Some(1), &missing_sent_ctx);
+    assert_eq!(missing_sent.action, EntryAction::Observe);
+    assert!(missing_sent.reason.contains("情绪"));
+
+    // Invalid sentiment phase in gate config is rejected
+    let invalid: ScoreEntryGate = serde_json::from_value(serde_json::json!({
+        "open_min_score": 0.0,
+        "discard_below_score": -0.2,
+        "top_n": 2,
+        "blocked_sentiment_phases": ["unknown_phase"]
+    }))
+    .unwrap();
+    assert!(invalid.validate().is_err());
+}
+
+#[test]
+fn legacy_gate_serialization_omits_default_extension_fields() {
+    let serialized = serde_json::to_value(gate()).unwrap();
+    let obj = serialized.as_object().unwrap();
+    assert!(!obj.contains_key("min_candidates"));
+    assert!(!obj.contains_key("blocked_sentiment_phases"));
+    assert!(!obj.contains_key("score_threshold_enabled"));
+}
+
 use chrono::Datelike;

@@ -537,3 +537,109 @@ fn model_registry_rejects_unknown_model_format() {
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn model_registry_loads_linear_json_and_applies_batch_preprocess() {
+    use stock_select::engine::inference::ModelRegistry;
+
+    let temp = tempfile::tempdir().unwrap();
+    let model_dir = temp.path().join("models/pbm");
+    std::fs::create_dir_all(&model_dir).unwrap();
+    std::fs::write(
+        model_dir.join("weights.json"),
+        serde_json::json!({
+            "schema_version": 1,
+            "intercept": 0.5,
+            "feature_names": ["f1", "f2"],
+            "weights": [2.0, -1.0]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        model_dir.join("model_metadata.json"),
+        serde_json::json!({
+            "model_format": "linear_json",
+            "model_file": "weights.json",
+            "preprocess": "day_rank",
+            "numeric_columns": ["f1", "f2"],
+            "categorical_columns": [],
+            "categorical_levels": {},
+            "categorical_encoding": "one_hot",
+            "feature_names": ["f1", "f2"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let resolved = resolve_method_model_artifacts(Method::Pbm, temp.path()).unwrap();
+    assert_eq!(resolved.model_path, Some(model_dir.join("weights.json")));
+
+    let model = ModelRegistry::load_dir(&model_dir).unwrap();
+    assert_eq!(model.model_format(), "linear_json");
+    assert_eq!(model.required_features(), &["f1", "f2"]);
+
+    let mut row_a = FactorRow::new("000001.SZ", Method::Pbm);
+    row_a
+        .factors
+        .insert("f1".to_string(), FactorValue::Number(10.0));
+    row_a
+        .factors
+        .insert("f2".to_string(), FactorValue::Number(100.0));
+
+    let mut row_b = FactorRow::new("000002.SZ", Method::Pbm);
+    row_b
+        .factors
+        .insert("f1".to_string(), FactorValue::Number(30.0));
+    row_b
+        .factors
+        .insert("f2".to_string(), FactorValue::Number(50.0));
+
+    // day_rank on 2 rows:
+    // f1: row_a -> -1.0, row_b -> +1.0
+    // f2: row_a -> +1.0, row_b -> -1.0
+    // score = 0.5 + 2.0 * f1 - 1.0 * f2
+    // row_a: 0.5 - 2.0 - 1.0 = -2.5
+    // row_b: 0.5 + 2.0 + 1.0 = +3.5
+    let scored = model.score_batch(&[row_a, row_b]).unwrap();
+    assert_eq!(scored.len(), 2);
+    assert!((scored[0].raw_score - (-2.5)).abs() < 1e-12);
+    assert!((scored[1].raw_score - 3.5).abs() < 1e-12);
+    assert_eq!(scored[0].feature_vector.as_ref().unwrap().values, vec![-1.0, 1.0]);
+    assert_eq!(scored[1].feature_vector.as_ref().unwrap().values, vec![1.0, -1.0]);
+}
+
+#[test]
+fn linear_json_rejects_mismatched_feature_names_or_invalid_weights() {
+    use stock_select::engine::inference::ModelRegistry;
+
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("weights.json"),
+        serde_json::json!({
+            "schema_version": 1,
+            "intercept": 0.0,
+            "feature_names": ["wrong_name"],
+            "weights": [1.0]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        temp.path().join("model_metadata.json"),
+        serde_json::json!({
+            "model_format": "linear_json",
+            "model_file": "weights.json",
+            "preprocess": "none",
+            "numeric_columns": ["f1"],
+            "categorical_columns": [],
+            "categorical_levels": {},
+            "categorical_encoding": "one_hot",
+            "feature_names": ["f1"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    assert!(ModelRegistry::load_dir(temp.path()).is_err());
+}

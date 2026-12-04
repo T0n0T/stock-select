@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
+use crate::environment::sentiment_cycle::SentimentPhase;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EntryAction {
@@ -17,6 +19,7 @@ pub struct EntryContext<'a> {
     pub pick_date: NaiveDate,
     pub candidate_count: usize,
     pub environment_state: Option<&'a str>,
+    pub sentiment_phase: Option<&'a str>,
     pub intraday: bool,
 }
 impl EntryAction {
@@ -50,6 +53,14 @@ impl EntryAssessment {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScoreEntryGate {
@@ -58,16 +69,28 @@ pub struct ScoreEntryGate {
     pub top_n: usize,
     #[serde(default)]
     pub blocked_environments: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_candidates: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_sentiment_phases: Vec<String>,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub score_threshold_enabled: bool,
 }
 
 impl ScoreEntryGate {
     pub fn validate(&self) -> anyhow::Result<()> {
-        if !self.open_min_score.is_finite()
-            || !self.discard_below_score.is_finite()
-            || self.discard_below_score > self.open_min_score
-            || self.top_n == 0
+        if self.top_n == 0 {
+            anyhow::bail!("invalid score entry thresholds or top_n");
+        }
+        if self.score_threshold_enabled
+            && (!self.open_min_score.is_finite()
+                || !self.discard_below_score.is_finite()
+                || self.discard_below_score > self.open_min_score)
         {
             anyhow::bail!("invalid score entry thresholds or top_n");
+        }
+        if self.min_candidates == Some(0) {
+            anyhow::bail!("min_candidates must be at least 1 when set");
         }
         if self
             .blocked_environments
@@ -75,6 +98,13 @@ impl ScoreEntryGate {
             .any(|env| !matches!(env.as_str(), "weak" | "neutral" | "strong"))
         {
             anyhow::bail!("unknown blocked environment");
+        }
+        if self
+            .blocked_sentiment_phases
+            .iter()
+            .any(|phase| SentimentPhase::parse(phase).is_none())
+        {
+            anyhow::bail!("unknown blocked sentiment phase");
         }
         Ok(())
     }
@@ -85,28 +115,63 @@ impl ScoreEntryGate {
         rank: Option<usize>,
         environment: Option<&str>,
     ) -> EntryAssessment {
-        let (action, reason) = match raw_score.filter(|score| score.is_finite()) {
-            None => (EntryAction::Observe, "缺少原始分数"),
-            Some(score) if score < self.discard_below_score => {
-                (EntryAction::Discard, "低于丢弃门槛")
-            }
-            Some(_) if !matches!(environment, Some("weak" | "neutral" | "strong")) => {
-                (EntryAction::Observe, "缺少环境判断")
-            }
-            Some(_)
-                if self
-                    .blocked_environments
-                    .iter()
-                    .any(|env| Some(env.as_str()) == environment) =>
-            {
-                (EntryAction::Observe, "当前环境暂停开仓")
-            }
-            Some(_) if rank.is_none_or(|rank| rank == 0) => (EntryAction::Observe, "缺少有效排名"),
-            Some(_) if rank.is_some_and(|rank| rank > self.top_n) => {
-                (EntryAction::Observe, "超出开仓名额")
-            }
-            Some(score) if score < self.open_min_score => (EntryAction::Observe, "未达开仓门槛"),
-            Some(_) => (EntryAction::Open, "分数与环境通过"),
+        let ctx = EntryContext {
+            pick_date: NaiveDate::MIN,
+            candidate_count: usize::MAX,
+            environment_state: environment,
+            sentiment_phase: None,
+            intraday: false,
+        };
+        self.decide_with_context(raw_score, rank, &ctx)
+    }
+
+    pub fn decide_with_context(
+        &self,
+        raw_score: Option<f64>,
+        rank: Option<usize>,
+        ctx: &EntryContext<'_>,
+    ) -> EntryAssessment {
+        let valid_score = raw_score.filter(|score| score.is_finite());
+        let (action, reason) = if self.score_threshold_enabled && valid_score.is_none() {
+            (EntryAction::Observe, "缺少原始分数")
+        } else if self.score_threshold_enabled
+            && valid_score.is_some_and(|score| score < self.discard_below_score)
+        {
+            (EntryAction::Discard, "低于丢弃门槛")
+        } else if !matches!(ctx.environment_state, Some("weak" | "neutral" | "strong")) {
+            (EntryAction::Observe, "缺少环境判断")
+        } else if self
+            .blocked_environments
+            .iter()
+            .any(|env| Some(env.as_str()) == ctx.environment_state)
+        {
+            (EntryAction::Observe, "当前环境暂停开仓")
+        } else if !self.blocked_sentiment_phases.is_empty() && ctx.sentiment_phase.is_none() {
+            (EntryAction::Observe, "缺少情绪周期判断")
+        } else if !self.blocked_sentiment_phases.is_empty()
+            && self
+                .blocked_sentiment_phases
+                .iter()
+                .any(|phase| Some(phase.as_str()) == ctx.sentiment_phase)
+        {
+            (EntryAction::Observe, "当前情绪周期暂停开仓")
+        } else if self
+            .min_candidates
+            .is_some_and(|min_c| ctx.candidate_count < min_c)
+        {
+            (EntryAction::Observe, "候选广度不足")
+        } else if rank.is_none_or(|rank| rank == 0) {
+            (EntryAction::Observe, "缺少有效排名")
+        } else if rank.is_some_and(|rank| rank > self.top_n) {
+            (EntryAction::Observe, "超出开仓名额")
+        } else if self.score_threshold_enabled
+            && valid_score.is_some_and(|score| score < self.open_min_score)
+        {
+            (EntryAction::Observe, "未达开仓门槛")
+        } else if self.score_threshold_enabled {
+            (EntryAction::Open, "分数与环境通过")
+        } else {
+            (EntryAction::Open, "环境与广度通过")
         };
         EntryAssessment {
             action,
@@ -199,10 +264,10 @@ pub fn assess_ranked_entries_with_context(
                 match policy.applicability(&policy.model_sha256, ctx.pick_date, ctx.intraday) {
                     Some(reason) => EntryAssessment::observe(reason),
                     None => {
-                        let mut assessment = policy.gate.decide(
+                        let mut assessment = policy.gate.decide_with_context(
                             row.raw_model_score,
                             Some(row.model_rank),
-                            ctx.environment_state,
+                            ctx,
                         );
                         assessment.research = policy.status == "research";
                         assessment
@@ -225,6 +290,7 @@ pub fn assess_ranked_entries(
         pick_date: day,
         candidate_count: rows.len(),
         environment_state: environment,
+        sentiment_phase: None,
         intraday,
     };
     assess_ranked_entries_with_context(rows, binding, &ctx);

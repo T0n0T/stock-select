@@ -160,11 +160,26 @@ pub fn run_selection(request: SelectionRunRequest) -> anyhow::Result<SelectionRu
         request.method,
         request.intraday,
     )?;
+    let sentiment_cycle = if !request.intraday && !request.duckdb_path.trim().is_empty() {
+        crate::db::open_duckdb(&request.duckdb_path)
+            .ok()
+            .and_then(|conn| {
+                crate::environment::sentiment_cycle::assess_sentiment_cycle_from_duckdb(
+                    &conn,
+                    request.pick_date,
+                )
+                .ok()
+                .flatten()
+            })
+    } else {
+        None
+    };
     if entry_binding.is_some() || request.method == Method::Scm {
         let entry_ctx = EntryContext {
             pick_date: request.pick_date,
             candidate_count: ranked.len(),
             environment_state: request.environment.as_ref().map(|env| env.state.as_str()),
+            sentiment_phase: sentiment_cycle.as_ref().map(|cycle| cycle.phase.as_str()),
             intraday: request.intraday,
         };
         assess_ranked_entries_with_context(&mut ranked, entry_binding.as_ref(), &entry_ctx);
@@ -182,32 +197,36 @@ pub fn run_selection(request: SelectionRunRequest) -> anyhow::Result<SelectionRu
         .and_then(|path| sha256_file_hex(path).ok());
     let provenance = ArtifactProvenance::current(model_sha256);
     let store = ArtifactStore::new(&request.runtime_root);
+    let mut run_payload = json!({
+        "intraday": request.intraday,
+        "pick_date": request.pick_date,
+        "model_path": model_artifacts.model_path,
+        "metadata_path": model_artifacts.metadata_path,
+        "score_entry_policy": entry_binding.as_ref().map(|(policy, _)| policy),
+        "candidate_source": display_candidate_source(&request.runtime_root, &request.candidates_path),
+        "environment": {
+            "state": request.environment.as_ref().map(|env| env.state.as_str()),
+            "reason": request.environment.as_ref().and_then(|env| env.reason.as_deref()),
+            "source": request.environment.as_ref().map(|env| env.source.as_str()),
+            "interval_start": request.environment.as_ref().and_then(|env| env.interval_start),
+            "interval_end": request.environment.as_ref().and_then(|env| env.interval_end),
+        },
+        "record": {
+            "enabled": request.record,
+            "window_trading_days": request.record_window_trading_days,
+            "limit": request.record_limit,
+        },
+        "rows": ranked.len(),
+    });
+    if let (Some(cycle), Some(object)) = (&sentiment_cycle, run_payload.as_object_mut()) {
+        object.insert("sentiment_cycle".to_string(), json!(cycle));
+    }
     store.write_enveloped(
         &paths.run_path(),
         request.method,
         &artifact_key,
         provenance.clone(),
-        json!({
-            "intraday": request.intraday,
-            "pick_date": request.pick_date,
-            "model_path": model_artifacts.model_path,
-            "metadata_path": model_artifacts.metadata_path,
-            "score_entry_policy": entry_binding.as_ref().map(|(policy, _)| policy),
-            "candidate_source": display_candidate_source(&request.runtime_root, &request.candidates_path),
-            "environment": {
-                "state": request.environment.as_ref().map(|env| env.state.as_str()),
-                "reason": request.environment.as_ref().and_then(|env| env.reason.as_deref()),
-                "source": request.environment.as_ref().map(|env| env.source.as_str()),
-                "interval_start": request.environment.as_ref().and_then(|env| env.interval_start),
-                "interval_end": request.environment.as_ref().and_then(|env| env.interval_end),
-            },
-            "record": {
-                "enabled": request.record,
-                "window_trading_days": request.record_window_trading_days,
-                "limit": request.record_limit,
-            },
-            "rows": ranked.len(),
-        }),
+        run_payload,
     )?;
     store.write_enveloped(
         &paths.candidates_path(),
