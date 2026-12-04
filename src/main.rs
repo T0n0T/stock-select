@@ -60,6 +60,7 @@ enum Commands {
     ModelPredict(ModelPredictArgs),
     Completions(CompletionsArgs),
     FactorManifest,
+    MarketRegime(MarketRegimeArgs),
 }
 
 #[derive(Debug, Args)]
@@ -258,6 +259,18 @@ struct ModelPredictArgs {
 }
 
 #[derive(Debug, Args)]
+struct MarketRegimeArgs {
+    #[arg(long)]
+    start_date: NaiveDate,
+
+    #[arg(long)]
+    end_date: NaiveDate,
+
+    #[arg(long)]
+    duckdb_path: Option<String>,
+}
+
+#[derive(Debug, Args)]
 struct RunArgs {
     #[command(flatten)]
     method: MethodArgs,
@@ -348,6 +361,19 @@ fn main() -> anyhow::Result<()> {
         Commands::FactorManifest => {
             let manifest = stock_select::factors::manifest::build_factor_manifest();
             println!("{}", serde_json::to_string_pretty(&manifest)?);
+            Ok(())
+        }
+        Commands::MarketRegime(args) => {
+            let duckdb_path =
+                stock_select::config::resolve_duckdb_path_from_env(args.duckdb_path.as_deref())?;
+            let conn = stock_select::db::open_duckdb(&duckdb_path)?;
+            let series =
+                stock_select::environment::market_regime::assess_market_regime_series_from_duckdb(
+                    &conn,
+                    args.start_date,
+                    args.end_date,
+                )?;
+            println!("{}", serde_json::to_string_pretty(&series)?);
             Ok(())
         }
     }

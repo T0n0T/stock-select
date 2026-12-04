@@ -34,6 +34,7 @@ from ml.dataset.schema import (
     INDEX_CONTEXT_FACTOR_PREFIXES,
     LABEL_COLUMNS,
     MA25_TRAINING_CATEGORICAL_COLUMNS,
+    MARKET_REGIME_CONTEXT_COLUMNS,
     METHOD_RAW_FACTOR_COLUMNS,
     REVIEW_METADATA_COLUMNS,
     STK_FACTOR_PRO_RAW_FACTOR_COLUMNS,
@@ -54,8 +55,10 @@ from ml.dataset.builder import (
     RankDatasetBuilder,
     build_dataset_rows,
     dataset_summary,
+    flatten_market_regime_record,
     format_csv_value,
     infer_listing_board,
+    load_market_regime_by_date,
     normalize_env,
     normalize_verdict,
     write_dataset,
@@ -237,6 +240,17 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         default=[],
         help="Optional local feature CSV(s), joined by date plus code/symbol/ts_code.",
     )
+    parser.add_argument(
+        "--include-market-regime",
+        action="store_true",
+        help="Attach daily EOD market environment and sentiment context via stock-select-rs market-regime (ignored for --intraday).",
+    )
+    parser.add_argument(
+        "--binary",
+        type=Path,
+        default=None,
+        help="Optional path to stock-select-rs binary for --include-market-regime.",
+    )
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -286,6 +300,17 @@ def main_from_args(args: argparse.Namespace) -> int:
     benchmark_prices = fetch_benchmark_price_rows(duckdb_path, query_start, query_end)
     external_features, external_warnings = load_external_feature_rows(args.external_feature_csv, method=args.method)
     warnings.extend(external_warnings)
+    market_regime_by_date: dict[str, dict[str, Any]] | None = None
+    if bool(getattr(args, "include_market_regime", False)):
+        if intraday:
+            warnings.append("skipped_market_regime_for_intraday")
+        else:
+            market_regime_by_date = load_market_regime_by_date(
+                args.start_date,
+                args.end_date,
+                binary=getattr(args, "binary", None),
+                duckdb_path=duckdb_path,
+            )
     rows = build_dataset_rows(
         training_input_rows,
         prices,
@@ -293,6 +318,7 @@ def main_from_args(args: argparse.Namespace) -> int:
         external_features_by_key=external_features,
         benchmark_price_rows=benchmark_prices,
         label_scheme=label_scheme,
+        market_regime_by_date=market_regime_by_date,
     )
     write_dataset(
         rows,

@@ -9,6 +9,7 @@ from typing import Any, Sequence
 from .schema import (
     DEFAULT_METHOD,
     LABEL_COLUMNS,
+    MARKET_REGIME_CONTEXT_COLUMNS,
     dataset_columns_for_method,
     dataset_columns_for_rows,
     format_csv_value,
@@ -18,6 +19,88 @@ from .schema import (
 )
 from .labels import LABEL_SCHEME_LEGACY, ForwardLabelBuilder, _validate_label_scheme, round4
 from .loader import ExternalFeatureKey, merge_external_feature_values
+
+
+def flatten_market_regime_record(record: dict[str, Any]) -> dict[str, Any]:
+    """将 Rust `DailyMarketRegime` JSON 扁平化为数据集日度上下文列（非排序输入）。"""
+    facts = record.get("facts") or {}
+    env_score = record.get("env_score") or {}
+    cycle = record.get("sentiment_cycle") or {}
+    return {
+        "market_env_score": env_score.get("total_score"),
+        "market_env_profit_score": env_score.get("profit_score"),
+        "market_env_speculation_score": env_score.get("speculation_score"),
+        "market_env_resilience_score": env_score.get("resilience_score"),
+        "market_env_trend_score": env_score.get("trend_score"),
+        "market_env_state_5": env_score.get("state_5"),
+        "sentiment_phase": record.get("sentiment_phase"),
+        "sentiment_limit_up_count": facts.get("limit_up_count"),
+        "sentiment_limit_up_ma5": cycle.get("limit_up_ma5"),
+        "sentiment_limit_up_ratio": record.get("limit_up_ratio"),
+        "sentiment_max_board": facts.get("max_board"),
+        "sentiment_board_chg": cycle.get("board_chg"),
+        "sentiment_broken_limit_count": facts.get("broken_limit_count"),
+        "sentiment_seal_rate": facts.get("seal_rate"),
+        "sentiment_promo_rate": facts.get("promo_rate"),
+        "sentiment_prev_limit_up_premium": facts.get("prev_limit_up_premium"),
+        "sentiment_prev_cold": cycle.get("prev_cold"),
+        "sentiment_weak_vetoed": record.get("weak_vetoed"),
+    }
+
+
+def resolve_stock_select_binary(binary: Path | None = None) -> Path:
+    """解析 `stock-select-rs` 可执行路径（优先显式参数，其次 target/release、target/debug、PATH）。"""
+    import shutil
+
+    if binary is not None:
+        return Path(binary)
+    project_root = Path(__file__).resolve().parents[2]
+    candidates = [
+        candidate
+        for candidate in (
+            project_root / "target" / "release" / "stock-select-rs",
+            project_root / "target" / "debug" / "stock-select-rs",
+        )
+        if candidate.is_file()
+    ]
+    if candidates:
+        return max(candidates, key=lambda path: path.stat().st_mtime)
+    found = shutil.which("stock-select-rs")
+    if found:
+        return Path(found)
+    raise FileNotFoundError(
+        "stock-select-rs binary not found; build it with `cargo build --bin stock-select-rs` or pass --binary."
+    )
+
+
+def load_market_regime_by_date(
+    start_date: str,
+    end_date: str,
+    *,
+    binary: Path | None = None,
+    duckdb_path: str | None = None,
+) -> dict[str, dict[str, Any]]:
+    """调用 Rust `stock-select-rs market-regime` 批量读取日度市场水位分与情绪周期。"""
+    import subprocess
+
+    resolved_binary = resolve_stock_select_binary(binary)
+    cmd = [
+        str(resolved_binary),
+        "market-regime",
+        "--start-date",
+        str(start_date),
+        "--end-date",
+        str(end_date),
+    ]
+    if duckdb_path:
+        cmd.extend(["--duckdb-path", str(duckdb_path)])
+    completed = subprocess.run(cmd, check=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    records = json.loads(completed.stdout)
+    return {
+        str(item["trade_date"]): flatten_market_regime_record(item)
+        for item in records
+        if isinstance(item, dict) and item.get("trade_date")
+    }
 
 
 def normalize_verdict(value: Any) -> str:
@@ -45,10 +128,12 @@ class RankDatasetBuilder:
         external_features_by_key: dict[ExternalFeatureKey, dict[str, Any]] | None = None,
         benchmark_price_rows: Sequence[dict[str, Any]] | None = None,
         label_scheme: str = LABEL_SCHEME_LEGACY,
+        market_regime_by_date: dict[str, dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         dataset_columns = dataset_columns_for_method(method)
         dataset_column_set = set(dataset_columns)
         external_features_by_key = external_features_by_key or {}
+        regime_map = market_regime_by_date or {}
         benchmark_returns_by_date = {
             str(selection_row.get("date")): self._labels.compute_t1_open_to_t3_close_return(
                 benchmark_price_rows or (), str(selection_row.get("date"))
@@ -75,6 +160,10 @@ class RankDatasetBuilder:
             if "listing_board" in dataset_column_set and format_csv_value(row.get("listing_board")) == "":
                 row["listing_board"] = infer_listing_board(row.get("code"))
             merge_external_feature_values(row, external_features_by_key, method=method)
+            if regime_map:
+                day_regime = regime_map.get(str(row.get("date")), {})
+                for col in MARKET_REGIME_CONTEXT_COLUMNS:
+                    row[col] = day_regime.get(col, "")
             row.update(self._labels.compute_forward_labels(symbol_rows, str(row.get("date"))))
             benchmark_return = benchmark_returns_by_date.get(str(row.get("date")))
             row["benchmark_csi300_ret_t1_open_to_t3_close"] = benchmark_return

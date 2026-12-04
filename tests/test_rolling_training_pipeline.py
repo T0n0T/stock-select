@@ -36,6 +36,7 @@ def _synthetic_dataset(n_days: int = 30, per_day: int = 8) -> list[dict[str, obj
                     "f_noise": f"{noise:.6f}",
                     "market_up_ratio": f"{0.5 + 0.2 * np.sin(day_idx / 4.0):.4f}",
                     "env": "strong" if day_idx % 2 == 0 else "neutral",
+                    "sentiment_phase": "launch" if day_idx % 3 == 0 else ("ebb" if day_idx % 3 == 1 else "diffuse"),
                 }
             )
     return rows
@@ -250,8 +251,191 @@ class RollingTrainingPipelineTest(unittest.TestCase):
             self.assertEqual(exit_code, 0)
             report = json.loads((out_dir / "rolling_report.json").read_text(encoding="utf-8"))
             self.assertGreaterEqual(len(report["folds"]), 2)
+            self.assertIn("effective_sample_size", report["folds"][0])
+            self.assertIn("sentiment_phase_summary", report)
+            self.assertIn("breadth_summary", report)
             self.assertTrue((out_dir / "weights.json").is_file())
             self.assertTrue((out_dir / "model_metadata.json").is_file())
+
+    def test_market_regime_context_columns_attach_to_dataset_and_stay_out_of_ranking_features(self):
+        from ml.dataset.builder import build_dataset_rows, flatten_market_regime_record
+        from ml.dataset.schema import MARKET_REGIME_CONTEXT_COLUMNS, dataset_columns_for_rows
+        from ml.training.features import select_feature_columns
+
+        rust_regime = {
+            "trade_date": "2026-11-20",
+            "facts": {
+                "limit_up_count": 72,
+                "max_board": 5,
+                "broken_limit_count": 18,
+                "seal_rate": 0.8,
+                "promo_rate": 0.25,
+                "prev_limit_up_premium": 1.85,
+            },
+            "env_score": {
+                "total_score": 68.5,
+                "profit_score": 72.0,
+                "speculation_score": 65.0,
+                "resilience_score": 70.0,
+                "trend_score": 64.0,
+                "state_5": "lean_strong",
+                "compat_env": "strong",
+            },
+            "sentiment_cycle": {
+                "limit_up_ma5": 48.0,
+                "board_chg": 2,
+                "prev_cold": True,
+            },
+            "sentiment_phase": "launch",
+            "limit_up_ratio": 1.5,
+            "weak_vetoed": False,
+        }
+        flat = flatten_market_regime_record(rust_regime)
+        self.assertEqual(flat["sentiment_phase"], "launch")
+        self.assertAlmostEqual(flat["market_env_score"], 68.5)
+        self.assertAlmostEqual(flat["sentiment_seal_rate"], 0.8)
+        self.assertAlmostEqual(flat["sentiment_promo_rate"], 0.25)
+
+        rows = build_dataset_rows(
+            [{"date": "2026-11-20", "code": "000001.SZ", "name": "平安银行", "env": "strong", "close": 12.0}],
+            {},
+            method="pbm",
+            market_regime_by_date={"2026-11-20": flat},
+        )
+        self.assertEqual(rows[0]["sentiment_phase"], "launch")
+        self.assertAlmostEqual(rows[0]["market_env_score"], 68.5)
+        cols = dataset_columns_for_rows(rows, method="pbm")
+        for col in MARKET_REGIME_CONTEXT_COLUMNS:
+            self.assertIn(col, cols)
+
+        # Market regime context columns MUST never leak into ranking X features.
+        num_cols, cat_cols = select_feature_columns(cols, feature_set="all", method="pbm")
+        for col in MARKET_REGIME_CONTEXT_COLUMNS:
+            self.assertNotIn(col, num_cols)
+            self.assertNotIn(col, cat_cols)
+
+    def test_icir_solver_respects_sample_weight_across_dates_and_min_market_score_gate(self):
+        from ml.training.models.linear import LinearRankAdapter
+
+        # Day 1: f0 is positively correlated (+1); Day 2: f0 is negatively correlated (-1).
+        # Heavy weight on Day 2 must flip the fitted f0 weight negative!
+        X = np.array([[1, 0], [2, 0], [3, 0], [1, 0], [2, 0], [3, 0]], dtype=float)
+        y = np.array([1, 2, 3, 3, 2, 1], dtype=float)
+        dates = ["2026-11-01"] * 3 + ["2026-11-02"] * 3
+
+        w_day2_heavy = np.array([0.1, 0.1, 0.1, 10.0, 10.0, 10.0], dtype=float)
+        adapter = LinearRankAdapter(solver="icir", feature_names=["f0", "f1"])
+        adapter.fit(X, y, sample_weight=w_day2_heavy, dates=dates)
+        self.assertLess(adapter.weights_[0], 0.0)
+
+        # Python min_market_score gate parity with Rust
+        gate = ScoreEntryGate(
+            open_min_score=0.0,
+            discard_below_score=-0.2,
+            top_n=2,
+            min_market_score=50.0,
+            score_threshold_enabled=False,
+        )
+        self.assertEqual(gate.decide(0.1, 1, "neutral", market_score=45.0).action, "observe")
+        self.assertEqual(gate.decide(0.1, 1, "neutral", market_score=55.0).action, "open")
+        self.assertEqual(ScoreEntryGate.from_dict(gate.to_dict()), gate)
+
+    def test_rank_dataset_cli_include_market_regime_eod_and_intraday_guard(self):
+        from unittest.mock import patch
+        from ml.dataset import rank_dataset
+
+        args_eod = rank_dataset.parse_args(
+            [
+                "--start-date",
+                "2026-11-20",
+                "--end-date",
+                "2026-11-20",
+                "--include-market-regime",
+            ]
+        )
+        self.assertTrue(args_eod.include_market_regime)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            runtime_root = root / "runtime"
+            runtime_root.mkdir()
+            out_eod = root / "out_eod"
+            out_intraday = root / "out_intraday"
+            sample_rows = [
+                {
+                    "date": "2026-11-20",
+                    "code": "000001.SZ",
+                    "name": "平安银行",
+                    "env": "strong",
+                    "close": 12.0,
+                }
+            ]
+            regime_stub = {
+                "2026-11-20": {
+                    "market_env_score": 68.5,
+                    "sentiment_phase": "launch",
+                }
+            }
+            with (
+                patch.object(rank_dataset, "load_candidate_rows", return_value=(list(sample_rows), [])),
+                patch.object(rank_dataset, "fetch_security_aliases", return_value={}),
+                patch.object(rank_dataset, "fetch_price_rows", return_value={}),
+                patch.object(rank_dataset, "fetch_benchmark_price_rows", return_value=[]),
+                patch.object(rank_dataset, "load_market_regime_by_date", return_value=regime_stub) as mock_regime,
+            ):
+                # EOD attaches regime context
+                eod_args = rank_dataset.parse_args(
+                    [
+                        "--runtime-root",
+                        str(runtime_root),
+                        "--duckdb-path",
+                        "dummy.duckdb",
+                        "--method",
+                        "pbm",
+                        "--start-date",
+                        "2026-11-20",
+                        "--end-date",
+                        "2026-11-20",
+                        "--output-dir",
+                        str(out_eod),
+                        "--include-market-regime",
+                    ]
+                )
+                self.assertEqual(rank_dataset.main_from_args(eod_args), 0)
+                mock_regime.assert_called_once_with(
+                    "2026-11-20",
+                    "2026-11-20",
+                    binary=None,
+                    duckdb_path="dummy.duckdb",
+                )
+                eod_csv = (out_eod / "rank_dataset.csv").read_text(encoding="utf-8")
+                self.assertIn("market_env_score", eod_csv)
+                self.assertIn("68.5", eod_csv)
+
+                # Intraday MUST NOT call EOD market_regime loader (no same-day EOD leakage)
+                mock_regime.reset_mock()
+                intraday_args = rank_dataset.parse_args(
+                    [
+                        "--runtime-root",
+                        str(runtime_root),
+                        "--duckdb-path",
+                        "dummy.duckdb",
+                        "--method",
+                        "pbm",
+                        "--start-date",
+                        "2026-11-20",
+                        "--end-date",
+                        "2026-11-20",
+                        "--output-dir",
+                        str(out_intraday),
+                        "--intraday",
+                        "--include-market-regime",
+                    ]
+                )
+                self.assertEqual(rank_dataset.main_from_args(intraday_args), 0)
+                mock_regime.assert_not_called()
+                summary = json.loads((out_intraday / "rank_dataset_summary.json").read_text(encoding="utf-8"))
+                self.assertIn("skipped_market_regime_for_intraday", summary["warnings"])
 
 
 if __name__ == "__main__":

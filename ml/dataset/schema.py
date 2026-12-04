@@ -43,6 +43,27 @@ REVIEW_METADATA_COLUMNS = [
     "llm_action",
     "risk_flags",
 ]
+MARKET_REGIME_CONTEXT_COLUMNS = [
+    "market_env_score",
+    "market_env_profit_score",
+    "market_env_speculation_score",
+    "market_env_resilience_score",
+    "market_env_trend_score",
+    "market_env_state_5",
+    "sentiment_phase",
+    "sentiment_limit_up_count",
+    "sentiment_limit_up_ma5",
+    "sentiment_limit_up_ratio",
+    "sentiment_max_board",
+    "sentiment_board_chg",
+    "sentiment_broken_limit_count",
+    "sentiment_seal_rate",
+    "sentiment_promo_rate",
+    "sentiment_prev_limit_up_premium",
+    "sentiment_prev_cold",
+    "sentiment_weak_vetoed",
+]
+MARKET_REGIME_CONTEXT_COLUMN_SET = set(MARKET_REGIME_CONTEXT_COLUMNS)
 LABEL_COLUMNS = [
     "ret3",
     "ret5",
@@ -123,15 +144,19 @@ def supports_dataset_column(method: str, column: str) -> bool:
 def dataset_columns_for_rows(rows: Sequence[dict[str, Any]], *, method: str) -> list[str]:
     columns = dataset_columns_for_method(method)
     known = set(columns)
+    present_keys = {key for row in rows for key in row}
+    regime = [
+        col for col in MARKET_REGIME_CONTEXT_COLUMNS if col in present_keys and col not in known
+    ]
+    known.update(regime)
     dynamic = sorted(
         {
             key
-            for row in rows
-            for key in row
+            for key in present_keys
             if is_index_context_factor_column(key) and key not in known
         }
     )
-    return columns + dynamic
+    return columns + regime + dynamic
 
 
 DATASET_COLUMNS = dataset_columns_for_method(DEFAULT_METHOD)

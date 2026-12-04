@@ -160,26 +160,33 @@ pub fn run_selection(request: SelectionRunRequest) -> anyhow::Result<SelectionRu
         request.method,
         request.intraday,
     )?;
-    let sentiment_cycle = if !request.intraday && !request.duckdb_path.trim().is_empty() {
+    let market_regime = if !request.intraday && !request.duckdb_path.trim().is_empty() {
         crate::db::open_duckdb(&request.duckdb_path)
             .ok()
             .and_then(|conn| {
-                crate::environment::sentiment_cycle::assess_sentiment_cycle_from_duckdb(
+                crate::environment::market_regime::assess_market_regime_series_from_duckdb(
                     &conn,
+                    request.pick_date,
                     request.pick_date,
                 )
                 .ok()
-                .flatten()
+                .and_then(|mut items| items.pop())
             })
     } else {
         None
     };
+    let sentiment_cycle = market_regime
+        .as_ref()
+        .and_then(|regime| regime.sentiment_cycle.clone());
     if entry_binding.is_some() || request.method == Method::Scm {
         let entry_ctx = EntryContext {
             pick_date: request.pick_date,
             candidate_count: ranked.len(),
             environment_state: request.environment.as_ref().map(|env| env.state.as_str()),
             sentiment_phase: sentiment_cycle.as_ref().map(|cycle| cycle.phase.as_str()),
+            market_score: market_regime
+                .as_ref()
+                .map(|regime| regime.env_score.total_score),
             intraday: request.intraday,
         };
         assess_ranked_entries_with_context(&mut ranked, entry_binding.as_ref(), &entry_ctx);
@@ -220,6 +227,9 @@ pub fn run_selection(request: SelectionRunRequest) -> anyhow::Result<SelectionRu
     });
     if let (Some(cycle), Some(object)) = (&sentiment_cycle, run_payload.as_object_mut()) {
         object.insert("sentiment_cycle".to_string(), json!(cycle));
+    }
+    if let (Some(regime), Some(object)) = (&market_regime, run_payload.as_object_mut()) {
+        object.insert("market_env_score".to_string(), json!(regime.env_score));
     }
     store.write_enveloped(
         &paths.run_path(),

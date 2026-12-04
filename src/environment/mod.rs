@@ -1,3 +1,4 @@
+pub mod market_regime;
 pub mod profiles;
 pub mod sentiment_cycle;
 
@@ -437,6 +438,69 @@ fn score_index_environment(
         total_score,
         state_hint,
     })
+}
+
+/// 复用原版单指数趋势评分（MA25/MA60 + MACD + 60 日箱体，单指数区间约 `[-9.0, +9.5]`），
+/// 按日序批量生成历史每日趋势分，供 `DailyMarketFacts` / `MarketEnvScore` 整合使用。
+pub(crate) fn score_index_environment_series(
+    closes_by_date: &[(NaiveDate, f64)],
+) -> std::collections::BTreeMap<NaiveDate, f64> {
+    let mut result = std::collections::BTreeMap::new();
+    let valid: Vec<(NaiveDate, f64)> = closes_by_date
+        .iter()
+        .copied()
+        .filter(|(_, close)| close.is_finite())
+        .collect();
+    if valid.len() < 61 {
+        return result;
+    }
+    let closes: Vec<f64> = valid.iter().map(|(_, close)| *close).collect();
+    let (_dif, dea, hist) = macd(&closes, 12, 26, 9);
+    for idx in 60..valid.len() {
+        let prefix = &closes[..=idx];
+        let latest = closes[idx];
+        let ma25 = mean_tail(prefix, 25);
+        let ma60 = mean_tail(prefix, 60);
+        let ma25_prev = mean_range(prefix, prefix.len() - 26, prefix.len() - 1);
+        let ma60_prev = mean_range(prefix, prefix.len() - 61, prefix.len() - 1);
+        let latest_hist = hist[idx];
+        let prev_hist = hist[idx - 1];
+        let latest_dea = dea[idx];
+        let prev_dea = dea[idx - 1];
+
+        let trend_score = if latest >= ma25 && ma25 >= ma60 && ma25 >= ma25_prev && ma60 >= ma60_prev
+        {
+            4.0
+        } else if latest >= ma25 && ma25 >= ma25_prev {
+            2.0
+        } else if latest < ma60 && ma25 < ma25_prev && ma60 < ma60_prev {
+            -5.0
+        } else if latest < ma25 && ma25 < ma25_prev {
+            -3.0
+        } else {
+            0.0
+        };
+        let macd_score = if latest_dea < 0.0 && latest_dea > prev_dea && latest_hist > 0.0 {
+            4.0
+        } else if latest_dea > 0.0 && latest_dea > prev_dea && latest_hist > 0.0 {
+            4.5
+        } else if latest_dea > 0.0 && latest_hist < 0.0 {
+            -3.0
+        } else if latest_hist < 0.0 && latest_hist < prev_hist {
+            -2.5
+        } else {
+            0.0
+        };
+        let box_score = if latest >= max_tail(prefix, 60) * 0.98 {
+            1.0
+        } else if latest <= min_tail(prefix, 60) * 1.05 {
+            -1.0
+        } else {
+            0.0
+        };
+        result.insert(valid[idx].0, round3(trend_score + macd_score + box_score));
+    }
+    result
 }
 
 fn upsert_environment_record(runtime_root: &Path, record: EnvironmentRecord) -> anyhow::Result<()> {

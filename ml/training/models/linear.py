@@ -113,15 +113,25 @@ class LinearRankAdapter:
         if dates is not None:
             groups = _day_groups(dates, len(X))
             for col in range(n_features):
-                daily_ics = [
-                    ic
-                    for rows in groups
-                    if (ic := _correlation(X[rows, col], y[rows], rank=True)) is not None
-                ]
+                daily_ics: list[float] = []
+                daily_weights: list[float] = []
+                for rows in groups:
+                    ic = _correlation(X[rows, col], y[rows], rank=True)
+                    if ic is None:
+                        continue
+                    w_day = float(np.sum(sample_weight[rows]))
+                    if w_day <= 0.0:
+                        continue
+                    daily_ics.append(ic)
+                    daily_weights.append(w_day)
                 if not daily_ics:
                     continue
-                mean_ic = float(np.mean(daily_ics))
-                std_ic = float(np.std(daily_ics))
+                ics_arr = np.asarray(daily_ics, dtype=float)
+                w_arr = np.asarray(daily_weights, dtype=float)
+                w_total = float(np.sum(w_arr))
+                mean_ic = float(np.sum(ics_arr * w_arr) / w_total)
+                var_ic = float(np.sum(w_arr * (ics_arr - mean_ic) ** 2) / w_total)
+                std_ic = float(np.sqrt(max(var_ic, 0.0)))
                 scores[col] = mean_ic / std_ic if std_ic > 1e-12 else mean_ic
         else:
             w_sum = float(np.sum(sample_weight))

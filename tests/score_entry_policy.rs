@@ -141,6 +141,7 @@ fn breadth_and_sentiment_cycle_gates_operate_independently_of_raw_score_for_debe
         candidate_count: 8,
         environment_state: Some("neutral"),
         sentiment_phase: Some("launch"),
+        market_score: Some(62.0),
         intraday: false,
     };
     // De-Beta model raw_score can be negative and still Open when rank, env, breadth & sentiment pass.
@@ -194,6 +195,45 @@ fn legacy_gate_serialization_omits_default_extension_fields() {
     assert!(!obj.contains_key("min_candidates"));
     assert!(!obj.contains_key("blocked_sentiment_phases"));
     assert!(!obj.contains_key("score_threshold_enabled"));
+    assert!(!obj.contains_key("min_market_score"));
+}
+
+#[test]
+fn min_market_score_gate_enforces_continuous_regime_threshold() {
+    use chrono::NaiveDate;
+    use stock_select::engine::entry::EntryContext;
+
+    let gate: ScoreEntryGate = serde_json::from_value(serde_json::json!({
+        "open_min_score": 0.0,
+        "discard_below_score": -0.2,
+        "top_n": 3,
+        "min_market_score": 50.0,
+        "score_threshold_enabled": false
+    }))
+    .unwrap();
+    gate.validate().unwrap();
+
+    let day = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+    let low_ctx = EntryContext {
+        pick_date: day,
+        candidate_count: 10,
+        environment_state: Some("neutral"),
+        sentiment_phase: Some("diffuse"),
+        market_score: Some(42.5),
+        intraday: false,
+    };
+    let low = gate.decide_with_context(Some(0.1), Some(1), &low_ctx);
+    assert_eq!(low.action, EntryAction::Observe);
+    assert!(low.reason.contains("水位"));
+
+    let ok_ctx = EntryContext {
+        market_score: Some(55.0),
+        ..low_ctx
+    };
+    assert_eq!(
+        gate.decide_with_context(Some(0.1), Some(1), &ok_ctx).action,
+        EntryAction::Open
+    );
 }
 
 use chrono::Datelike;

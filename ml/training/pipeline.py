@@ -71,6 +71,7 @@ class FittedFoldModel:
     feature_names: list[str]
     lightgbm_feature_names: list[str]
     train_rows: list[dict[str, Any]]
+    effective_sample_size: float = 0.0
 
 
 @dataclass
@@ -80,6 +81,8 @@ class RollingReplayResult:
     fold_summaries: list[dict[str, Any]]
     monthly_summary: dict[str, dict[str, Any]]
     overall_mean_rank_ic: float
+    sentiment_phase_summary: dict[str, dict[str, Any]] = field(default_factory=dict)
+    breadth_summary: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 class FoldRunner:
@@ -116,6 +119,7 @@ class FoldRunner:
         if self.recipe.weighter == "regime_similarity":
             regime_cols = list(self.recipe.regime_columns)
             regime_vectors = None
+            anchor_vector = None
             if regime_cols:
                 regime_vectors = np.array(
                     [
@@ -127,11 +131,23 @@ class FoldRunner:
                     ],
                     dtype=float,
                 )
+                # Use trailing 3 training days mean as smooth strictly-causal anchor.
+                unique_days = sorted(set(dates))
+                anchor_days = set(unique_days[-3:])
+                anchor_indices = [i for i, d in enumerate(dates) if d in anchor_days]
+                if anchor_indices:
+                    anchor_slice = regime_vectors[anchor_indices]
+                    with np.errstate(all="ignore"):
+                        anchor_vector = np.nanmean(anchor_slice, axis=0)
             weighter = RegimeSimilarityWeighter(
                 half_life_days=self.recipe.half_life_days,
                 similarity_scale=self.recipe.similarity_scale,
             )
-            return weighter.compute_weights(dates, regime_vectors=regime_vectors)
+            return weighter.compute_weights(
+                dates,
+                regime_vectors=regime_vectors,
+                anchor_vector=anchor_vector,
+            )
         raise ValueError(f"unsupported weighter: {self.recipe.weighter}")
 
     def _raw_targets(self, rows: Sequence[dict[str, Any]]) -> np.ndarray:
@@ -213,6 +229,8 @@ class FoldRunner:
             missing_mask=sel_mask,
         )
         sample_weight = self._compute_sample_weights(ordered_train)
+        w_sq_sum = float(np.sum(sample_weight * sample_weight))
+        ess = float((np.sum(sample_weight) ** 2) / w_sq_sum) if w_sq_sum > 1e-12 else 0.0
 
         adapter_kwargs = dict(self.recipe.adapter_params)
         adapter_kwargs["feature_names"] = feature_names
@@ -237,6 +255,7 @@ class FoldRunner:
             feature_names=feature_names,
             lightgbm_feature_names=safe_feature_names(feature_names),
             train_rows=ordered_train,
+            effective_sample_size=ess,
         )
 
     def predict_rows(
@@ -283,19 +302,19 @@ def _daily_rank_ic(rows: Sequence[dict[str, Any]], label_column: str) -> dict[st
     return result
 
 
-def _monthly_breakdown(rows: Sequence[dict[str, Any]], label_column: str, top_k: int = 3) -> dict[str, dict[str, Any]]:
-    by_month_day: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
-    for row in rows:
-        day = str(row["date"])
-        by_month_day[day[:7]][day].append(row)
-    daily_ics = _daily_rank_ic(rows, label_column)
+def _group_breakdown(
+    by_bucket_day: dict[str, dict[str, list[dict[str, Any]]]],
+    daily_ics: dict[str, float],
+    label_column: str,
+    top_k: int = 3,
+) -> dict[str, dict[str, Any]]:
     summary: dict[str, dict[str, Any]] = {}
-    for month, days_map in sorted(by_month_day.items()):
-        month_ics = [daily_ics[day] for day in days_map if day in daily_ics]
+    for bucket, days_map in sorted(by_bucket_day.items()):
+        bucket_ics = [daily_ics[day] for day in days_map if day in daily_ics]
         pool_vals: list[float] = []
         top_vals: list[float] = []
         row_count = 0
-        for day, day_rows in sorted(days_map.items()):
+        for _day, day_rows in sorted(days_map.items()):
             row_count += len(day_rows)
             ordered = sorted(day_rows, key=lambda r: (-float(r["candidate_score"]), str(r["code"])))
             day_targets = [val for r in ordered if (val := as_float(r.get(label_column))) is not None]
@@ -303,15 +322,43 @@ def _monthly_breakdown(rows: Sequence[dict[str, Any]], label_column: str, top_k:
             top_vals.extend(day_targets[:top_k])
         pool_mean = float(np.mean(pool_vals)) if pool_vals else None
         top_mean = float(np.mean(top_vals)) if top_vals else None
-        summary[month] = {
+        summary[bucket] = {
             "days": len(days_map),
             "rows": row_count,
-            "mean_rank_ic": float(np.mean(month_ics)) if month_ics else None,
+            "mean_rank_ic": float(np.mean(bucket_ics)) if bucket_ics else None,
             "pool_mean": pool_mean,
             f"top{top_k}_mean": top_mean,
             f"top{top_k}_excess": (top_mean - pool_mean) if (top_mean is not None and pool_mean is not None) else None,
         }
     return summary
+
+
+def _monthly_breakdown(rows: Sequence[dict[str, Any]], label_column: str, top_k: int = 3) -> dict[str, dict[str, Any]]:
+    by_month_day: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
+    for row in rows:
+        day = str(row["date"])
+        by_month_day[day[:7]][day].append(row)
+    return _group_breakdown(by_month_day, _daily_rank_ic(rows, label_column), label_column, top_k=top_k)
+
+
+def _sentiment_phase_breakdown(rows: Sequence[dict[str, Any]], label_column: str, top_k: int = 3) -> dict[str, dict[str, Any]]:
+    by_phase_day: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
+    for row in rows:
+        day = str(row["date"])
+        phase = str(row.get("sentiment_phase") or "unknown").strip().lower() or "unknown"
+        by_phase_day[phase][day].append(row)
+    return _group_breakdown(by_phase_day, _daily_rank_ic(rows, label_column), label_column, top_k=top_k)
+
+
+def _breadth_bucket_breakdown(rows: Sequence[dict[str, Any]], label_column: str, top_k: int = 3) -> dict[str, dict[str, Any]]:
+    by_day: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        by_day[str(row["date"])].append(row)
+    by_bucket_day: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
+    for day, day_rows in by_day.items():
+        bucket = "1-5" if len(day_rows) <= 5 else "6+"
+        by_bucket_day[bucket][day].extend(day_rows)
+    return _group_breakdown(by_bucket_day, _daily_rank_ic(rows, label_column), label_column, top_k=top_k)
 
 
 def _build_signal_bundle(rows: Sequence[dict[str, Any]]) -> SignalBundle:
@@ -398,6 +445,7 @@ class RollingTrainingPipeline:
                     "val_rows": len(val_rows),
                     "selected_feature_count": len(fitted.selected_numeric_columns),
                     "selected_numeric_columns": fitted.selected_numeric_columns,
+                    "effective_sample_size": round(fitted.effective_sample_size, 2),
                     "mean_rank_ic": float(np.mean(fold_ics)) if fold_ics else None,
                 }
             )
@@ -410,6 +458,8 @@ class RollingTrainingPipeline:
             fold_summaries=fold_summaries,
             monthly_summary=_monthly_breakdown(oof_rows, self.recipe.label_column),
             overall_mean_rank_ic=overall_ic,
+            sentiment_phase_summary=_sentiment_phase_breakdown(oof_rows, self.recipe.label_column),
+            breadth_summary=_breadth_bucket_breakdown(oof_rows, self.recipe.label_column),
         )
 
     def fit_production_model(
@@ -506,7 +556,7 @@ def main_from_args(args: argparse.Namespace) -> int:
         categorical_columns: list[str] = []
     else:
         numeric_columns, categorical_columns = select_feature_columns(
-            rows,
+            list(rows[0].keys()),
             feature_set="raw_numeric",
             method=args.method,
         )
@@ -551,6 +601,8 @@ def main_from_args(args: argparse.Namespace) -> int:
         "oof_row_count": len(result.oof_rows),
         "folds": result.fold_summaries,
         "monthly_summary": result.monthly_summary,
+        "sentiment_phase_summary": result.sentiment_phase_summary,
+        "breadth_summary": result.breadth_summary,
     }
     if not args.skip_production_export:
         report["model_artifacts"] = pipeline.fit_production_model(

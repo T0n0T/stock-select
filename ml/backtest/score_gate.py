@@ -27,6 +27,7 @@ class ScoreEntryGate:
     blocked_environments: tuple[str, ...] = ()
     min_candidates: int | None = None
     blocked_sentiment_phases: tuple[str, ...] = ()
+    min_market_score: float | None = None
     score_threshold_enabled: bool = True
 
     def __post_init__(self) -> None:
@@ -43,6 +44,14 @@ class ScoreEntryGate:
             raise ValueError("top_n must be a positive integer")
         if self.min_candidates is not None and (type(self.min_candidates) is not int or self.min_candidates <= 0):
             raise ValueError("min_candidates must be a positive integer")
+        if self.min_market_score is not None:
+            if (
+                isinstance(self.min_market_score, bool)
+                or not isinstance(self.min_market_score, (int, float))
+                or not isfinite(self.min_market_score)
+                or not (0.0 <= float(self.min_market_score) <= 100.0)
+            ):
+                raise ValueError("min_market_score must be finite within [0, 100]")
         if any(env not in {"weak", "neutral", "strong"} for env in self.blocked_environments):
             raise ValueError("unknown blocked environment")
         if any(phase not in SENTIMENT_PHASES for phase in self.blocked_sentiment_phases):
@@ -56,6 +65,7 @@ class ScoreEntryGate:
         *,
         candidate_count: int | None = None,
         sentiment_phase: str | None = None,
+        market_score: float | None = None,
     ) -> ScoreEntryDecision:
         if self.score_threshold_enabled:
             if raw_score is None or not isfinite(raw_score):
@@ -66,6 +76,11 @@ class ScoreEntryGate:
             return ScoreEntryDecision("observe", "missing_environment")
         if environment in self.blocked_environments:
             return ScoreEntryDecision("observe", "blocked_environment")
+        if self.min_market_score is not None:
+            if market_score is None or not isfinite(market_score):
+                return ScoreEntryDecision("observe", "missing_market_score")
+            if market_score < self.min_market_score:
+                return ScoreEntryDecision("observe", "below_min_market_score")
         if self.blocked_sentiment_phases:
             if sentiment_phase not in SENTIMENT_PHASES:
                 return ScoreEntryDecision("observe", "missing_sentiment_phase")
@@ -95,6 +110,8 @@ class ScoreEntryGate:
             payload["min_candidates"] = self.min_candidates
         if self.blocked_sentiment_phases:
             payload["blocked_sentiment_phases"] = list(self.blocked_sentiment_phases)
+        if self.min_market_score is not None:
+            payload["min_market_score"] = self.min_market_score
         if not self.score_threshold_enabled:
             payload["score_threshold_enabled"] = False
         return payload
@@ -108,6 +125,7 @@ class ScoreEntryGate:
             "blocked_environments",
             "min_candidates",
             "blocked_sentiment_phases",
+            "min_market_score",
             "score_threshold_enabled",
         }
         if not isinstance(raw, dict) or raw.keys() - allowed:
@@ -133,15 +151,18 @@ def filter_score_signals(
     environments: Mapping[str, str],
     *,
     sentiment_phases: Mapping[str, str] | None = None,
+    market_scores: Mapping[str, float] | None = None,
 ) -> SignalBundle:
     """保留信号日时间轴；不补选原排名之外的股票。输入必须为原始模型分数。"""
     phases = sentiment_phases or {}
+    scores = market_scores or {}
     filtered: dict[str, tuple[Any, ...]] = {}
     for day in signals.dates:
         day_rows = signals.rows_for_date(day)
         day_count = len(day_rows)
         env = environments.get(day)
         phase = phases.get(day)
+        m_score = scores.get(day)
         filtered[day] = tuple(
             row
             for row in day_rows
@@ -151,6 +172,7 @@ def filter_score_signals(
                 env,
                 candidate_count=day_count,
                 sentiment_phase=phase,
+                market_score=m_score,
             ).action
             == "open"
         )
