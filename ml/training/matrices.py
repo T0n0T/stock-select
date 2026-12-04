@@ -32,14 +32,14 @@ def categorical_code_maps(levels: dict[str, list[str]]) -> dict[str, dict[str, i
     }
 
 
-def build_feature_matrix(
+def build_feature_matrix_with_mask(
     rows: Sequence[dict[str, Any]],
     *,
     numeric_columns: Sequence[str],
     categorical_columns: Sequence[str],
     levels: dict[str, list[str]] | None = None,
     categorical_encoding: str = DEFAULT_CATEGORICAL_ENCODING,
-) -> tuple[list[list[float]], list[str], dict[str, dict[str, int]]]:
+) -> tuple[list[list[float]], list[str], dict[str, dict[str, int]], list[list[bool]]]:
     if categorical_encoding not in CATEGORICAL_ENCODINGS:
         raise ValueError(f"unsupported categorical_encoding: {categorical_encoding}")
     levels = levels or category_levels(rows, categorical_columns)
@@ -52,8 +52,18 @@ def build_feature_matrix(
         feature_names.extend(categorical_columns)
 
     matrix: list[list[float]] = []
+    missing_mask: list[list[bool]] = []
     for row in rows:
-        values = [as_float(row.get(column)) or 0.0 for column in numeric_columns]
+        values: list[float] = []
+        row_missing: list[bool] = []
+        for column in numeric_columns:
+            parsed = as_float(row.get(column))
+            if parsed is None:
+                values.append(0.0)
+                row_missing.append(True)
+            else:
+                values.append(parsed)
+                row_missing.append(False)
         for column in categorical_columns:
             current = str(row.get(column) or "unknown")
             if categorical_encoding == "one_hot":
@@ -61,13 +71,32 @@ def build_feature_matrix(
             else:
                 values.append(float(code_maps.get(column, {}).get(current, -1)))
         matrix.append(values)
+        missing_mask.append(row_missing)
+    return matrix, feature_names, code_maps, missing_mask
+
+
+def build_feature_matrix(
+    rows: Sequence[dict[str, Any]],
+    *,
+    numeric_columns: Sequence[str],
+    categorical_columns: Sequence[str],
+    levels: dict[str, list[str]] | None = None,
+    categorical_encoding: str = DEFAULT_CATEGORICAL_ENCODING,
+) -> tuple[list[list[float]], list[str], dict[str, dict[str, int]]]:
+    matrix, feature_names, code_maps, _missing = build_feature_matrix_with_mask(
+        rows,
+        numeric_columns=numeric_columns,
+        categorical_columns=categorical_columns,
+        levels=levels,
+        categorical_encoding=categorical_encoding,
+    )
     return matrix, feature_names, code_maps
 
 
-def build_feature_matrix_from_metadata(
+def build_feature_matrix_from_metadata_with_mask(
     rows: Sequence[dict[str, Any]],
     metadata: dict[str, Any],
-) -> tuple[list[list[float]], list[str], dict[str, dict[str, int]]]:
+) -> tuple[list[list[float]], list[str], dict[str, dict[str, int]], list[list[bool]]]:
     numeric_columns = [str(value) for value in metadata.get("numeric_columns") or []]
     categorical_columns = [str(value) for value in metadata.get("categorical_columns") or []]
     levels = {
@@ -78,13 +107,24 @@ def build_feature_matrix_from_metadata(
     categorical_encoding = metadata.get("categorical_encoding")
     if categorical_encoding not in CATEGORICAL_ENCODINGS:
         raise ValueError(f"unsupported categorical_encoding: {categorical_encoding}")
-    return build_feature_matrix(
+    return build_feature_matrix_with_mask(
         rows,
         numeric_columns=numeric_columns,
         categorical_columns=categorical_columns,
         levels=levels,
         categorical_encoding=categorical_encoding,
     )
+
+
+def build_feature_matrix_from_metadata(
+    rows: Sequence[dict[str, Any]],
+    metadata: dict[str, Any],
+) -> tuple[list[list[float]], list[str], dict[str, dict[str, int]]]:
+    matrix, feature_names, code_maps, _missing = build_feature_matrix_from_metadata_with_mask(
+        rows,
+        metadata,
+    )
+    return matrix, feature_names, code_maps
 
 
 def safe_feature_names(feature_names: Sequence[str]) -> list[str]:

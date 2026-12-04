@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from typing import Any, Sequence
 
+from .base import DEFAULT_MODEL_FILE, DEFAULT_MODEL_FORMAT, DEFAULT_MODEL_PREPROCESS, RankModelAdapter
 from .features import DEFAULT_CATEGORICAL_ENCODING
 
 
@@ -22,10 +23,17 @@ def build_model_metadata(
     feature_selection: dict[str, Any] | None = None,
     categorical_encoding: str = DEFAULT_CATEGORICAL_ENCODING,
     categorical_code_maps: dict[str, dict[str, int]] | None = None,
+    model_format: str = DEFAULT_MODEL_FORMAT,
+    model_file: str = DEFAULT_MODEL_FILE,
+    preprocess: str = DEFAULT_MODEL_PREPROCESS,
+    training_recipe: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     train_dates = sorted({str(row.get("date")) for row in train_rows})
     score_dates = sorted({str(row.get("date")) for row in score_rows})
     metadata = {
+        "model_format": model_format,
+        "model_file": model_file,
+        "preprocess": preprocess,
         "feature_manifest": feature_manifest,
         "train_start": train_dates[0] if train_dates else None,
         "train_end": train_dates[-1] if train_dates else None,
@@ -44,6 +52,8 @@ def build_model_metadata(
     }
     if feature_selection is not None:
         metadata["feature_selection"] = feature_selection
+    if training_recipe is not None:
+        metadata["training_recipe"] = training_recipe
     return metadata
 
 
@@ -53,6 +63,22 @@ def write_model_artifacts(model: Any, metadata: dict[str, Any], output_dir: Path
     metadata_path = output_dir / "model_metadata.json"
     model.save_model(str(model_path))
     metadata_path.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {"model": str(model_path), "metadata": str(metadata_path)}
+
+
+def write_adapter_artifacts(
+    adapter: RankModelAdapter, metadata: dict[str, Any], output_dir: Path
+) -> dict[str, str]:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    resolved_metadata = {
+        "model_format": metadata.get("model_format") or adapter.model_format,
+        "model_file": metadata.get("model_file") or getattr(adapter, "default_model_file", DEFAULT_MODEL_FILE),
+        "preprocess": metadata.get("preprocess") or DEFAULT_MODEL_PREPROCESS,
+        **metadata,
+    }
+    model_path = adapter.export(output_dir, resolved_metadata)
+    metadata_path = output_dir / "model_metadata.json"
+    metadata_path.write_text(json.dumps(resolved_metadata, ensure_ascii=False, indent=2), encoding="utf-8")
     return {"model": str(model_path), "metadata": str(metadata_path)}
 
 

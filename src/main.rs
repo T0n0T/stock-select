@@ -19,9 +19,7 @@ use stock_select::engine::artifacts::artifact_key_for_run;
 use stock_select::engine::artifacts::{
     read_selection_json, write_selection_json, SelectionRunPaths,
 };
-use stock_select::engine::inference::{
-    build_feature_vector, LightGbmRuntimeModel, ModelFeatureMetadata,
-};
+use stock_select::engine::inference::ModelRegistry;
 use stock_select::engine::run::{run_selection, SelectionRunRequest};
 use stock_select::engine::types::{DisplayRow, LlmAnnotation};
 use stock_select::environment::{
@@ -356,27 +354,27 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn run_model_predict_command(args: ModelPredictArgs) -> anyhow::Result<()> {
-    let model_path = args.model_path.to_str().ok_or_else(|| {
-        anyhow::anyhow!(
-            "model path is not valid UTF-8: {}",
-            args.model_path.display()
-        )
-    })?;
-    let model = LightGbmRuntimeModel::from_file(model_path)?;
-    let metadata: ModelFeatureMetadata =
-        serde_json::from_slice(&std::fs::read(&args.model_feature_metadata_path)?)?;
+    let model = ModelRegistry::load_from_paths(
+        &args.model_path,
+        &args.model_feature_metadata_path,
+    )?;
     let rows: Vec<stock_select::engine::types::FactorRow> =
         serde_json::from_slice(&std::fs::read(&args.rows)?)?;
-    let mut predictions = Vec::with_capacity(rows.len());
-    for row in rows {
-        let vector = build_feature_vector(&row, &metadata)?;
-        let score = model.predict(&vector.values)?;
-        predictions.push(json!({
-            "code": row.code,
-            "score": score,
-            "missing_numeric_features": vector.missing_numeric_features,
-        }));
-    }
+    let scored = model.score_batch(&rows)?;
+    let predictions = scored
+        .into_iter()
+        .map(|row| {
+            let missing_numeric_features = row
+                .feature_vector
+                .map(|vector| vector.missing_numeric_features)
+                .unwrap_or_default();
+            json!({
+                "code": row.code,
+                "score": row.raw_score,
+                "missing_numeric_features": missing_numeric_features,
+            })
+        })
+        .collect::<Vec<_>>();
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({ "predictions": predictions }))?
