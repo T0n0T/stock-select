@@ -640,7 +640,7 @@ fn b2_factor_profile_does_not_add_chip_age_summary_even_when_chip_inputs_are_ava
     assert_eq!(rows[0].diagnostics["factor_profile"], "b2");
     assert_eq!(
         rows[0].diagnostics["factor_bundles"],
-        serde_json::json!(["raw_common", "b2_semantic"])
+        serde_json::json!(["raw_common", "ma25_position", "b2_semantic"])
     );
 }
 
@@ -740,11 +740,11 @@ fn ma25_factor_profile_adds_macd_state_machine_and_bullish_engulfing_factors_onl
     assert_eq!(ma25_profile.name, "scm");
     assert_eq!(
         ma25_profile.bundle_names(),
-        vec!["raw_common", "ma25_semantic"]
+        vec!["raw_common", "ma25_position", "ma25_semantic"]
     );
     assert_eq!(
         ma25_rows[0].diagnostics["factor_bundles"],
-        serde_json::json!(["raw_common", "ma25_semantic"])
+        serde_json::json!(["raw_common", "ma25_position", "ma25_semantic"])
     );
     assert!(!ma25_factors.contains_key("chip_age_long_ratio"));
     assert!(!ma25_factors.contains_key("chip_entropy"));
@@ -797,7 +797,49 @@ fn scm_and_pbm_have_independent_ma25_factor_profiles() {
         let profile = factor_profile_for_method(method);
         assert_eq!(profile.name, expected_name);
         assert_eq!(profile.method, method);
-        assert_eq!(profile.bundle_names(), vec!["raw_common", "ma25_semantic"]);
+        assert_eq!(
+            profile.bundle_names(),
+            vec!["raw_common", "ma25_position", "ma25_semantic"]
+        );
+    }
+}
+
+#[test]
+fn b2_receives_ma25_position_and_recent_common_factors() {
+    let start = NaiveDate::from_ymd_opt(2025, 9, 1).unwrap();
+    let prepared = (0..400)
+        .map(|offset| prepared_row("300829.SZ", start + Duration::days(offset), 10.0, 1000.0))
+        .collect::<Vec<_>>();
+    let pick_date = prepared.last().unwrap().trade_date;
+    let candidate = Candidate {
+        code: "300829.SZ".to_string(),
+        pick_date,
+        close: 10.0,
+        turnover_n: 12.0,
+        signal: Some("B2".to_string()),
+    };
+
+    let result = build_candidate_factor_rows(&[candidate], &prepared, Method::B2, None);
+    let factors = &result[0].factors;
+
+    for key in [
+        "prev_close_to_ma25_pct",
+        "prev_close_above_ma25",
+        "close_to_weekly_ma25_pct",
+        "prev_close_to_weekly_ma25_pct",
+        "prev_close_above_weekly_ma25",
+        "volume_ma60_to_ma1y_ratio",
+        "bullish_reclaim_bearish_count_20d",
+        "bullish_reclaim_bearish_count_10w",
+    ] {
+        assert!(
+            matches!(
+                factors.get(key),
+                Some(FactorValue::Number(_)) | Some(FactorValue::Bool(_))
+            ),
+            "B2 factor {key} must be exported, got {:?}",
+            factors.get(key)
+        );
     }
 }
 
@@ -838,6 +880,8 @@ fn ma25_factor_profile_uses_neutral_model_feature_fallbacks_for_short_history() 
         "zxdkx_up_1d_flag",
         "range_compression_40d",
         "abnormal_volume_to_ma20_ratio",
+        "prev_close_to_ma25_pct",
+        "prev_close_above_ma25",
     ] {
         assert!(
             matches!(
@@ -846,6 +890,17 @@ fn ma25_factor_profile_uses_neutral_model_feature_fallbacks_for_short_history() 
             ),
             "MA25 short-history factor {key} must be explicit, got {:?}",
             factors.get(key)
+        );
+    }
+    for key in [
+        "close_to_weekly_ma25_pct",
+        "prev_close_to_weekly_ma25_pct",
+        "prev_close_above_weekly_ma25",
+    ] {
+        assert_eq!(
+            factors.get(key),
+            Some(&FactorValue::Missing),
+            "weekly MA25 factor {key} must be missing for short history"
         );
     }
 }
@@ -1068,5 +1123,84 @@ fn weekly_bullish_reclaim_uses_current_week_asof_without_future_close_for_each_m
             result[0].factors.get("bullish_reclaim_bearish_count_10w"),
             Some(&FactorValue::Number(1.0))
         );
+    }
+}
+
+#[test]
+fn db_extras_and_stk_factor_pro_volume_ratio_overwrite_without_panicking() {
+    let date = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
+
+    let mut row_with_stk = prepared_row("000001.SZ", date, 11.0, 1000.0);
+    row_with_stk.db_factors.insert("volume_ratio".to_string(), 1.25);
+    row_with_stk
+        .db_factors
+        .insert("_stk_volume_ratio".to_string(), 2.3456);
+    row_with_stk
+        .db_factors
+        .insert("_stk_close_qfq".to_string(), 11.0);
+    let candidate_with_stk = Candidate {
+        code: row_with_stk.ts_code.clone(),
+        pick_date: date,
+        close: row_with_stk.close,
+        turnover_n: row_with_stk.turnover_n,
+        signal: None,
+    };
+
+    let mut row_without_stk = prepared_row("000002.SZ", date, 12.0, 1000.0);
+    row_without_stk
+        .db_factors
+        .insert("volume_ratio".to_string(), 1.75);
+    let candidate_without_stk = Candidate {
+        code: row_without_stk.ts_code.clone(),
+        pick_date: date,
+        close: row_without_stk.close,
+        turnover_n: row_without_stk.turnover_n,
+        signal: None,
+    };
+
+    let candidates = [candidate_with_stk, candidate_without_stk];
+    let prepared = [row_with_stk, row_without_stk];
+
+    for method in [Method::B2, Method::Scm, Method::Pbm] {
+        let rows = build_candidate_factor_rows(&candidates, &prepared, method, None);
+        assert_eq!(
+            rows[0].factors.get("volume_ratio"),
+            Some(&FactorValue::Number(2.3456))
+        );
+        assert_eq!(
+            rows[1].factors.get("volume_ratio"),
+            Some(&FactorValue::Missing)
+        );
+    }
+}
+
+#[test]
+fn empty_history_produces_zero_history_factors_and_missing_czsc_diagnostic() {
+    let date = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
+    let candidate = Candidate {
+        code: "000001.SZ".to_string(),
+        pick_date: date,
+        close: 10.5,
+        turnover_n: 500_000.0,
+        signal: Some("B2".to_string()),
+    };
+
+    for method in [Method::B2, Method::Scm, Method::Pbm] {
+        let rows = build_candidate_factor_rows(
+            std::slice::from_ref(&candidate),
+            &[],
+            method,
+            Some("neutral"),
+        );
+        let row = &rows[0];
+        assert_eq!(row.diagnostics["history_factor_count"].as_u64(), Some(0));
+        assert_eq!(
+            row.diagnostics["czsc_snapshot"]["snapshot_state"],
+            "missing_snapshot"
+        );
+        assert_eq!(row.factors.len(), 5);
+        assert!(!row.factors.contains_key("asi_qfq"));
+        assert!(!row.factors.contains_key("volume_ratio"));
+        assert!(!row.factors.contains_key("free_to_float_share_pct"));
     }
 }

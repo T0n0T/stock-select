@@ -1,9 +1,10 @@
 use std::{
+    cell::OnceCell,
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
-use anyhow::ensure;
+use anyhow::{Context, ensure};
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -46,7 +47,7 @@ pub struct CyqPerfRow {
 }
 
 #[derive(Debug, Default, PartialEq)]
-pub(crate) struct CyqEnrichmentReport {
+pub struct CyqEnrichmentReport {
     pub requested_count: usize,
     pub enriched_count: usize,
     pub missing_codes: Vec<String>,
@@ -62,6 +63,86 @@ struct CyqPerfCache {
     #[serde(default)]
     fetched_complete: bool,
     rows: BTreeMap<String, CyqPerfRow>,
+}
+
+/// 提供某一交易日的筹码获利比例（cyq_perf）数据，与缓存和因子计算解耦。
+pub trait CyqPerfProvider {
+    fn fetch_for_date(&self, trade_date: NaiveDate) -> anyhow::Result<Vec<CyqPerfRow>>;
+}
+
+#[derive(Debug, Clone)]
+pub struct TushareCyqPerfProvider {
+    token: String,
+    endpoint: Option<String>,
+}
+
+impl TushareCyqPerfProvider {
+    pub fn from_config() -> anyhow::Result<Self> {
+        let token = resolve_config_value(None, "TUSHARE_TOKEN")
+            .context("TUSHARE_TOKEN is not configured")?;
+        Ok(Self::new(
+            token,
+            resolve_config_value(None, "TUSHARE_ENDPOINT"),
+        ))
+    }
+
+    pub fn new(token: impl Into<String>, endpoint: Option<String>) -> Self {
+        Self {
+            token: token.into(),
+            endpoint,
+        }
+    }
+
+    fn fetch_rows(&self, trade_date: NaiveDate) -> anyhow::Result<Vec<CyqPerfRow>> {
+        let mut config = TushareHttpConfig::new(self.token.clone());
+        config.page_size = 6_000;
+        if let Some(endpoint) = &self.endpoint {
+            config.endpoint = endpoint.clone();
+        }
+        let client = TushareHttpClient::new(config)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let params = BTreeMap::from([(
+            "trade_date".to_string(),
+            json!(trade_date.format("%Y%m%d").to_string()),
+        )]);
+        let rows = runtime.block_on(client.fetch_api("cyq_perf", &CYQ_PERF_FIELDS, &params))?;
+        Ok(rows.iter().filter_map(decode_cyq_perf_row).collect())
+    }
+}
+
+impl CyqPerfProvider for TushareCyqPerfProvider {
+    fn fetch_for_date(&self, trade_date: NaiveDate) -> anyhow::Result<Vec<CyqPerfRow>> {
+        self.fetch_rows(trade_date)
+            .with_context(|| "cyq_perf request failed")
+    }
+}
+
+/// 仅在需要访问网络时才解析 TUSHARE_TOKEN，缓存全命中时不要求 token。
+#[derive(Default)]
+struct LazyTushareCyqPerfProvider {
+    provider: OnceCell<TushareCyqPerfProvider>,
+}
+
+impl LazyTushareCyqPerfProvider {
+    fn get(&self) -> anyhow::Result<&TushareCyqPerfProvider> {
+        if let Some(provider) = self.provider.get() {
+            return Ok(provider);
+        }
+        let provider = TushareCyqPerfProvider::from_config()?;
+        let _ = self.provider.set(provider);
+        Ok(self
+            .provider
+            .get()
+            .expect("CYQ provider was initialized above"))
+    }
+}
+
+impl CyqPerfProvider for LazyTushareCyqPerfProvider {
+    fn fetch_for_date(&self, trade_date: NaiveDate) -> anyhow::Result<Vec<CyqPerfRow>> {
+        self.get()?.fetch_for_date(trade_date)
+    }
 }
 
 pub(crate) fn attach_cyq_rows(
@@ -129,10 +210,11 @@ pub(crate) fn attach_cyq_rows(
     report
 }
 
-pub(crate) fn enrich_factor_rows_from_tushare(
+pub fn enrich_factor_rows_with_provider<P: CyqPerfProvider>(
     runtime_root: &Path,
     trade_date: NaiveDate,
     factor_rows: &mut [FactorRow],
+    provider: &P,
 ) -> CyqEnrichmentReport {
     if factor_rows.is_empty() {
         return CyqEnrichmentReport::default();
@@ -156,31 +238,27 @@ pub(crate) fn enrich_factor_rows_from_tushare(
     let mut fetch_error = None;
 
     if !cache.fetched_complete && !missing_codes.is_empty() {
-        match resolve_config_value(None, "TUSHARE_TOKEN") {
-            None => fetch_error = Some("TUSHARE_TOKEN is not configured".to_string()),
-            Some(token) => match fetch_cyq_perf_for_date(&token, trade_date) {
-                Ok(rows) if rows.is_empty() => {
-                    fetch_error =
-                        Some("Tushare returned no cyq_perf rows for the date".to_string());
+        match provider.fetch_for_date(trade_date) {
+            Ok(rows) if rows.is_empty() => {
+                fetch_error = Some("Tushare returned no cyq_perf rows for the date".to_string());
+            }
+            Ok(rows) => {
+                api_rows = rows.len();
+                let rows_by_code = rows
+                    .into_iter()
+                    .map(|row| (row.ts_code.clone(), row))
+                    .collect::<BTreeMap<_, _>>();
+                cache.rows = rows_by_code
+                    .into_iter()
+                    .filter(|(_, row)| row_has_values(row))
+                    .collect();
+                cache.trade_date = Some(trade_date);
+                cache.fetched_complete = true;
+                if let Err(error) = save_cyq_cache(&cache_path, &cache) {
+                    fetch_error = Some(format!("could not persist CYQ cache: {error}"));
                 }
-                Ok(rows) => {
-                    api_rows = rows.len();
-                    let rows_by_code = rows
-                        .into_iter()
-                        .map(|row| (row.ts_code.clone(), row))
-                        .collect::<BTreeMap<_, _>>();
-                    cache.rows = rows_by_code
-                        .into_iter()
-                        .filter(|(_, row)| row_has_values(row))
-                        .collect();
-                    cache.trade_date = Some(trade_date);
-                    cache.fetched_complete = true;
-                    if let Err(error) = save_cyq_cache(&cache_path, &cache) {
-                        fetch_error = Some(format!("could not persist CYQ cache: {error}"));
-                    }
-                }
-                Err(error) => fetch_error = Some(format!("cyq_perf request failed: {error:#}")),
-            },
+            }
+            Err(error) => fetch_error = Some(format!("{error:#}")),
         }
     }
 
@@ -210,6 +288,19 @@ pub(crate) fn enrich_factor_rows_from_tushare(
         }
     }
     report
+}
+
+pub(crate) fn enrich_factor_rows_from_tushare(
+    runtime_root: &Path,
+    trade_date: NaiveDate,
+    factor_rows: &mut [FactorRow],
+) -> CyqEnrichmentReport {
+    enrich_factor_rows_with_provider(
+        runtime_root,
+        trade_date,
+        factor_rows,
+        &LazyTushareCyqPerfProvider::default(),
+    )
 }
 
 pub(crate) fn log_cyq_enrichment(
@@ -250,24 +341,6 @@ pub(crate) fn log_cyq_enrichment(
             report.partial_codes.len()
         );
     }
-}
-
-fn fetch_cyq_perf_for_date(token: &str, trade_date: NaiveDate) -> anyhow::Result<Vec<CyqPerfRow>> {
-    let mut config = TushareHttpConfig::new(token);
-    config.page_size = 6_000;
-    if let Some(endpoint) = resolve_config_value(None, "TUSHARE_ENDPOINT") {
-        config.endpoint = endpoint;
-    }
-    let client = TushareHttpClient::new(config)?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let params = BTreeMap::from([(
-        "trade_date".to_string(),
-        json!(trade_date.format("%Y%m%d").to_string()),
-    )]);
-    let rows = runtime.block_on(client.fetch_api("cyq_perf", &CYQ_PERF_FIELDS, &params))?;
-    Ok(rows.iter().filter_map(decode_cyq_perf_row).collect())
 }
 
 fn decode_cyq_perf_row(raw: &BTreeMap<String, serde_json::Value>) -> Option<CyqPerfRow> {
@@ -480,6 +553,53 @@ mod tests {
             factors[0].factors["cyq_winner_rate"],
             FactorValue::Number(53.2)
         );
+    }
+
+    struct MockCyqPerfProvider {
+        rows: Vec<CyqPerfRow>,
+        calls: std::cell::Cell<usize>,
+    }
+
+    impl super::CyqPerfProvider for MockCyqPerfProvider {
+        fn fetch_for_date(&self, trade_date: NaiveDate) -> anyhow::Result<Vec<CyqPerfRow>> {
+            assert_eq!(trade_date, NaiveDate::from_ymd_opt(2026, 11, 19).unwrap());
+            self.calls.set(self.calls.get() + 1);
+            Ok(self.rows.clone())
+        }
+    }
+
+    #[test]
+    fn provider_enrichment_fetches_once_then_reuses_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 11, 19).unwrap();
+        let provider = MockCyqPerfProvider {
+            rows: vec![sample_cyq_row()],
+            calls: std::cell::Cell::new(0),
+        };
+        let mut factors = vec![factor_row("000001.SZ", 10.0)];
+
+        let report =
+            super::enrich_factor_rows_with_provider(temp.path(), date, &mut factors, &provider);
+
+        assert_eq!(provider.calls.get(), 1);
+        assert_eq!(report.api_rows, 1);
+        assert_eq!(report.enriched_count, 1);
+        for name in super::CYQ_FACTOR_NAMES {
+            assert!(factors[0].factors.contains_key(name), "missing {name}");
+        }
+        assert!(super::cyq_cache_path(temp.path(), date).exists());
+
+        let mut factors = vec![factor_row("000001.SZ", 10.0)];
+        let report =
+            super::enrich_factor_rows_with_provider(temp.path(), date, &mut factors, &provider);
+
+        assert_eq!(provider.calls.get(), 1);
+        assert_eq!(report.cache_hits, 1);
+        assert_eq!(report.api_rows, 0);
+        assert_eq!(report.enriched_count, 1);
+        for name in super::CYQ_FACTOR_NAMES {
+            assert!(factors[0].factors.contains_key(name), "missing {name}");
+        }
     }
 
     #[test]

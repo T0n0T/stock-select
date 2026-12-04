@@ -1,3 +1,5 @@
+pub mod profiles;
+
 use std::fs;
 use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;

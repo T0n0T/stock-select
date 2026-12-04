@@ -127,7 +127,7 @@ fn candidate_payload_factor_provider_uses_candidate_method_factor_profile() {
     assert_eq!(row.diagnostics["factor_profile"], "scm");
     assert_eq!(
         row.diagnostics["factor_bundles"],
-        serde_json::json!(["raw_common", "ma25_semantic"])
+        serde_json::json!(["raw_common", "ma25_position", "ma25_semantic"])
     );
 }
 

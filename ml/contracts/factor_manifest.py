@@ -1,0 +1,121 @@
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+from ml.methods import validate_method
+
+
+DEFAULT_MANIFEST_PATH = Path(__file__).resolve().with_name("factor_manifest.json")
+
+
+@dataclass(frozen=True)
+class PrefixPatternSpec:
+    prefix: str
+    excluded_substrings: tuple[str, ...]
+    kind: str
+
+    def matches(self, column: str) -> bool:
+        if not column.startswith(self.prefix):
+            return False
+        normalized = column.casefold()
+        return not any(token in normalized for token in self.excluded_substrings)
+
+
+@dataclass(frozen=True)
+class MethodFactorManifest:
+    method: str
+    raw_factor_columns: tuple[str, ...]
+    training_categorical_columns: tuple[str, ...]
+    training_macd_numeric_columns: tuple[str, ...]
+    context_numeric_columns: tuple[str, ...]
+
+    def raw_numeric_column_set(self) -> frozenset[str]:
+        return frozenset(
+            (*self.training_macd_numeric_columns, *self.context_numeric_columns, *self.raw_factor_columns)
+        ) - frozenset(self.training_categorical_columns)
+
+
+@dataclass(frozen=True)
+class FactorManifest:
+    schema_version: int
+    artifact_version: int
+    factor_library_version: str
+    index_context_factor_prefixes: tuple[str, ...]
+    index_benchmark_aliases: tuple[str, ...]
+    czsc_categorical_columns: tuple[str, ...]
+    stk_factor_pro_columns: tuple[str, ...]
+    dynamic_prefix_patterns: tuple[PrefixPatternSpec, ...]
+    methods: dict[str, MethodFactorManifest]
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> FactorManifest:
+        methods: dict[str, MethodFactorManifest] = {}
+        raw_methods = payload.get("methods")
+        if not isinstance(raw_methods, dict) or not raw_methods:
+            raise ValueError("factor manifest missing non-empty 'methods' mapping")
+        for method_key, spec in raw_methods.items():
+            if not isinstance(spec, dict):
+                raise ValueError(f"factor manifest method spec for {method_key!r} must be an object")
+            methods[method_key] = MethodFactorManifest(
+                method=str(spec.get("method", method_key)),
+                raw_factor_columns=tuple(str(c) for c in spec.get("raw_factor_columns", ())),
+                training_categorical_columns=tuple(
+                    str(c) for c in spec.get("training_categorical_columns", ())
+                ),
+                training_macd_numeric_columns=tuple(
+                    str(c) for c in spec.get("training_macd_numeric_columns", ())
+                ),
+                context_numeric_columns=tuple(str(c) for c in spec.get("context_numeric_columns", ())),
+            )
+
+        patterns = tuple(
+            PrefixPatternSpec(
+                prefix=str(item["prefix"]),
+                excluded_substrings=tuple(str(s).casefold() for s in item.get("excluded_substrings", ())),
+                kind=str(item.get("kind", "numeric")),
+            )
+            for item in payload.get("dynamic_prefix_patterns", ())
+        )
+        return cls(
+            schema_version=int(payload["schema_version"]),
+            artifact_version=int(payload["artifact_version"]),
+            factor_library_version=str(payload["factor_library_version"]),
+            index_context_factor_prefixes=tuple(
+                str(p) for p in payload.get("index_context_factor_prefixes", ())
+            ),
+            index_benchmark_aliases=tuple(str(a) for a in payload.get("index_benchmark_aliases", ())),
+            czsc_categorical_columns=tuple(
+                str(c) for c in payload.get("czsc_categorical_columns", ())
+            ),
+            stk_factor_pro_columns=tuple(str(c) for c in payload.get("stk_factor_pro_columns", ())),
+            dynamic_prefix_patterns=patterns,
+            methods=methods,
+        )
+
+    def method_spec(self, method: str) -> MethodFactorManifest:
+        validated = validate_method(method)
+        try:
+            return self.methods[validated]
+        except KeyError as exc:
+            raise ValueError(f"method {validated!r} absent from factor manifest") from exc
+
+    def is_index_context_factor_column(self, column: str) -> bool:
+        return any(pattern.matches(column) for pattern in self.dynamic_prefix_patterns)
+
+    def is_allowed_numeric(self, method: str, column: str) -> bool:
+        spec = self.method_spec(method)
+        if column in spec.training_categorical_columns:
+            return False
+        return column in spec.raw_numeric_column_set() or self.is_index_context_factor_column(column)
+
+
+@lru_cache(maxsize=4)
+def load_factor_manifest(path: Path = DEFAULT_MANIFEST_PATH) -> FactorManifest:
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError("factor manifest must be a JSON object")
+    return FactorManifest.from_dict(payload)

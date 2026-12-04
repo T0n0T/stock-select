@@ -12,7 +12,9 @@ const MA25_PATH_LOOKBACK: usize = 20;
 const MA25_SCM_MIN_ABOVE: usize = 16;
 const MA25_SCM_RECENT_LOOKBACK: usize = 10;
 const MA25_SCM_MIN_RECENT_ABOVE: usize = 8;
-const MA25_PBM_CROSS_LOOKBACK: usize = 5;
+const PBM_CROSS_WINDOW: usize = 0;
+const PBM_MIN_BELOW_RUN: usize = 3;
+const PBM_MIN_WASHOUT_DEPTH_PCT: f64 = 3.0;
 const WEEKLY_VOLUME_LOOKBACK: usize = 10;
 
 #[derive(Clone, Copy)]
@@ -37,11 +39,39 @@ impl MethodKind {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Ma25PathState {
-    Sustained,
-    RecentCross,
-    Other,
+#[derive(Clone, Copy, PartialEq)]
+enum Ma25Setup {
+    ScmPullback,
+    PbmCross {
+        below_run: usize,
+        washout_depth_pct: f64,
+    },
+    Neither,
+}
+
+impl Ma25Setup {
+    fn failure_stat_for(self, method: MethodKind) -> Option<&'static str> {
+        match (method, self) {
+            (MethodKind::Scm, Self::ScmPullback) => None,
+            (MethodKind::Scm, _) => Some("fail_scm_setup"),
+            (
+                MethodKind::Pbm,
+                Self::PbmCross {
+                    below_run,
+                    washout_depth_pct,
+                },
+            ) => {
+                if below_run < PBM_MIN_BELOW_RUN {
+                    Some("fail_pbm_below_run")
+                } else if washout_depth_pct > -PBM_MIN_WASHOUT_DEPTH_PCT {
+                    Some("fail_pbm_washout_depth")
+                } else {
+                    None
+                }
+            }
+            (MethodKind::Pbm, _) => Some("fail_pbm_setup"),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -79,7 +109,10 @@ fn run_strategy(rows: &[&PreparedRow], pick_date: NaiveDate, method: MethodKind)
         ("fail_no_pick_date".to_string(), 0),
         ("fail_insufficient_history".to_string(), 0),
         ("fail_daily_shape".to_string(), 0),
-        ("fail_ma25_state".to_string(), 0),
+        ("fail_scm_setup".to_string(), 0),
+        ("fail_pbm_setup".to_string(), 0),
+        ("fail_pbm_below_run".to_string(), 0),
+        ("fail_pbm_washout_depth".to_string(), 0),
         ("fail_macd".to_string(), 0),
         ("fail_weekly_volume_candle".to_string(), 0),
         ("selected".to_string(), 0),
@@ -121,18 +154,14 @@ fn run_strategy(rows: &[&PreparedRow], pick_date: NaiveDate, method: MethodKind)
         }
 
         let active_history = &history[..=idx];
-        let Some(ma25_path) = recent_ma25_path(active_history) else {
+        let Some(ma25_setup) = analyze_ma25_setup(active_history, idx) else {
             *stats
                 .entry("fail_insufficient_history".to_string())
                 .or_default() += 1;
             continue;
         };
-        let expected_path = match method {
-            MethodKind::Scm => Ma25PathState::Sustained,
-            MethodKind::Pbm => Ma25PathState::RecentCross,
-        };
-        if ma25_path != expected_path {
-            *stats.entry("fail_ma25_state".to_string()).or_default() += 1;
+        if let Some(fail_key) = ma25_setup.failure_stat_for(method) {
+            *stats.entry(fail_key.to_string()).or_default() += 1;
             continue;
         }
 
@@ -179,62 +208,102 @@ fn current_price_for_row(row: &PreparedRow) -> Option<f64> {
         .or_else(|| row.close.is_finite().then_some(row.close))
 }
 
-fn recent_ma25_path(history: &[&PreparedRow]) -> Option<Ma25PathState> {
-    if history.len() < MA25_PATH_LOOKBACK {
+fn analyze_ma25_setup(history: &[&PreparedRow], idx: usize) -> Option<Ma25Setup> {
+    if idx + 1 < MA25_PATH_LOOKBACK || idx >= history.len() {
         return None;
     }
-    let path = &history[history.len() - MA25_PATH_LOOKBACK..];
-    let above = path
-        .iter()
-        .map(|row| {
-            row.ma25
-                .filter(|value| value.is_finite())
-                .zip(row.close.is_finite().then_some(row.close))
-                .map(|(ma25, close)| close > ma25)
-        })
-        .collect::<Option<Vec<_>>>()?;
-    if !above.last().copied().unwrap_or(false) {
-        return Some(Ma25PathState::Other);
+    let path = &history[idx + 1 - MA25_PATH_LOOKBACK..=idx];
+    if path.iter().any(|row| ma25_close(row).is_none()) {
+        return None;
+    }
+    if !history[idx - 1].open.is_finite() || !history[idx - 1].low.is_finite() {
+        return None;
+    }
+    let (ma25, close) = ma25_close(history[idx])?;
+    if close <= ma25 {
+        return Some(Ma25Setup::Neither);
     }
 
-    let above_days = above.iter().filter(|above| **above).count();
-    let recent_above_days = above
+    if scm_pullback_setup(history, idx) {
+        return Some(Ma25Setup::ScmPullback);
+    }
+    if let Some((below_run, washout_depth_pct)) = pbm_cross_setup(history, idx) {
+        return Some(Ma25Setup::PbmCross {
+            below_run,
+            washout_depth_pct,
+        });
+    }
+    Some(Ma25Setup::Neither)
+}
+
+fn scm_pullback_setup(history: &[&PreparedRow], idx: usize) -> bool {
+    if idx + 1 < MA25_PATH_LOOKBACK || idx == 0 || idx >= history.len() {
+        return false;
+    }
+    let previous = history[idx - 1];
+    let Some((previous_ma25, previous_close)) = ma25_close(previous) else {
+        return false;
+    };
+    let Some((ma25, close)) = ma25_close(history[idx]) else {
+        return false;
+    };
+    if !(previous_close > previous_ma25 && previous.low < previous_ma25 && close > ma25) {
+        return false;
+    }
+
+    let path = &history[idx + 1 - MA25_PATH_LOOKBACK..=idx];
+    let above_days = path
         .iter()
-        .rev()
-        .take(MA25_SCM_RECENT_LOOKBACK)
-        .filter(|above| **above)
+        .filter(|row| ma25_close(row).is_some_and(|(m, c)| c > m))
         .count();
-    if above_days >= MA25_SCM_MIN_ABOVE && recent_above_days >= MA25_SCM_MIN_RECENT_ABOVE {
-        return Some(Ma25PathState::Sustained);
-    }
+    let recent_above_days = path[MA25_PATH_LOOKBACK - MA25_SCM_RECENT_LOOKBACK..]
+        .iter()
+        .filter(|row| ma25_close(row).is_some_and(|(m, c)| c > m))
+        .count();
+    above_days >= MA25_SCM_MIN_ABOVE && recent_above_days >= MA25_SCM_MIN_RECENT_ABOVE
+}
 
-    let cross_start = history.len().saturating_sub(MA25_PBM_CROSS_LOOKBACK);
-    let recent_cross = (cross_start..history.len()).any(|idx| {
-        idx > 0
-            && history[idx - 1]
-                .ma25
-                .filter(|value| value.is_finite())
-                .zip(
-                    history[idx - 1]
-                        .close
-                        .is_finite()
-                        .then_some(history[idx - 1].close),
-                )
-                .zip(
-                    history[idx]
-                        .ma25
-                        .filter(|value| value.is_finite())
-                        .zip(history[idx].close.is_finite().then_some(history[idx].close)),
-                )
-                .is_some_and(|((previous_ma25, previous_close), (ma25, close))| {
-                    previous_close <= previous_ma25 && close > ma25
-                })
-    });
-    Some(if recent_cross {
-        Ma25PathState::RecentCross
-    } else {
-        Ma25PathState::Other
-    })
+fn pbm_cross_setup(history: &[&PreparedRow], idx: usize) -> Option<(usize, f64)> {
+    if idx == 0 || idx >= history.len() {
+        return None;
+    }
+    let cross_idx = idx.checked_sub(PBM_CROSS_WINDOW)?;
+    let previous = history[cross_idx.checked_sub(1)?];
+    let (previous_ma25, previous_close) = ma25_close(previous)?;
+    let (ma25, close) = ma25_close(history[cross_idx])?;
+    if !previous.open.is_finite() {
+        return None;
+    }
+    // 严格实体条件：昨日整个实体在 MA25 下方，当日收盘上穿（隐含今日实体高价 > MA25）。
+    let previous_body_high = previous.open.max(previous_close);
+    if !(previous_body_high < previous_ma25 && close > ma25) {
+        return None;
+    }
+    Some(ma25_below_run_and_depth(history, cross_idx))
+}
+
+fn ma25_below_run_and_depth(history: &[&PreparedRow], cross_idx: usize) -> (usize, f64) {
+    let mut below_run = 0usize;
+    let mut min_ratio = 1.0_f64;
+    let mut idx = cross_idx;
+    while idx > 0 {
+        idx -= 1;
+        let Some((ma25, close)) = ma25_close(history[idx]) else {
+            break;
+        };
+        if ma25 <= 0.0 || close >= ma25 {
+            break;
+        }
+        below_run += 1;
+        min_ratio = min_ratio.min(close / ma25);
+    }
+    (below_run, (min_ratio - 1.0) * 100.0)
+}
+
+fn ma25_close(row: &PreparedRow) -> Option<(f64, f64)> {
+    row.ma25
+        .filter(|value| value.is_finite())
+        .zip(row.close.is_finite().then_some(row.close))
 }
 
 fn monthly_macd_histogram_increasing(history: &[&PreparedRow]) -> bool {

@@ -8,7 +8,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from .promote import DEFAULT_METHOD, RUNTIME_ROOT_ENV
+from .promote import DEFAULT_METHOD, model_artifact_metadata, single_model_artifact_issues
+from .promote import model_dir_has_artifacts as has_model_artifacts
 from .runtime import runtime_root_for_status
 
 
@@ -40,11 +41,9 @@ def artifact_summary(model_dir: Path) -> str:
                 missing.append(f"{model_key}/model_dir")
                 continue
             child_dir = routed_child_dir(model_dir, relative_dir)
-            for name in ["model.txt", "model_metadata.json"]:
-                if not (child_dir / name).exists():
-                    missing.append(f"{model_key}/{name}")
-        return "OK" if not missing else "缺失 " + ", ".join(missing)
-    missing = [name for name in ["model.txt", "model_metadata.json"] if not (model_dir / name).exists()]
+            missing.extend(f"{model_key}/{name}" for name in single_model_artifact_issues(child_dir))
+    else:
+        missing = single_model_artifact_issues(model_dir)
     return "OK" if not missing else "缺失 " + ", ".join(missing)
 
 
@@ -93,12 +92,6 @@ def default_routed_model_dir(model_dir: Path, manifest: dict[str, Any]) -> Path 
         first_key = sorted(models)[0]
         relative_dir = models.get(first_key)
     return routed_child_dir(model_dir, relative_dir) if isinstance(relative_dir, str) else None
-
-
-def has_model_artifacts(model_dir: Path) -> bool:
-    if (model_dir / "model_routing.json").exists():
-        return True
-    return (model_dir / "model.txt").exists() and (model_dir / "model_metadata.json").exists()
 
 
 def inferred_mode_for_model_dir(model_dir: Path, method: str) -> str:
@@ -244,6 +237,16 @@ def print_route(root: Path, method: str, mode: str, item: dict[str, Any]) -> Non
     route_summary = routed_summary(model_dir)
     if route_summary:
         print(f"  路由模型: {route_summary}")
+    default_dir = default_routed_model_dir(model_dir, routing_manifest(model_dir))
+    metadata = read_json((default_dir or model_dir) / "model_metadata.json")
+    try:
+        artifact = model_artifact_metadata(metadata)
+        print(
+            f"  模型产物: model_format={artifact['model_format']}, "
+            f"model_file={artifact['model_file']}, preprocess={artifact['preprocess']}"
+        )
+    except ValueError as exc:
+        print(f"  模型产物: {exc}")
     print(f"  发布版本: {coalesce(card.get('model_version'), '未记录')}")
     print(f"  训练窗口: {coalesce(card.get('train_window'), '未记录')}")
     print(f"  打分窗口: {coalesce(card.get('score_window'), '未记录')}")

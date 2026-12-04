@@ -11,7 +11,7 @@ from typing import Any, Mapping, Sequence
 from ml.db import query_rows
 from ml.env import load_dotenv_values, resolve_config_value
 
-from .rank_dataset import (
+from .schema import (
     IDENTITY_COLUMNS, LABEL_COLUMNS, REVIEW_METADATA_COLUMNS,
     STK_FACTOR_PRO_RAW_FACTOR_COLUMNS,
 )

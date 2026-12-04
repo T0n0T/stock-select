@@ -229,9 +229,22 @@ SCM 可在模型元数据中保存 `score_entry_policy`，将开仓门槛与 `mo
 
 CZSC 训练覆盖按 `czsc_snapshot_available` 统计，只要固定版本快照行存在即计覆盖；`no_finished_bi`、`insufficient_bis_for_zs`、`no_valid_zs` 等“快照存在但结构尚未形成”的状态仍算已覆盖。EOD 数据集低于 95% 时停止构建，95%（含）至 99%（不含）写入警告，99%（含）以上正常；盘中数据集低覆盖只写警告。
 
+### v13 前一日与周线 MA25 位置因子（2026-12-03）
+
+新增公共因子，随独立的 `ma25_position` 因子包导出，b2/scm/pbm 都输出：
+
+- `prev_close_to_ma25_pct`：前一交易日收盘相对前一交易日 MA25 的百分比偏离，`(prev_close / prev_ma25 - 1) * 100`；`prev_close_above_ma25` 为同一口径的布尔值。
+- `close_to_weekly_ma25_pct`：截至信号日的周线收盘相对周线 MA25 的百分比偏离；周线按 ISO 自然周聚合，包含信号日所在的未结束周，周收盘取该周最后一个已知交易日收盘。
+- `prev_close_to_weekly_ma25_pct`：上一完整周收盘相对上一周周线 MA25 的百分比偏离；`prev_close_above_weekly_ma25` 为同一口径的布尔值。
+- 周线 MA25 使用最近 25 根周线收盘的滚动均值；不足 25 根周线时周线因子返回缺失。日线前一日因子不足两条历史或 MA25 缺失时返回缺失。
+
+v12 的 `volume_ma60_to_ma1y_ratio`、`bullish_reclaim_bearish_count_20d` 和 `bullish_reclaim_bearish_count_10w` 位于 `raw_common` 因子包，b2/scm/pbm 均已接收；本轮补充了 B2 因子输出与 Python 全方法列注册的回归测试。
+
+因子契约升级为 `rust-factor-library-v13`。旧 v12 因子产物不能静默进入新建数据集，需要重新导出；已有模型继续使用各自 metadata 的特征清单，新增因子需重训后才影响模型得分。
+
 ### v12 近期量能与日周阳线实体反包次数（2026-11-26～27）
 
-新增公共数值因子 `volume_ma60_to_ma1y_ratio`，适用于 b2/scm/pbm；Rust 统一计算，Python 数据集及训练特征选择注册该列。该字段替换本轮初稿的单日成交量分位 `volume_percentile_1y`，不保留单日分位因子。当前因子契约为 `rust-factor-library-v12`，prepared schema 仍为 21。旧 v11 因子产物不能静默进入新建数据集，需要重新导出；已有模型继续使用各自 metadata 的特征清单，新增因子需重训后才影响模型得分。
+新增公共数值因子 `volume_ma60_to_ma1y_ratio`，适用于 b2/scm/pbm；Rust 统一计算，Python 数据集及训练特征选择注册该列。该字段替换本轮初稿的单日成交量分位 `volume_percentile_1y`，不保留单日分位因子。该轮因子契约为 `rust-factor-library-v12`，prepared schema 仍为 21。旧 v11 因子产物不能静默进入新建数据集，需要重新导出；已有模型继续使用各自 metadata 的特征清单，新增因子需重训后才影响模型得分。
 
 以信号日 T 为截止点，年度样本为 `[T减12个月, T]` 中所有有限且大于零的成交量；最近60日为这些有效交易日中日期最大的60条。两个均量窗口均包含信号日，计算 `最近60个有效交易日均量 / 年度日均量`。1.0表示与全年均量相同，1.5表示高出50%，不转换为0～100分。使用一自然年与 Rust prepared 回看一致，不是严格250交易日；闰日减一年落到上一年2月28日。年均量包含最近60日，这是近期相对全年整体基准的比值，不是近期相对之前旧阶段的比值。
 
@@ -269,7 +282,7 @@ CZSC 训练覆盖按 `czsc_snapshot_available` 统计，只要固定版本快照
 
 ### stk_factor_pro 扩展输入（历史接入记录）
 
-本节记录 `stk_factor_pro` 扩展接入阶段的口径，不代表当前完整因子库版本或模型特征数。当时 `rust-factor-library-v7` 将评估后的新增指标接入 SCM/PBM 候选输入，新增 72 个数值因子并恢复 `vr_qfq`，去重白名单合计 374 个数值因子、12 个类别因子。当前因子契约已升级为 `rust-factor-library-v12`、prepared schema 21；本节的历史计数不应作为当前总量。实际模型使用字段以模型 metadata 为准，因子接入代码本身不会改变已有模型权重。
+本节记录 `stk_factor_pro` 扩展接入阶段的口径，不代表当前完整因子库版本或模型特征数。当时 `rust-factor-library-v7` 将评估后的新增指标接入 SCM/PBM 候选输入，新增 72 个数值因子并恢复 `vr_qfq`，去重白名单合计 374 个数值因子、12 个类别因子。当前因子契约已升级为 `rust-factor-library-v13`、prepared schema 21；本节的历史计数不应作为当前总量。实际模型使用字段以模型 metadata 为准，因子接入代码本身不会改变已有模型权重。
 
 技术指标每族只使用一套 qfq，保留 Tushare 默认参数。已有 MTM、PSY、ROC 继续保留，新增 MTMMA、PSYMA、MAROC，以及 ASI/ASIT、AR/BR、CCI、CR、EMV/MAEMV、MASS/MA_MASS、MFI、TRMA、WR1、BIAS2/3、均线、通道与天数字段。ASI/ASIT、EMV/MAEMV 按供应商原值接入，不额外假设其无量纲，也不擅自更改累计或平滑定义。具体字段见 `ml/dataset/rank_dataset.py` 的 `STK_FACTOR_PRO_RAW_FACTOR_COLUMNS`。
 

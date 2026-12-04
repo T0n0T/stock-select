@@ -13,20 +13,15 @@ from .labels import as_float
 DEFAULT_METHOD = "b2"
 
 IDENTITY_COLUMNS = {"date", "code", "name", "method"}
-LABEL_COLUMNS = {
-    "exit_return", "exit_net_return", "rank_label_exit", "exit_date", "exit_reason",
-    "exit_entry_date", "exit_holding_sessions", "exit_label_status",
-    "ret3",
-    "ret5",
-    "ret10",
-    "ret_t1_open_to_t3_close",
-    "benchmark_csi300_ret_t1_open_to_t3_close",
-    "excess_ret_t1_open_to_t3_close",
-    "max_drawdown_5d",
-    "win3_vs_day_median",
-    "win5_vs_day_median",
-    "rank_label_3d",
-    "rank_label_5d",
+LABEL_COLUMNS = set(rank_dataset_schema.LABEL_COLUMNS) | {
+    "exit_return",
+    "exit_net_return",
+    "rank_label_exit",
+    "exit_date",
+    "exit_reason",
+    "exit_entry_date",
+    "exit_holding_sessions",
+    "exit_label_status",
 }
 NON_FEATURE_COLUMNS = {
     "model_score",
@@ -178,8 +173,7 @@ def drop_optional_zero_coverage_features(
 
 def _verified_unavailable_index_context(rows: Sequence[dict[str, Any]], column: str) -> bool:
     """成员掩码或明确的无中枢状态允许缺失，源数据缺口仍失败。"""
-    aliases = ("sse50", "csi300", "csi500", "guozheng2000", "chinext",
-               "sci50", "bse50", "csi_a50", "csi_dividend")
+    aliases = rank_dataset_schema.INDEX_BENCHMARK_ALIASES
     index_prefix = next((f"market_index_{alias}_" for alias in aliases
                          if column.startswith(f"market_index_{alias}_")), None)
     if index_prefix is None or column == index_prefix + "member_flag" or not rows:
@@ -342,14 +336,22 @@ def load_feature_manifest_with_levels(
     raw_numeric_columns = raw_numeric_columns_for_method(method)
     categorical_columns = categorical_columns_for_method(method)
 
-    def clean(values: Any, *, allowed_columns: set[str]) -> list[str]:
+    def clean(
+        values: Any,
+        *,
+        allowed_columns: set[str],
+        allow_index_context: bool = False,
+    ) -> list[str]:
         if not isinstance(values, list):
             return []
         result = []
         for value in values:
             column = str(value)
+            allowed = column in allowed_columns or (
+                allow_index_context and rank_dataset_schema.is_index_context_factor_column(column)
+            )
             if (
-                column in allowed_columns
+                allowed
                 and column in available_columns
                 and column not in excluded
                 and column not in result
@@ -357,7 +359,11 @@ def load_feature_manifest_with_levels(
                 result.append(column)
         return result
 
-    numeric = clean(payload.get("numeric_features"), allowed_columns=raw_numeric_columns)
+    numeric = clean(
+        payload.get("numeric_features"),
+        allowed_columns=raw_numeric_columns,
+        allow_index_context=True,
+    )
     categorical = clean(payload.get("categorical_features"), allowed_columns=categorical_columns)
     fixed_levels: dict[str, list[str]] = {}
     raw_levels = payload.get("categorical_levels")

@@ -1,5 +1,5 @@
-use crate::environment_profiles::MethodEnvironmentProfile;
-use crate::macd_trends::MacdTrendState;
+use crate::environment::profiles::MethodEnvironmentProfile;
+use crate::factors::macd_trend_state::MacdTrendState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum B2PricePositionMode {
@@ -292,6 +292,31 @@ pub fn score_b2_previous_abnormal_move(
             }
         }
     }
+}
+
+pub fn infer_signal_type(
+    latest_close: f64,
+    latest_open: f64,
+    trend_structure: f64,
+    volume_behavior: f64,
+    price_position: f64,
+    ignore_volume_risk: bool,
+) -> &'static str {
+    if trend_structure <= 2.0 {
+        return "distribution_risk";
+    }
+    if !ignore_volume_risk {
+        if volume_behavior <= 1.0 {
+            return "distribution_risk";
+        }
+        if volume_behavior <= 2.0 && trend_structure < 4.0 {
+            return "distribution_risk";
+        }
+    }
+    if latest_close >= latest_open && trend_structure >= 4.0 && price_position >= 3.0 {
+        return "trend_start";
+    }
+    "rebound"
 }
 
 pub fn infer_b2_verdict(input: B2VerdictInput<'_>) -> &'static str {

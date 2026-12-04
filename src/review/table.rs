@@ -1,8 +1,43 @@
 use std::collections::BTreeMap;
+
+use clap::ValueEnum;
 use unicode_width::UnicodeWidthStr;
 
 use crate::engine::types::DisplayRow;
 use crate::model::InstrumentInfo;
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ReviewOutputFormat {
+    Auto,
+    Table,
+    Tsv,
+}
+
+pub struct ReviewTableFormatter {
+    format: ReviewOutputFormat,
+}
+
+impl ReviewTableFormatter {
+    pub fn new(format: ReviewOutputFormat) -> Self {
+        Self { format }
+    }
+
+    pub fn limit_rows(
+        &self,
+        rows: Vec<DisplayRow>,
+        limit: Option<usize>,
+    ) -> anyhow::Result<Vec<DisplayRow>> {
+        limit_display_rows(rows, limit)
+    }
+
+    pub fn format(&self, rows: &[DisplayRow], is_terminal: bool) -> Vec<String> {
+        match self.format {
+            ReviewOutputFormat::Table => format_display_table(rows),
+            ReviewOutputFormat::Auto if is_terminal => format_display_table(rows),
+            _ => format_display_lines(rows),
+        }
+    }
+}
 
 pub fn limit_display_rows(
     mut rows: Vec<DisplayRow>,
@@ -103,9 +138,53 @@ pub fn review_signal_symbol(action: Option<&str>) -> &'static str {
     }
 }
 
+pub fn fill_missing_display_instrument_info(
+    rows: &mut [DisplayRow],
+    instruments: &BTreeMap<String, InstrumentInfo>,
+) {
+    for row in rows {
+        let Some(instrument) = instruments.get(&row.code) else {
+            continue;
+        };
+        if row
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .is_none()
+        {
+            row.name = instrument.name.clone();
+        }
+        if row
+            .industry
+            .as_deref()
+            .map(str::trim)
+            .filter(|industry| !industry.is_empty())
+            .is_none()
+        {
+            row.industry = instrument.industry.clone();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn display_row() -> DisplayRow {
+        DisplayRow {
+            code: "000001.SZ".into(),
+            name: Some("平安银行".into()),
+            industry: Some("银行".into()),
+            model_rank: Some(1),
+            model_score: Some(0.75),
+            raw_model_score: None,
+            entry_assessment: None,
+            llm_action: Some("KEEP".into()),
+            llm_risk_flags: Vec::new(),
+            llm_comment: None,
+        }
+    }
 
     fn row(code: &str, name: Option<&str>, rank: usize) -> DisplayRow {
         DisplayRow {
@@ -120,6 +199,35 @@ mod tests {
             llm_risk_flags: Vec::new(),
             llm_comment: None,
         }
+    }
+
+    #[test]
+    fn selects_table_or_tsv_using_the_format_and_terminal_state() {
+        let rows = [display_row()];
+        let table = format_display_table(&rows);
+        let tsv = ["1\t000001.SZ\t平安银行\t银行\t0.750000\t↑"];
+        let formatter = ReviewTableFormatter::new(ReviewOutputFormat::Table);
+        assert_eq!(formatter.format(&rows, true), table);
+        assert_eq!(formatter.format(&rows, false), table);
+        let formatter = ReviewTableFormatter::new(ReviewOutputFormat::Tsv);
+        assert_eq!(formatter.format(&rows, true), tsv);
+        assert_eq!(formatter.format(&rows, false), tsv);
+        let formatter = ReviewTableFormatter::new(ReviewOutputFormat::Auto);
+        assert_eq!(formatter.format(&rows, true), table);
+        assert_eq!(formatter.format(&rows, false), tsv);
+    }
+
+    #[test]
+    fn limits_rows_and_rejects_zero_limit() -> anyhow::Result<()> {
+        let formatter = ReviewTableFormatter::new(ReviewOutputFormat::Auto);
+        let rows = vec![display_row(), display_row()];
+        assert_eq!(formatter.limit_rows(rows.clone(), None)?.len(), 2);
+        assert_eq!(formatter.limit_rows(rows.clone(), Some(1))?, rows[..1]);
+        assert_eq!(
+            formatter.limit_rows(rows, Some(0)).unwrap_err().to_string(),
+            "review-list limit must be greater than 0"
+        );
+        Ok(())
     }
 
     #[test]
@@ -152,34 +260,5 @@ mod tests {
         assert_eq!(rows[0].industry.as_deref(), Some("银行"));
         assert_eq!(rows[1].name.as_deref(), Some("已有名称"));
         assert_eq!(rows[1].industry.as_deref(), Some("已有行业"));
-    }
-}
-
-pub fn fill_missing_display_instrument_info(
-    rows: &mut [DisplayRow],
-    instruments: &BTreeMap<String, InstrumentInfo>,
-) {
-    for row in rows {
-        let Some(instrument) = instruments.get(&row.code) else {
-            continue;
-        };
-        if row
-            .name
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .is_none()
-        {
-            row.name = instrument.name.clone();
-        }
-        if row
-            .industry
-            .as_deref()
-            .map(str::trim)
-            .filter(|industry| !industry.is_empty())
-            .is_none()
-        {
-            row.industry = instrument.industry.clone();
-        }
     }
 }

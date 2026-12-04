@@ -1,4 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+pub mod local_enrichment;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Instant;
@@ -11,10 +13,7 @@ use crate::cache::{
     load_prepared_dataset, prepared_cache_start_date as cache_prepared_cache_start_date,
     write_db_native_prepared_dataset, write_prepared_cache, write_prepared_dataset_for_mode,
 };
-use crate::db::{
-    DB_NATIVE_FACTOR_COLUMNS, DB_NATIVE_SW_L2_FACTOR_COLUMNS,
-    db_native_index_context_factor_columns, db_native_pick_date_factor_columns,
-};
+use crate::db::{MarketDataSource, StockCacheMapper};
 use crate::environment::{normalize_environment_state, prepared_market_state};
 use crate::factors::cyq::{enrich_factor_rows_from_tushare, log_cyq_enrichment};
 use crate::factors::cyq_chips::enrich_chip_factor_rows_from_tushare;
@@ -28,7 +27,7 @@ use crate::intraday::{
     IntradaySnapshotProvider, MacdPeriodState, build_intraday_market_rows,
     build_intraday_market_rows_with_macd_states, fetch_rt_k_snapshot,
 };
-use crate::local_factors::enrich_local_market_factors;
+use crate::screening::local_enrichment::enrich_local_market_factors;
 use crate::model::{
     DbDataGap, DbDataGapReason, IntoMarketDataset, MarketRow, Method, PreparedDataset, PreparedRow,
     ScreenResult,
@@ -43,11 +42,7 @@ pub enum PoolSource {
     Custom,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StreamOrder {
-    SymbolAndDate,
-    Unordered,
-}
+pub use crate::db::StreamOrder;
 
 impl PoolSource {
     pub fn as_str(self) -> &'static str {
@@ -104,6 +99,72 @@ pub fn intraday_candidate_output_path(
     ))
 }
 
+/// 选股编排对象：持有行情数据源，屏蔽 EOD（批量/流式）与盘中选股的装配差异。
+///
+/// 既有 `run_db_native_*` 自由函数保持不变，供旧调用点和测试继续使用；
+/// 新调用点应经由本对象注入 [`MarketDataSource`]，避免在编排层重复拼接 loader 闭包。
+pub struct ScreeningPipeline<S: MarketDataSource> {
+    source: S,
+}
+
+impl<S: MarketDataSource> ScreeningPipeline<S> {
+    pub fn new(source: S) -> Self {
+        Self { source }
+    }
+
+    pub fn source(&self) -> &S {
+        &self.source
+    }
+
+    /// EOD 选股入口：`recompute` 为真时走按股票分组的流式重算，否则优先复用 prepared cache。
+    pub fn run_eod(&self, request: ScreenRequest) -> anyhow::Result<PathBuf> {
+        if request.recompute {
+            self.run_eod_stream(request)
+        } else {
+            self.run_eod_batch(request)
+        }
+    }
+
+    /// 批量 EOD 选股：数据源仅在 prepared cache 未命中时被调用。
+    pub fn run_eod_batch(&self, request: ScreenRequest) -> anyhow::Result<PathBuf> {
+        run_db_native_screen_with_dataset_loader(request, |_duckdb_path, start_date, end_date| {
+            self.source.fetch_daily_dataset(start_date, end_date)
+        })
+    }
+
+    /// 流式 EOD 选股：数据源按 `ts_code`、`trade_date` 有序推送行情行。
+    pub fn run_eod_stream(&self, request: ScreenRequest) -> anyhow::Result<PathBuf> {
+        run_db_native_screen_with_stream_loader(
+            request,
+            |_duckdb_path, start_date, end_date, order, consume| {
+                self.source
+                    .fetch_daily_rows_stream(start_date, end_date, order, consume)
+            },
+        )
+    }
+
+    /// 盘中选股：历史行情、上一交易日与 MACD 周期状态均由数据源提供。
+    pub fn run_intraday<P: IntradaySnapshotProvider>(
+        &self,
+        request: ScreenRequest,
+        provider: &P,
+    ) -> anyhow::Result<PathBuf> {
+        run_db_native_intraday_screen_with_loaders(
+            request,
+            provider,
+            "15:00:00",
+            |_duckdb_path, trade_date| self.source.resolve_previous_trade_date(trade_date),
+            |_duckdb_path, start_date, end_date| {
+                self.source.fetch_daily_dataset(start_date, end_date)
+            },
+            |_duckdb_path, symbols, pick_date| {
+                self.source
+                    .fetch_stock_period_macd_states(symbols, pick_date)
+            },
+        )
+    }
+}
+
 pub fn run_screen_with_loader<F>(request: ScreenRequest, loader: F) -> anyhow::Result<PathBuf>
 where
     F: FnOnce(&str, NaiveDate, NaiveDate) -> anyhow::Result<Vec<MarketRow>>,
@@ -127,30 +188,6 @@ pub fn run_db_native_screen_with_dataset_loader<F>(
 ) -> anyhow::Result<PathBuf>
 where
     F: FnOnce(&str, NaiveDate, NaiveDate) -> anyhow::Result<crate::model::MarketDataset>,
-{
-    run_screen_with_loaders(request, loader, true)
-}
-
-pub fn run_db_native_screen_with_loaders<F, S>(
-    request: ScreenRequest,
-    loader: F,
-    _macd_state_loader: S,
-) -> anyhow::Result<PathBuf>
-where
-    F: FnOnce(&str, NaiveDate, NaiveDate) -> anyhow::Result<Vec<MarketRow>>,
-    S: FnOnce(&str, &[String], NaiveDate) -> anyhow::Result<Vec<MacdPeriodState>>,
-{
-    run_screen_with_loaders(request, loader, true)
-}
-
-pub fn run_db_native_screen_with_dataset_loaders<F, S>(
-    request: ScreenRequest,
-    loader: F,
-    _macd_state_loader: S,
-) -> anyhow::Result<PathBuf>
-where
-    F: FnOnce(&str, NaiveDate, NaiveDate) -> anyhow::Result<crate::model::MarketDataset>,
-    S: FnOnce(&str, &[String], NaiveDate) -> anyhow::Result<Vec<MacdPeriodState>>,
 {
     run_screen_with_loaders(request, loader, true)
 }
@@ -371,20 +408,10 @@ const LOCAL_PREPARED_FACTOR_KEYS: [&str; 8] = [
 ];
 
 fn stream_prepared_cache_factor_keys() -> Vec<String> {
-    let mut factor_keys = DB_NATIVE_FACTOR_COLUMNS
-        .iter()
-        .chain(DB_NATIVE_SW_L2_FACTOR_COLUMNS.iter())
-        .map(|key| (*key).to_string())
-        .collect::<HashSet<_>>();
-    factor_keys.extend(db_native_index_context_factor_columns());
-    factor_keys.extend(LOCAL_PREPARED_FACTOR_KEYS.iter().map(|key| key.to_string()));
-    factor_keys.insert(RAW_MARKET_AMOUNT_FACTOR.to_string());
-    factor_keys.remove("_source_close_qfq");
-    let mut factor_keys = factor_keys.into_iter().collect::<Vec<_>>();
-    factor_keys.extend(db_native_pick_date_factor_columns());
-    factor_keys.sort_unstable();
-    factor_keys.dedup();
-    factor_keys
+    StockCacheMapper::stream_prepared_cache_factor_keys(
+        &LOCAL_PREPARED_FACTOR_KEYS,
+        RAW_MARKET_AMOUNT_FACTOR,
+    )
 }
 
 fn stream_market_symbol_groups<F, V>(
@@ -1038,10 +1065,15 @@ fn run_screen_strategy(
 
 #[cfg(test)]
 mod tests {
-    use super::{format_stage_line, front_adjust_rows};
-    use crate::model::MarketRow;
-    use chrono::NaiveDate;
+    use super::{
+        PoolSource, ScreenRequest, ScreeningPipeline, format_stage_line, front_adjust_rows,
+    };
+    use crate::db::{MarketDataSource, StreamOrder};
+    use crate::intraday::MacdPeriodState;
+    use crate::model::{DbDataGap, InstrumentInfo, MarketDataset, MarketRow, Method};
+    use chrono::{Duration, NaiveDate};
     use std::collections::BTreeMap;
+    use std::path::Path;
 
     #[test]
     fn qfq_source_bars_are_not_adjusted_twice() {
@@ -1090,6 +1122,171 @@ mod tests {
             format_stage_line("prepare", std::time::Duration::from_millis(1500)),
             "[screen] stage=prepare elapsed=1.500s"
         );
+    }
+
+    /// 内存行情源：不依赖 DuckDB，按请求窗口逐日生成两只股票的行情。
+    #[derive(Debug, Clone)]
+    struct MockMarketDataSource {
+        symbols: Vec<String>,
+    }
+
+    impl MockMarketDataSource {
+        fn new(symbols: &[&str]) -> Self {
+            Self {
+                symbols: symbols.iter().map(|symbol| (*symbol).to_string()).collect(),
+            }
+        }
+
+        fn daily_rows(&self, start_date: NaiveDate, end_date: NaiveDate) -> Vec<MarketRow> {
+            let mut rows = Vec::new();
+            for (symbol_index, symbol) in self.symbols.iter().enumerate() {
+                let base_close = 10.0 + symbol_index as f64 * 5.0;
+                let mut trade_date = start_date;
+                let mut offset = 0i64;
+                while trade_date <= end_date {
+                    let close = base_close + offset as f64 * 0.05;
+                    rows.push(MarketRow {
+                        ts_code: symbol.clone(),
+                        trade_date,
+                        open: close - 0.1,
+                        high: close + 0.2,
+                        low: close - 0.2,
+                        close,
+                        vol: 1000.0 + offset as f64,
+                        turnover_rate: Some(1.0),
+                        adj_factor: Some(1.0),
+                        db_factors: BTreeMap::new(),
+                    });
+                    trade_date += Duration::days(1);
+                    offset += 1;
+                }
+            }
+            rows
+        }
+    }
+
+    impl MarketDataSource for MockMarketDataSource {
+        fn fetch_daily_dataset(
+            &self,
+            start_date: NaiveDate,
+            end_date: NaiveDate,
+        ) -> anyhow::Result<MarketDataset> {
+            Ok(MarketDataset::complete(
+                self.daily_rows(start_date, end_date),
+            ))
+        }
+
+        fn fetch_daily_window(
+            &self,
+            start_date: NaiveDate,
+            end_date: NaiveDate,
+        ) -> anyhow::Result<Vec<MarketRow>> {
+            Ok(self.daily_rows(start_date, end_date))
+        }
+
+        fn fetch_daily_rows_stream(
+            &self,
+            start_date: NaiveDate,
+            end_date: NaiveDate,
+            _order: StreamOrder,
+            consume: &mut dyn FnMut(MarketRow) -> anyhow::Result<()>,
+        ) -> anyhow::Result<BTreeMap<String, DbDataGap>> {
+            for row in self.daily_rows(start_date, end_date) {
+                consume(row)?;
+            }
+            Ok(BTreeMap::new())
+        }
+
+        fn fetch_instrument_info(
+            &self,
+            _codes: &[String],
+        ) -> anyhow::Result<BTreeMap<String, InstrumentInfo>> {
+            Ok(BTreeMap::new())
+        }
+
+        fn fetch_index_history(
+            &self,
+            _ts_code: &str,
+            start_date: NaiveDate,
+            end_date: NaiveDate,
+        ) -> anyhow::Result<Vec<MarketRow>> {
+            Ok(self.daily_rows(start_date, end_date))
+        }
+
+        fn resolve_previous_trade_date(&self, trade_date: NaiveDate) -> anyhow::Result<NaiveDate> {
+            Ok(trade_date - Duration::days(1))
+        }
+
+        fn fetch_stock_period_macd_states(
+            &self,
+            _symbols: &[String],
+            _pick_date: NaiveDate,
+        ) -> anyhow::Result<Vec<MacdPeriodState>> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn mock_screen_request(
+        runtime_root: &Path,
+        pick_date: NaiveDate,
+        recompute: bool,
+    ) -> ScreenRequest {
+        ScreenRequest {
+            method: Method::B2,
+            pick_date,
+            runtime_root: runtime_root.to_path_buf(),
+            duckdb_path: String::new(),
+            recompute,
+            write_prepared_cache: false,
+            pool_source: PoolSource::TurnoverTop,
+            pool_file: None,
+            export_factors: false,
+            environment_state: None,
+        }
+    }
+
+    #[test]
+    fn screening_pipeline_batch_mode_writes_candidates_without_duckdb() {
+        let temp = tempfile::tempdir().unwrap();
+        let pick_date = NaiveDate::from_ymd_opt(2026, 5, 25).unwrap();
+        let pipeline =
+            ScreeningPipeline::new(MockMarketDataSource::new(&["000001.SZ", "000002.SZ"]));
+
+        let path = pipeline
+            .run_eod(mock_screen_request(temp.path(), pick_date, false))
+            .unwrap();
+
+        assert_eq!(
+            path,
+            temp.path().join("candidates").join("2026-05-25.b2.json")
+        );
+        let payload: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(payload["method"], "b2");
+        assert_eq!(payload["pick_date"], "2026-05-25");
+        assert!(payload["candidates"].is_array());
+    }
+
+    #[test]
+    fn screening_pipeline_stream_mode_writes_candidates_without_duckdb() {
+        let temp = tempfile::tempdir().unwrap();
+        let pick_date = NaiveDate::from_ymd_opt(2026, 5, 25).unwrap();
+        let pipeline =
+            ScreeningPipeline::new(MockMarketDataSource::new(&["000001.SZ", "000002.SZ"]));
+
+        let path = pipeline
+            .run_eod(mock_screen_request(temp.path(), pick_date, true))
+            .unwrap();
+
+        assert_eq!(
+            path,
+            temp.path().join("candidates").join("2026-05-25.b2.json")
+        );
+        let payload: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(payload["method"], "b2");
+        assert_eq!(payload["pick_date"], "2026-05-25");
+        assert!(payload["candidates"].is_array());
     }
 }
 
@@ -1270,8 +1467,16 @@ fn prepare_market_rows_for_symbol(rows: &mut [MarketRow]) -> anyhow::Result<Vec<
     Ok(turnover_daily)
 }
 
+const MA25_DB_ALIGNMENT_TOLERANCE: f64 = 0.0005;
+const MA25_DB_PATH_LOOKBACK: usize = 20;
+
 fn prepare_symbol_rows(mut rows: Vec<MarketRow>) -> anyhow::Result<Vec<PreparedRow>> {
     let turnover_daily = prepare_market_rows_for_symbol(&mut rows)?;
+    let db_ma25_path_is_consistent = rows
+        .iter()
+        .rev()
+        .take(MA25_DB_PATH_LOOKBACK)
+        .all(|row| db_rolling_ma25(row).is_some());
     let high = rows.iter().map(|row| row.high).collect::<Vec<_>>();
     let low = rows.iter().map(|row| row.low).collect::<Vec<_>>();
     let close = rows.iter().map(|row| row.close).collect::<Vec<_>>();
@@ -1306,7 +1511,7 @@ fn prepare_symbol_rows(mut rows: Vec<MarketRow>) -> anyhow::Result<Vec<PreparedR
             dif: db_factor_or(&row.db_factors, "macd_daily_dif", dif[idx]),
             dea: db_factor_or(&row.db_factors, "macd_daily_dea", dea[idx]),
             macd_hist: db_factor_or(&row.db_factors, "macd_daily_hist", macd_hist[idx]),
-            ma25: db_factor_option_or(&row.db_factors, "rolling_ma25_qfq", ma25[idx]),
+            ma25: aligned_ma25(&row.db_factors, ma25[idx], db_ma25_path_is_consistent),
             ma60: ma60[idx],
             ma144: db_factor_option_or(&row.db_factors, "rolling_ma144_qfq", ma144[idx]),
             chg_d: (idx > 0).then(|| (row.close - close[idx - 1]) / close[idx - 1] * 100.0),
@@ -1326,6 +1531,44 @@ fn db_factor_or(factors: &BTreeMap<String, f64>, key: &str, fallback: f64) -> f6
         .copied()
         .filter(|value| value.is_finite())
         .unwrap_or(fallback)
+}
+
+fn db_rolling_ma25(row: &MarketRow) -> Option<f64> {
+    row.db_factors
+        .get("rolling_ma25_qfq")
+        .copied()
+        .filter(|value| value.is_finite() && *value > 0.0)
+}
+
+/// Keep the prepared MA25 path on one price basis.
+///
+/// DB native extras normally provide `rolling_ma25_qfq` only for the pick date,
+/// while historical rows fall back to the local rolling mean. Mixing the two
+/// bases can create a fake MA25 cross when the pick-date value is much lower.
+/// If the DB series is available across the strategy lookback, keep it as a
+/// consistent path; otherwise prefer the local rolling mean unless the DB value
+/// is already aligned with it.
+fn aligned_ma25(
+    factors: &BTreeMap<String, f64>,
+    local_ma25: Option<f64>,
+    db_ma25_path_is_consistent: bool,
+) -> Option<f64> {
+    let local_ma25 = local_ma25.filter(|value| value.is_finite() && *value > 0.0);
+    let db_ma25 = factors
+        .get("rolling_ma25_qfq")
+        .copied()
+        .filter(|value| value.is_finite() && *value > 0.0);
+    match (db_ma25, local_ma25) {
+        (Some(db_ma25), Some(local_ma25))
+            if db_ma25_path_is_consistent
+                || (db_ma25 / local_ma25 - 1.0).abs() <= MA25_DB_ALIGNMENT_TOLERANCE =>
+        {
+            Some(db_ma25)
+        }
+        (_, Some(local_ma25)) => Some(local_ma25),
+        (Some(db_ma25), None) => Some(db_ma25),
+        (None, None) => None,
+    }
 }
 
 fn db_factor_option_or(

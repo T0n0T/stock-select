@@ -3,9 +3,10 @@ use chrono::NaiveDate;
 use serde_json::Value;
 
 use crate::engine::types::{FactorRow, FactorValue, SelectionCandidate};
-use crate::factors::registry::{
-    factor_profile_for_method, history_factor_fields_for_method, record_factor_profile_diagnostics,
-    remove_review_only_factors,
+use crate::factors::family::FactorContext;
+use crate::factors::history::StockHistoryView;
+use crate::factors::pipeline::{
+    FactorPipeline, record_factor_profile_diagnostics, remove_review_only_factors,
 };
 use crate::factors::types::FactorInputRow;
 use crate::model::Method;
@@ -57,7 +58,8 @@ impl CandidateFactorProvider for CandidatePayloadFactorProvider {
                 .insert("env".to_string(), FactorValue::Category(env.to_string()));
         }
 
-        let profile = factor_profile_for_method(candidate.method);
+        let pipeline = FactorPipeline::for_method(candidate.method);
+        let profile = pipeline.profile();
         let history_factor_count = if let Some(history) = candidate.raw_payload.get("history") {
             let history = parse_history_rows(history)
                 .with_context(|| format!("parse history for {}", candidate.code))?;
@@ -72,17 +74,21 @@ impl CandidateFactorProvider for CandidatePayloadFactorProvider {
                         _ => None,
                     })
                 });
-            let factors = history_factor_fields_for_method(candidate.method, &history, signal, env);
-            let count = factors.len();
-            for (key, value) in factors {
-                row.factors.insert(key, value);
-            }
+            let view = StockHistoryView::from_input_rows(&history);
+            let ctx = FactorContext {
+                method: candidate.method,
+                signal,
+                environment_state: env,
+            };
+            let writer = pipeline.compute_history(&view, &ctx);
+            let count = writer.len();
+            let (factors, _diagnostics) = writer.into_parts();
+            row.factors.extend(factors);
             remove_review_only_factors(&mut row);
             Some(count)
         } else {
             None
         };
-
         row.diagnostics.insert(
             "factor_source".to_string(),
             Value::String("candidate_payload".to_string()),

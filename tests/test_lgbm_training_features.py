@@ -418,6 +418,55 @@ class LgbmTrainingFeaturesTest(unittest.TestCase):
         self.assertEqual(numeric, ["close_to_zxdkx_pct"])
         self.assertEqual(categorical, ["env", "signal_type"])
 
+    def test_load_feature_manifest_preserves_index_and_sw_l2_context_columns(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "feature_manifest.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "numeric_features": [
+                            "close_to_zxdkx_pct",
+                            "market_index_sse50_member_flag",
+                            "market_index_csi300_weighted_idx_macd_bfq_to_close_pct",
+                            "sw_l2_main_index_calc_daily_rolling_factors_position_90d",
+                            "sw_l2_main_moneyflow_net_mf_amount_per_stock",
+                            "market_index_ths_legacy_weighted_idx_macd_bfq",
+                            "missing_factor",
+                        ],
+                        "categorical_features": ["signal"],
+                        "excluded_features": ["market_index_sse50_member_flag"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            available = {
+                "close_to_zxdkx_pct",
+                "market_index_sse50_member_flag",
+                "market_index_csi300_weighted_idx_macd_bfq_to_close_pct",
+                "sw_l2_main_index_calc_daily_rolling_factors_position_90d",
+                "sw_l2_main_moneyflow_net_mf_amount_per_stock",
+                "market_index_ths_legacy_weighted_idx_macd_bfq",
+                "signal",
+            }
+
+            for method in ("b2", "scm", "pbm"):
+                with self.subTest(method=method):
+                    numeric, categorical = load_feature_manifest(
+                        path,
+                        available_columns=available,
+                        method=method,
+                    )
+                    self.assertEqual(
+                        numeric,
+                        [
+                            "close_to_zxdkx_pct",
+                            "market_index_csi300_weighted_idx_macd_bfq_to_close_pct",
+                            "sw_l2_main_index_calc_daily_rolling_factors_position_90d",
+                            "sw_l2_main_moneyflow_net_mf_amount_per_stock",
+                        ],
+                    )
+                    self.assertEqual(categorical, ["signal"])
+
 
 if __name__ == "__main__":
     unittest.main()

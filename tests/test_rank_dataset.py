@@ -38,10 +38,25 @@ from ml.dataset import schema as rank_dataset_schema
 from ml.dataset import rank_dataset
 
 TEST_FACTOR_ARTIFACT_VERSION = 2
-TEST_FACTOR_LIBRARY_VERSION = "rust-factor-library-v12"
+TEST_FACTOR_LIBRARY_VERSION = "rust-factor-library-v13"
 
 
 class RankDatasetTest(unittest.TestCase):
+    def test_ma25_position_and_recent_common_columns_reach_all_methods(self):
+        columns = [
+            "prev_close_to_ma25_pct",
+            "prev_close_above_ma25",
+            "close_to_weekly_ma25_pct",
+            "prev_close_to_weekly_ma25_pct",
+            "prev_close_above_weekly_ma25",
+            "volume_ma60_to_ma1y_ratio",
+            "bullish_reclaim_bearish_count_20d",
+            "bullish_reclaim_bearish_count_10w",
+        ]
+        for column in columns:
+            for method in ("b2", "scm", "pbm"):
+                self.assertIn(column, raw_factor_columns_for_method(method))
+
     def test_multiperiod_structure_survives_artifact_dataset_and_training(self):
         from ml.training.features import select_feature_columns
         factors = {

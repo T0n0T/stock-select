@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::engine::capability::ensure_model_run_supported;
 use crate::engine::types::{FactorRow, FactorValue};
 use crate::model::Method;
 
@@ -34,6 +33,128 @@ impl LightGbmRuntimeModel {
             .first()
             .copied()
             .ok_or_else(|| anyhow::anyhow!("LightGBM returned no prediction"))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScoredRow {
+    pub code: String,
+    pub raw_score: f64,
+    pub feature_vector: Option<BuiltFeatureVector>,
+}
+
+/// Batch ranking model abstraction allowing cross-sectional preprocessing or
+/// alternative learner implementations (LightGBM, Linear, ONNX, etc.) without
+/// touching `engine/run.rs`.
+pub trait RankingModel {
+    fn model_format(&self) -> &'static str;
+    fn required_features(&self) -> &[String];
+    fn metadata(&self) -> Option<&ModelFeatureMetadata> {
+        None
+    }
+    fn score_batch(&self, rows: &[FactorRow]) -> anyhow::Result<Vec<ScoredRow>>;
+}
+
+pub const DEFAULT_MODEL_FORMAT: &str = "lightgbm_text";
+pub const DEFAULT_MODEL_FILE: &str = "model.txt";
+pub const DEFAULT_MODEL_PREPROCESS: &str = "none";
+
+fn default_model_format() -> String {
+    DEFAULT_MODEL_FORMAT.to_string()
+}
+
+fn default_model_file() -> String {
+    DEFAULT_MODEL_FILE.to_string()
+}
+
+fn default_model_preprocess() -> String {
+    DEFAULT_MODEL_PREPROCESS.to_string()
+}
+
+pub struct LightGbmModel {
+    runtime_model: LightGbmRuntimeModel,
+    metadata: ModelFeatureMetadata,
+}
+
+impl LightGbmModel {
+    pub fn load(model_path: &Path, metadata_path: &Path) -> anyhow::Result<Self> {
+        let metadata: ModelFeatureMetadata =
+            serde_json::from_slice(&std::fs::read(metadata_path)?)?;
+        let model_path_text = model_path.to_str().ok_or_else(|| {
+            anyhow::anyhow!("model path is not valid UTF-8: {}", model_path.display())
+        })?;
+        Ok(Self {
+            runtime_model: LightGbmRuntimeModel::from_file(model_path_text)?,
+            metadata,
+        })
+    }
+
+    pub fn metadata(&self) -> &ModelFeatureMetadata {
+        &self.metadata
+    }
+}
+
+impl RankingModel for LightGbmModel {
+    fn model_format(&self) -> &'static str {
+        DEFAULT_MODEL_FORMAT
+    }
+
+    fn required_features(&self) -> &[String] {
+        &self.metadata.feature_names
+    }
+
+    fn metadata(&self) -> Option<&ModelFeatureMetadata> {
+        Some(&self.metadata)
+    }
+
+    fn score_batch(&self, rows: &[FactorRow]) -> anyhow::Result<Vec<ScoredRow>> {
+        let mut scored = Vec::with_capacity(rows.len());
+        for row in rows {
+            let vector = build_feature_vector(row, &self.metadata)?;
+            let raw_score = self.runtime_model.predict(&vector.values)?;
+            scored.push(ScoredRow {
+                code: row.code.clone(),
+                raw_score,
+                feature_vector: Some(vector),
+            });
+        }
+        Ok(scored)
+    }
+}
+
+/// Format-dispatching model loader. Defaults missing `model_format`/`model_file`
+/// fields to `lightgbm_text` + `model.txt` for backward compatibility.
+pub struct ModelRegistry;
+
+impl ModelRegistry {
+    pub fn load_from_paths(
+        model_path: &Path,
+        metadata_path: &Path,
+    ) -> anyhow::Result<Box<dyn RankingModel>> {
+        let metadata: ModelFeatureMetadata =
+            serde_json::from_slice(&std::fs::read(metadata_path)?)?;
+        match metadata.model_format.as_str() {
+            DEFAULT_MODEL_FORMAT => Ok(Box::new(LightGbmModel::load(model_path, metadata_path)?)),
+            other => anyhow::bail!("unsupported model_format: {other}"),
+        }
+    }
+
+    pub fn load_dir(model_dir: &Path) -> anyhow::Result<Box<dyn RankingModel>> {
+        let metadata_path = model_dir.join("model_metadata.json");
+        let metadata: ModelFeatureMetadata =
+            serde_json::from_slice(&std::fs::read(&metadata_path)?)?;
+        let model_path = model_dir.join(&metadata.model_file);
+        Self::load_from_paths(&model_path, &metadata_path)
+    }
+
+    pub fn resolve_model_file(model_dir: &Path) -> anyhow::Result<PathBuf> {
+        let metadata_path = model_dir.join("model_metadata.json");
+        if !metadata_path.exists() {
+            return Ok(model_dir.join(DEFAULT_MODEL_FILE));
+        }
+        let metadata: ModelFeatureMetadata =
+            serde_json::from_slice(&std::fs::read(&metadata_path)?)?;
+        Ok(model_dir.join(&metadata.model_file))
     }
 }
 
@@ -128,7 +249,6 @@ pub fn resolve_method_model_artifacts_for_mode_with_overrides(
     override_model_path: Option<&Path>,
     override_metadata_path: Option<&Path>,
 ) -> anyhow::Result<ResolvedMethodModelArtifacts> {
-    ensure_model_run_supported(method)?;
     match (override_model_path, override_metadata_path) {
         (Some(model_path), Some(metadata_path)) => {
             return Ok(ResolvedMethodModelArtifacts {
@@ -158,7 +278,6 @@ pub fn resolve_method_model_artifacts_for_route<'a, I>(
 where
     I: IntoIterator<Item = (&'a str, Option<&'a str>)>,
 {
-    ensure_model_run_supported(method)?;
     let default_model_dir = default_model_dir(method)
         .ok_or_else(|| anyhow::anyhow!("method has no default model dir"))?;
     let model_dir = resolve_model_dir_for_mode(method, runtime_root, default_model_dir, intraday)?;
@@ -241,9 +360,13 @@ fn resolve_complete_model_dir(
         });
     }
 
-    let model_path = model_dir.join("model.txt");
     let metadata_path = model_dir.join("model_metadata.json");
-
+    let model_path = if metadata_path.exists() {
+        ModelRegistry::resolve_model_file(model_dir)
+            .unwrap_or_else(|_| model_dir.join(DEFAULT_MODEL_FILE))
+    } else {
+        model_dir.join(DEFAULT_MODEL_FILE)
+    };
     match (model_path.exists(), metadata_path.exists()) {
         (true, true) => Ok(ResolvedMethodModelArtifacts {
             model_path: Some(model_path),
@@ -346,6 +469,12 @@ fn route_value_matches(actual: Option<&Option<String>>, expected: &Value) -> boo
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelFeatureMetadata {
+    #[serde(default = "default_model_format")]
+    pub model_format: String,
+    #[serde(default = "default_model_file")]
+    pub model_file: String,
+    #[serde(default = "default_model_preprocess")]
+    pub preprocess: String,
     pub numeric_columns: Vec<String>,
     pub categorical_columns: Vec<String>,
     pub categorical_levels: BTreeMap<String, Vec<String>>,
@@ -353,6 +482,22 @@ pub struct ModelFeatureMetadata {
     #[serde(default)]
     pub categorical_code_maps: BTreeMap<String, BTreeMap<String, i64>>,
     pub feature_names: Vec<String>,
+}
+
+impl Default for ModelFeatureMetadata {
+    fn default() -> Self {
+        Self {
+            model_format: default_model_format(),
+            model_file: default_model_file(),
+            preprocess: default_model_preprocess(),
+            numeric_columns: Vec::new(),
+            categorical_columns: Vec::new(),
+            categorical_levels: BTreeMap::new(),
+            categorical_encoding: "one_hot".to_string(),
+            categorical_code_maps: BTreeMap::new(),
+            feature_names: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

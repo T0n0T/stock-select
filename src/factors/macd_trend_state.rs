@@ -85,37 +85,6 @@ pub fn classify_weekly_macd_trend(history: &[PreparedRow]) -> MacdTrendState {
     classify_macd_trend_with_state_machine_from_lines(&dif, &dea)
 }
 
-pub fn describe_macd_trend_state(label: &str, trend: &MacdTrendState) -> String {
-    let phase_text = match trend.phase.as_str() {
-        "rising" => "上升浪",
-        "falling" => "下跌浪",
-        "idle" => "等待启动",
-        "ended" => "波段结束",
-        _ => "状态无效",
-    };
-    let mut extras = Vec::new();
-    let wave_label = if trend.wave_label.is_empty() {
-        macd_wave_label(trend.phase_index)
-    } else {
-        trend.wave_label.clone()
-    };
-    if !wave_label.is_empty() || !trend.wave_stage.is_empty() {
-        extras.push(format!("{wave_label}{}", trend.wave_stage));
-    }
-    if trend.is_rising_initial {
-        extras.push("上升初期".to_string());
-    }
-    if trend.is_top_divergence {
-        extras.push("顶背离风险".to_string());
-    }
-    let suffix = if extras.is_empty() {
-        String::new()
-    } else {
-        format!("（{}）", extras.join("、"))
-    };
-    format!("{label}MACD{phase_text}{suffix}")
-}
-
 pub fn is_constructive_macd_trend_combo(weekly: &MacdTrendState, daily: &MacdTrendState) -> bool {
     if ["invalid", "ended"].contains(&weekly.phase.as_str())
         || ["invalid", "ended"].contains(&daily.phase.as_str())
@@ -1695,10 +1664,6 @@ fn wave_label(phase_index: i32) -> String {
         value if value > 0 => format!("第{value}浪"),
         _ => String::new(),
     }
-}
-
-fn macd_wave_label(phase_index: i32) -> String {
-    wave_label(phase_index)
 }
 
 fn mean(values: &[f64]) -> f64 {

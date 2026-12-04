@@ -100,7 +100,7 @@ class MlDocumentationTests(unittest.TestCase):
             "最新月线 MACD `DEA > 0`",
             "`scm`（Sustained Cross MA25）",
             "`pbm`（Pullback MA25）",
-            "最近 20 日中至少 16 日收盘高于当日 `MA25`，且最近 10 日中至少 8 日收盘高于当日 `MA25`",
+            "最近 20 个交易日中至少 16 日收盘高于当日 `MA25`，且最近 10 个交易日中至少 8 日收盘高于当日 `MA25`",
             "当前月 `macd_monthly_hist` 大于前一个月",
             "选股日当前价格必须严格高于该最大量红周 K 的开盘价",
             "`runtime/models/scm/` 和 `runtime/models/pbm/`",
@@ -521,10 +521,10 @@ class MlDocumentationTests(unittest.TestCase):
 
     def test_b2_post_rerank_rule_lives_in_b2_engine_module(self):
         run_source = (PROJECT_ROOT / "src" / "engine" / "run.rs").read_text(encoding="utf-8")
-        b2_source = (PROJECT_ROOT / "src" / "engine" / "b2.rs").read_text(encoding="utf-8")
+        methods_source = (PROJECT_ROOT / "src" / "methods" / "mod.rs").read_text(encoding="utf-8")
 
         self.assertNotIn("fn adjust_b2_cyq_post_rerank_score", run_source)
-        self.assertIn("fn adjust_b2_cyq_post_rerank_score", b2_source)
+        self.assertIn("fn adjust_b2_cyq_post_rerank_score", methods_source)
 
 
 if __name__ == "__main__":

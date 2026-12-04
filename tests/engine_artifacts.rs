@@ -25,3 +25,46 @@ fn selection_json_write_is_readable() {
 
     assert_eq!(loaded, payload);
 }
+
+#[test]
+fn artifact_store_writes_envelope_with_provenance_and_validates_schema() {
+    use stock_select::engine::artifacts::{
+        ArtifactProvenance, ArtifactStore, SELECTION_ARTIFACT_SCHEMA_VERSION,
+    };
+    use stock_select::factors::artifact::FACTOR_LIBRARY_VERSION;
+
+    let root = tempfile::tempdir().unwrap();
+    let store = ArtifactStore::new(root.path());
+    let paths = store.run_paths(Method::Pbm, "2026-12-04");
+    let provenance = ArtifactProvenance::current(Some("a".repeat(64)));
+    store
+        .write_enveloped(
+            &paths.ranked_path(),
+            Method::Pbm,
+            "2026-12-04",
+            provenance,
+            json!({"rows": [{"code": "000001.SZ", "model_rank": 1}]}),
+        )
+        .unwrap();
+
+    let raw: serde_json::Value = store
+        .read_validated(&paths.ranked_path(), SELECTION_ARTIFACT_SCHEMA_VERSION)
+        .unwrap();
+    assert_eq!(raw["schema_version"], SELECTION_ARTIFACT_SCHEMA_VERSION);
+    assert_eq!(raw["method"], "pbm");
+    assert_eq!(raw["artifact_key"], "2026-12-04");
+    assert_eq!(
+        raw["provenance"]["factor_library_version"],
+        FACTOR_LIBRARY_VERSION
+    );
+    assert_eq!(raw["provenance"]["model_sha256"], "a".repeat(64));
+    assert_eq!(raw["rows"][0]["code"], "000001.SZ");
+
+    let err = store
+        .read_validated::<serde_json::Value>(&paths.ranked_path(), 0)
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("unsupported artifact schema_version")
+    );
+}

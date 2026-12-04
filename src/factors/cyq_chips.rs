@@ -1,4 +1,5 @@
 use std::{
+    cell::OnceCell,
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
@@ -132,19 +133,101 @@ struct ChipsCache {
     rows: Vec<CyqChip>,
 }
 
+/// 提供单只股票某一交易日的筹码分布（cyq_chips）数据，与缓存和因子计算解耦。
+pub trait CyqChipsProvider {
+    fn fetch_for_symbol(&self, code: &str, trade_date: NaiveDate) -> anyhow::Result<Vec<CyqChip>>;
+}
+
+pub struct TushareCyqChipsProvider {
+    client: TushareHttpClient,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl TushareCyqChipsProvider {
+    pub fn from_config() -> anyhow::Result<Self> {
+        let token = resolve_config_value(None, "TUSHARE_TOKEN")
+            .context("TUSHARE_TOKEN is not configured")?;
+        let mut config = TushareHttpConfig::new(token);
+        config.page_size = 6_000;
+        config.requests_per_minute = 180;
+        if let Some(endpoint) = resolve_config_value(None, "TUSHARE_ENDPOINT") {
+            config.endpoint = endpoint;
+        }
+        Ok(Self {
+            client: TushareHttpClient::new(config)?,
+            runtime: tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?,
+        })
+    }
+}
+
+impl CyqChipsProvider for TushareCyqChipsProvider {
+    fn fetch_for_symbol(&self, code: &str, trade_date: NaiveDate) -> anyhow::Result<Vec<CyqChip>> {
+        let params = BTreeMap::from([
+            ("ts_code".to_string(), json!(code)),
+            (
+                "trade_date".to_string(),
+                json!(trade_date.format("%Y%m%d").to_string()),
+            ),
+        ]);
+        let rows = self.runtime.block_on(self.client.fetch_api(
+            "cyq_chips",
+            &CYQ_CHIPS_FIELDS,
+            &params,
+        ))?;
+        decode_chips_rows(&rows, code, trade_date)
+    }
+}
+
+/// 仅在需要访问网络时才解析 TUSHARE_TOKEN，缓存全命中时不要求 token。
+#[derive(Default)]
+struct LazyTushareCyqChipsProvider {
+    provider: OnceCell<TushareCyqChipsProvider>,
+}
+
+impl LazyTushareCyqChipsProvider {
+    fn get(&self) -> anyhow::Result<&TushareCyqChipsProvider> {
+        if let Some(provider) = self.provider.get() {
+            return Ok(provider);
+        }
+        let provider = TushareCyqChipsProvider::from_config()?;
+        let _ = self.provider.set(provider);
+        Ok(self
+            .provider
+            .get()
+            .expect("cyq_chips provider was initialized above"))
+    }
+}
+
+impl CyqChipsProvider for LazyTushareCyqChipsProvider {
+    fn fetch_for_symbol(&self, code: &str, trade_date: NaiveDate) -> anyhow::Result<Vec<CyqChip>> {
+        self.get()?.fetch_for_symbol(code, trade_date)
+    }
+}
+
+pub fn enrich_chip_factor_rows_with_provider<P: CyqChipsProvider>(
+    runtime_root: &Path,
+    trade_date: NaiveDate,
+    factor_rows: &mut [FactorRow],
+    provider: &P,
+) -> CyqEnrichmentReport {
+    enrich_chips_with_fetcher(runtime_root, trade_date, factor_rows, |code, date| {
+        provider.fetch_for_symbol(code, date)
+    })
+}
+
 pub(crate) fn enrich_chip_factor_rows_from_tushare(
     runtime_root: &Path,
     trade_date: NaiveDate,
     factor_rows: &mut [FactorRow],
 ) -> CyqEnrichmentReport {
-    // 延迟构建客户端，缓存全命中时不需要 token 或网络。
-    let mut fetcher = None;
-    enrich_chips_with_fetcher(runtime_root, trade_date, factor_rows, |code, date| {
-        if fetcher.is_none() {
-            fetcher = Some(ChipsFetcher::from_config()?);
-        }
-        fetcher.as_ref().unwrap().fetch(code, date)
-    })
+    enrich_chip_factor_rows_with_provider(
+        runtime_root,
+        trade_date,
+        factor_rows,
+        &LazyTushareCyqChipsProvider::default(),
+    )
 }
 
 fn enrich_chips_with_fetcher(
@@ -289,46 +372,6 @@ fn save_chips_cache(path: &Path, cache: &ChipsCache) -> anyhow::Result<()> {
     std::fs::write(&temporary, serde_json::to_vec(cache)?)?;
     std::fs::rename(temporary, path)?;
     Ok(())
-}
-
-struct ChipsFetcher {
-    client: TushareHttpClient,
-    runtime: tokio::runtime::Runtime,
-}
-
-impl ChipsFetcher {
-    fn from_config() -> anyhow::Result<Self> {
-        let token = resolve_config_value(None, "TUSHARE_TOKEN")
-            .context("TUSHARE_TOKEN is not configured")?;
-        let mut config = TushareHttpConfig::new(token);
-        config.page_size = 6_000;
-        config.requests_per_minute = 180;
-        if let Some(endpoint) = resolve_config_value(None, "TUSHARE_ENDPOINT") {
-            config.endpoint = endpoint;
-        }
-        Ok(Self {
-            client: TushareHttpClient::new(config)?,
-            runtime: tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?,
-        })
-    }
-
-    fn fetch(&self, code: &str, trade_date: NaiveDate) -> anyhow::Result<Vec<CyqChip>> {
-        let params = BTreeMap::from([
-            ("ts_code".to_string(), json!(code)),
-            (
-                "trade_date".to_string(),
-                json!(trade_date.format("%Y%m%d").to_string()),
-            ),
-        ]);
-        let rows = self.runtime.block_on(self.client.fetch_api(
-            "cyq_chips",
-            &CYQ_CHIPS_FIELDS,
-            &params,
-        ))?;
-        decode_chips_rows(&rows, code, trade_date)
-    }
 }
 
 fn decode_chips_rows(
@@ -499,6 +542,72 @@ mod tests {
         );
     }
 
+    struct MockCyqChipsProvider {
+        chips: Vec<CyqChip>,
+        calls: std::cell::Cell<usize>,
+    }
+
+    impl CyqChipsProvider for MockCyqChipsProvider {
+        fn fetch_for_symbol(
+            &self,
+            code: &str,
+            trade_date: NaiveDate,
+        ) -> anyhow::Result<Vec<CyqChip>> {
+            assert!(valid_ts_code(code));
+            assert_eq!(
+                trade_date,
+                chrono::NaiveDate::from_ymd_opt(2026, 1, 5).unwrap()
+            );
+            self.calls.set(self.calls.get() + 1);
+            Ok(self.chips.clone())
+        }
+    }
+
+    #[test]
+    fn provider_enrichment_fetches_each_symbol_once_then_reuses_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        let provider = MockCyqChipsProvider {
+            chips: distribution(),
+            calls: std::cell::Cell::new(0),
+        };
+        let mut rows = vec![factor_row("000001.SZ"), factor_row("000002.SZ")];
+
+        let report = enrich_chip_factor_rows_with_provider(root.path(), date, &mut rows, &provider);
+
+        assert_eq!(provider.calls.get(), 2);
+        assert_eq!(report.api_rows, 10);
+        assert_eq!(report.enriched_count, 2);
+        for row in &rows {
+            for name in CYQ_CHIPS_FACTOR_NAMES {
+                assert!(
+                    row.factors.contains_key(name),
+                    "{} missing {name}",
+                    row.code
+                );
+            }
+        }
+        assert!(chips_cache_path(root.path(), date, "000001.SZ").exists());
+        assert!(chips_cache_path(root.path(), date, "000002.SZ").exists());
+
+        let mut rows = vec![factor_row("000001.SZ"), factor_row("000002.SZ")];
+        let report = enrich_chip_factor_rows_with_provider(root.path(), date, &mut rows, &provider);
+
+        assert_eq!(provider.calls.get(), 2);
+        assert_eq!(report.cache_hits, 2);
+        assert_eq!(report.api_rows, 0);
+        assert_eq!(report.enriched_count, 2);
+        for row in &rows {
+            for name in CYQ_CHIPS_FACTOR_NAMES {
+                assert!(
+                    row.factors.contains_key(name),
+                    "{} missing {name}",
+                    row.code
+                );
+            }
+        }
+    }
+
     #[test]
     fn chips_failures_remain_missing_and_are_retried_instead_of_negative_cached() {
         let root = tempfile::tempdir().unwrap();
@@ -634,7 +743,7 @@ mod tests {
         config.endpoint = endpoint;
         config.page_size = 3;
         config.max_retries = 0;
-        let fetcher = ChipsFetcher {
+        let fetcher = TushareCyqChipsProvider {
             client: TushareHttpClient::new(config).unwrap(),
             runtime: tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -642,7 +751,7 @@ mod tests {
                 .unwrap(),
         };
         let chips = fetcher
-            .fetch("000001.SZ", NaiveDate::from_ymd_opt(2026, 1, 5).unwrap())
+            .fetch_for_symbol("000001.SZ", NaiveDate::from_ymd_opt(2026, 1, 5).unwrap())
             .unwrap();
         assert_eq!(chips, distribution());
         server.join().unwrap();

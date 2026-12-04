@@ -12,6 +12,13 @@ pub enum EntryAction {
     Discard,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryContext<'a> {
+    pub pick_date: NaiveDate,
+    pub candidate_count: usize,
+    pub environment_state: Option<&'a str>,
+    pub intraday: bool,
+}
 impl EntryAction {
     pub fn label(self) -> &'static str {
         match self {
@@ -125,7 +132,7 @@ impl ScoreEntryPolicy {
     pub fn validate(&self) -> anyhow::Result<()> {
         self.gate.validate()?;
         if self.schema_version != 1
-            || self.method != "scm"
+            || !matches!(self.method.as_str(), "b2" | "scm" | "pbm")
             || !matches!(self.status.as_str(), "research" | "validated")
             || self.model_sha256.len() != 64
             || !self
@@ -133,7 +140,7 @@ impl ScoreEntryPolicy {
                 .bytes()
                 .all(|value| value.is_ascii_hexdigit() && !value.is_ascii_uppercase())
         {
-            anyhow::bail!("invalid SCM score entry policy binding");
+            anyhow::bail!("invalid score entry policy binding");
         }
         Ok(())
     }
@@ -179,6 +186,34 @@ pub fn load_score_entry_policy(
     Ok(Some((policy, matches)))
 }
 
+pub fn assess_ranked_entries_with_context(
+    rows: &mut [crate::engine::types::RankedCandidate],
+    binding: Option<&(ScoreEntryPolicy, bool)>,
+    ctx: &EntryContext<'_>,
+) {
+    for row in rows {
+        let assessment = match binding {
+            None => EntryAssessment::observe("模型未校准开仓门槛"),
+            Some((_, false)) => EntryAssessment::observe("模型与门槛不匹配"),
+            Some((policy, true)) => {
+                match policy.applicability(&policy.model_sha256, ctx.pick_date, ctx.intraday) {
+                    Some(reason) => EntryAssessment::observe(reason),
+                    None => {
+                        let mut assessment = policy.gate.decide(
+                            row.raw_model_score,
+                            Some(row.model_rank),
+                            ctx.environment_state,
+                        );
+                        assessment.research = policy.status == "research";
+                        assessment
+                    }
+                }
+            }
+        };
+        row.entry_assessment = Some(assessment);
+    }
+}
+
 pub fn assess_ranked_entries(
     rows: &mut [crate::engine::types::RankedCandidate],
     binding: Option<&(ScoreEntryPolicy, bool)>,
@@ -186,25 +221,13 @@ pub fn assess_ranked_entries(
     intraday: bool,
     environment: Option<&str>,
 ) {
-    for row in rows {
-        let assessment = match binding {
-            None => EntryAssessment::observe("模型未校准开仓门槛"),
-            Some((_, false)) => EntryAssessment::observe("模型与门槛不匹配"),
-            Some((policy, true)) => match policy.applicability(&policy.model_sha256, day, intraday)
-            {
-                Some(reason) => EntryAssessment::observe(reason),
-                None => {
-                    let mut assessment =
-                        policy
-                            .gate
-                            .decide(row.raw_model_score, Some(row.model_rank), environment);
-                    assessment.research = policy.status == "research";
-                    assessment
-                }
-            },
-        };
-        row.entry_assessment = Some(assessment);
-    }
+    let ctx = EntryContext {
+        pick_date: day,
+        candidate_count: rows.len(),
+        environment_state: environment,
+        intraday,
+    };
+    assess_ranked_entries_with_context(rows, binding, &ctx);
 }
 
 pub fn mark_uncalibrated_display(

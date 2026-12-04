@@ -11,6 +11,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Sequence
 
+from ml.training.base import DEFAULT_MODEL_FILE, DEFAULT_MODEL_FORMAT, DEFAULT_MODEL_PREPROCESS
+
 from .runtime import RUNTIME_ROOT_ENV, resolve_default_target_dir, resolve_runtime_root
 
 DEFAULT_METHOD = "b2"
@@ -37,6 +39,29 @@ def read_json(path: Path) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError(f"JSON 必须是对象: {path}")
     return payload
+
+
+def resolve_model_file(metadata: dict[str, Any]) -> str:
+    model_file = metadata.get("model_file", DEFAULT_MODEL_FILE)
+    if not isinstance(model_file, str) or not model_file.strip() or "\x00" in model_file:
+        raise ValueError("model_metadata.json model_file 必须是非空字符串路径")
+    path = Path(model_file)
+    if path.is_absolute() or not path.parts or ".." in path.parts:
+        raise ValueError("model_metadata.json model_file 必须是模型目录内相对路径")
+    if path.parts[0] in {"model_card.json", "model_metadata.json", "model_routing.json", "model_state.json"}:
+        raise ValueError(f"model_metadata.json model_file 与模型管理文件冲突: {model_file}")
+    return model_file
+
+
+def model_artifact_metadata(metadata: dict[str, Any]) -> dict[str, str]:
+    fields = {
+        "model_format": metadata.get("model_format", DEFAULT_MODEL_FORMAT),
+        "preprocess": metadata.get("preprocess", DEFAULT_MODEL_PREPROCESS),
+    }
+    for name, value in fields.items():
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"model_metadata.json {name} 必须是非空字符串")
+    return {"model_file": resolve_model_file(metadata), **fields}
 
 
 def file_hash(path: Path) -> str:
@@ -99,6 +124,7 @@ def validate_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("model_metadata.json model_params 必须是非空对象")
 
     return {
+        **model_artifact_metadata(metadata),
         "feature_count": len(feature_names),
         "numeric_count": len(numeric_columns),
         "categorical_count": len(categorical_columns),
@@ -124,7 +150,7 @@ def validate_native_parity_report(
     if status != "passed":
         raise ValueError(f"native parity report status 必须是 passed: {path}")
     if report.get("model_sha256") != model_sha256:
-        raise ValueError("native parity report model_sha256 与当前 model.txt 不一致")
+        raise ValueError("native parity report model_sha256 与当前模型文件不一致")
     if report.get("metadata_sha256") != metadata_sha256:
         raise ValueError("native parity report metadata_sha256 与当前 model_metadata.json 不一致")
     sample_count = report.get("sample_count")
@@ -262,6 +288,9 @@ def validate_routed_model_artifacts(
             "route_count": len(routing["routes"]),
         },
         "child_models": child_validations,
+        "model_format": default_validation["model_format"],
+        "model_file": default_validation["model_file"],
+        "preprocess": default_validation["preprocess"],
         "feature_count": default_validation.get("feature_count"),
         "numeric_count": default_validation.get("numeric_count"),
         "categorical_count": default_validation.get("categorical_count"),
@@ -292,14 +321,15 @@ def validate_model_artifacts(
             expected_method=expected_method,
         )
 
-    model_path = candidate_dir / "model.txt"
     metadata_path = candidate_dir / "model_metadata.json"
-    if not model_path.exists():
-        raise ValueError(f"候选模型缺少 model.txt: {model_path}")
     if not metadata_path.exists():
         raise ValueError(f"候选模型缺少 model_metadata.json: {metadata_path}")
     metadata = read_json(metadata_path)
     metadata_summary = validate_metadata(metadata)
+    model_file = metadata_summary["model_file"]
+    model_path = candidate_dir / model_file
+    if not model_path.is_file():
+        raise ValueError(f"候选模型缺少 {model_file}: {model_path}")
     model_sha256 = file_hash(model_path)
     metadata_sha256 = file_hash(metadata_path)
     if "score_entry_policy" in metadata:
@@ -361,10 +391,23 @@ def runtime_relative_model_dir(target_dir: Path) -> str:
         return str(target_dir)
 
 
+def single_model_artifact_issues(model_dir: Path) -> list[str]:
+    metadata_path = model_dir / "model_metadata.json"
+    issues = []
+    try:
+        model_file = model_artifact_metadata(read_json(metadata_path))["model_file"]
+    except FileNotFoundError:
+        issues.append(metadata_path.name)
+        model_file = DEFAULT_MODEL_FILE
+    except ValueError:
+        return [f"{metadata_path.name} 无效"]
+    if not (model_dir / model_file).is_file():
+        issues.insert(0, model_file)
+    return issues
+
+
 def model_dir_has_artifacts(model_dir: Path) -> bool:
-    return (model_dir / "model_routing.json").exists() or (
-        (model_dir / "model.txt").exists() and (model_dir / "model_metadata.json").exists()
-    )
+    return (model_dir / "model_routing.json").exists() or not single_model_artifact_issues(model_dir)
 
 
 def default_mode_state_for_dir(method: str, model_dir: Path, *, mode: str) -> dict[str, Any]:
@@ -413,6 +456,9 @@ def build_model_card(summary: dict[str, Any]) -> dict[str, Any]:
         "method": summary.get("method"),
         "archive_path": summary.get("archive_path") or summary.get("current_archive_path"),
         "artifact_type": validation.get("artifact_type"),
+        "model_format": validation.get("model_format"),
+        "model_file": validation.get("model_file"),
+        "preprocess": validation.get("preprocess"),
         "routing": validation.get("routing"),
         "promotion_decision": validation.get("decision"),
         "feature_count": validation.get("feature_count"),
@@ -604,6 +650,9 @@ def print_chinese_summary(summary: dict[str, Any]) -> None:
     print(f"label: {validation.get('label_column')}")
     print(f"训练窗口: {validation.get('train_window')}")
     print(f"打分窗口: {validation.get('score_window')}")
+    print(f"model_format: {validation.get('model_format')}")
+    print(f"model_file: {validation.get('model_file')}")
+    print(f"preprocess: {validation.get('preprocess')}")
     print(f"model_sha256: {validation.get('model_sha256')}")
     print(f"metadata_sha256: {validation.get('metadata_sha256')}")
     native_parity = validation.get("native_parity")
@@ -637,6 +686,9 @@ def print_archive_list(rows: Sequence[dict[str, Any]]) -> None:
         print(f"feature_count: {validation.get('feature_count')}")
         print(f"train_window: {validation.get('train_window')}")
         print(f"score_window: {validation.get('score_window')}")
+        print(f"model_format: {validation.get('model_format')}")
+        print(f"model_file: {validation.get('model_file')}")
+        print(f"preprocess: {validation.get('preprocess')}")
         print(f"decision: {validation.get('decision')}")
         print("")
 
@@ -644,7 +696,7 @@ def print_archive_list(rows: Sequence[dict[str, Any]]) -> None:
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Promote or rollback LightGBM model artifacts for the Rust default runtime.")
     parser.add_argument("--method", choices=SUPPORTED_METHODS, default=DEFAULT_METHOD)
-    parser.add_argument("--candidate-dir", type=Path, help="候选模型目录，包含 model.txt 和 model_metadata.json")
+    parser.add_argument("--candidate-dir", type=Path, help="候选模型目录，包含模型产物及其元数据")
     parser.add_argument("--runtime-root", type=Path, help="runtime root；未传时按 shell 环境变量再当前目录 .env 解析")
     parser.add_argument("--target-dir", type=Path, help="runtime 当前模型目录；未传时使用 <runtime-root>/models/<method>")
     parser.add_argument("--report", type=Path, help="训练/rolling report JSON；未传时从候选目录自动查找")

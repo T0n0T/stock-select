@@ -8,28 +8,27 @@ use serde_json::{Value, json};
 use crate::cache::{
     history_payload_for_code, load_prepared_dataset_for_mode, prepared_cache_start_date,
 };
-use crate::engine::artifacts::artifact_key_for_run;
-use crate::engine::artifacts::{SelectionRunPaths, write_selection_json};
-use crate::engine::b2::adjust_b2_cyq_post_rerank_score;
+use crate::engine::artifacts::{
+    ArtifactProvenance, ArtifactStore, SelectionRunPaths, artifact_key_for_run, sha256_file_hex,
+};
 use crate::engine::candidates::{
     CandidateFactorProvider, CandidatePayloadFactorProvider, candidate_from_json,
 };
-use crate::engine::capability::ensure_model_run_supported;
-use crate::engine::entry::{assess_ranked_entries, load_score_entry_policy};
+use crate::engine::entry::{
+    EntryContext, assess_ranked_entries_with_context, load_score_entry_policy,
+};
 use crate::engine::inference::{
-    LightGbmRuntimeModel, ModelFeatureMetadata, ModelRoutingManifest, build_feature_vector,
-    read_model_routing_manifest, resolve_method_model_artifacts_for_mode_with_overrides,
-    select_routed_model_key,
+    ModelRegistry, ModelRoutingManifest, RankingModel, read_model_routing_manifest,
+    resolve_method_model_artifacts_for_mode_with_overrides, select_routed_model_key,
 };
 use crate::engine::types::{
     DisplayRow, FactorRow, FactorValue, RankedCandidate, SelectionCandidate,
 };
 use crate::environment::ResolvedEnvironment;
-use crate::factors::cyq::{enrich_factor_rows_from_tushare, log_cyq_enrichment};
-use crate::factors::cyq_chips::enrich_chip_factor_rows_from_tushare;
 use crate::factors::registry::{
     build_candidate_factor_rows_from_refs, write_factor_artifact_with_db_data_gaps,
 };
+use crate::methods::{EnrichContext, enrichers_for_required_features, method_spec};
 use crate::model::{Candidate, Method, PreparedDataset, PreparedRow};
 use crate::screening::load_db_native_prepared_window;
 
@@ -59,8 +58,6 @@ pub struct SelectionRunResult {
 }
 
 pub fn run_selection(request: SelectionRunRequest) -> anyhow::Result<SelectionRunResult> {
-    ensure_model_run_supported(request.method)?;
-
     let artifact_key = artifact_key_for_run(request.pick_date, request.intraday);
     let paths = SelectionRunPaths::new(&request.runtime_root, request.method, &artifact_key);
     eprintln!(
@@ -75,15 +72,12 @@ pub fn run_selection(request: SelectionRunRequest) -> anyhow::Result<SelectionRu
         request.model_path.as_deref(),
         request.model_feature_metadata_path.as_deref(),
     )?;
+    let spec = method_spec(request.method);
     let model = load_runtime_model_bundle(&model_artifacts)?;
-    let entry_binding = if request.method == Method::Scm {
-        load_score_entry_policy(
-            model_artifacts.model_path.as_deref(),
-            model_artifacts.metadata_path.as_deref(),
-        )?
-    } else {
-        None
-    };
+    let entry_binding = load_score_entry_policy(
+        model_artifacts.model_path.as_deref(),
+        model_artifacts.metadata_path.as_deref(),
+    )?;
     let mut candidates =
         read_candidates(&request.candidates_path, request.pick_date, request.method)?;
     inject_environment_factor(&mut candidates, request.environment.as_ref());
@@ -126,30 +120,25 @@ pub fn run_selection(request: SelectionRunRequest) -> anyhow::Result<SelectionRu
         factors.len(),
         factor_started.elapsed().as_secs_f64()
     );
-    if !request.intraday
-        && (request.method == Method::B2
-            || model_bundle_uses_features(model.as_ref(), |name| {
-                name.starts_with("cyq_") && !name.starts_with("cyq_chips_")
-            }))
-    {
-        let cyq_started = Instant::now();
-        let report =
-            enrich_factor_rows_from_tushare(&request.runtime_root, request.pick_date, &mut factors);
-        log_cyq_enrichment("selection run", request.pick_date, &report);
-        eprintln!(
-            "[selection] CYQ enrichment elapsed={:.3}s",
-            cyq_started.elapsed().as_secs_f64()
-        );
-    }
-    if !request.intraday
-        && model_bundle_uses_features(model.as_ref(), |name| name.starts_with("cyq_chips_"))
-    {
-        let report = enrich_chip_factor_rows_from_tushare(
-            &request.runtime_root,
-            request.pick_date,
-            &mut factors,
-        );
-        log_cyq_enrichment("cyq_chips selection run", request.pick_date, &report);
+    if !request.intraday {
+        let mut required_features = model_bundle_required_features(model.as_ref());
+        if let Some(policy) = spec.post_rerank {
+            required_features.extend(policy.required_factors().iter().copied());
+        }
+        let enrich_ctx = EnrichContext {
+            runtime_root: &request.runtime_root,
+            pick_date: request.pick_date,
+            label: "selection run",
+        };
+        for enricher in enrichers_for_required_features(required_features) {
+            let started = Instant::now();
+            let _report = enricher.enrich(&enrich_ctx, &mut factors);
+            eprintln!(
+                "[selection] enricher={} elapsed={:.3}s",
+                enricher.id(),
+                started.elapsed().as_secs_f64()
+            );
+        }
     }
     let empty_db_data_gaps = BTreeMap::new();
     let db_data_gaps = prepared_dataset
@@ -171,14 +160,14 @@ pub fn run_selection(request: SelectionRunRequest) -> anyhow::Result<SelectionRu
         request.method,
         request.intraday,
     )?;
-    if request.method == Method::Scm {
-        assess_ranked_entries(
-            &mut ranked,
-            entry_binding.as_ref(),
-            request.pick_date,
-            request.intraday,
-            request.environment.as_ref().map(|env| env.state.as_str()),
-        );
+    if entry_binding.is_some() || request.method == Method::Scm {
+        let entry_ctx = EntryContext {
+            pick_date: request.pick_date,
+            candidate_count: ranked.len(),
+            environment_state: request.environment.as_ref().map(|env| env.state.as_str()),
+            intraday: request.intraday,
+        };
+        assess_ranked_entries_with_context(&mut ranked, entry_binding.as_ref(), &entry_ctx);
     }
     eprintln!(
         "[selection] ranked rows={} feature_vectors={}",
@@ -187,11 +176,18 @@ pub fn run_selection(request: SelectionRunRequest) -> anyhow::Result<SelectionRu
     );
     let display = display_rows(&candidates, &ranked);
 
-    write_selection_json(
+    let model_sha256 = model_artifacts
+        .model_path
+        .as_deref()
+        .and_then(|path| sha256_file_hex(path).ok());
+    let provenance = ArtifactProvenance::current(model_sha256);
+    let store = ArtifactStore::new(&request.runtime_root);
+    store.write_enveloped(
         &paths.run_path(),
-        &json!({
-            "method": request.method.as_str(),
-            "artifact_key": artifact_key,
+        request.method,
+        &artifact_key,
+        provenance.clone(),
+        json!({
             "intraday": request.intraday,
             "pick_date": request.pick_date,
             "model_path": model_artifacts.model_path,
@@ -213,47 +209,42 @@ pub fn run_selection(request: SelectionRunRequest) -> anyhow::Result<SelectionRu
             "rows": ranked.len(),
         }),
     )?;
-    write_selection_json(
+    store.write_enveloped(
         &paths.candidates_path(),
-        &json!({
-            "method": request.method.as_str(),
-            "artifact_key": artifact_key,
-            "rows": candidates,
-        }),
+        request.method,
+        &artifact_key,
+        provenance.clone(),
+        json!({ "rows": candidates }),
     )?;
-    write_selection_json(
+    store.write_enveloped(
         &paths.factors_path(),
-        &json!({
-            "method": request.method.as_str(),
-            "artifact_key": artifact_key,
-            "rows": factors,
-        }),
+        request.method,
+        &artifact_key,
+        provenance.clone(),
+        json!({ "rows": factors }),
     )?;
-    write_selection_json(
+    store.write_enveloped(
         &paths.ranked_path(),
-        &json!({
-            "method": request.method.as_str(),
-            "artifact_key": artifact_key,
-            "rows": ranked,
-        }),
+        request.method,
+        &artifact_key,
+        provenance.clone(),
+        json!({ "rows": ranked }),
     )?;
     if !feature_vectors.is_empty() {
-        write_selection_json(
+        store.write_enveloped(
             &paths.feature_vectors_path(),
-            &json!({
-                "method": request.method.as_str(),
-                "artifact_key": artifact_key,
-                "rows": feature_vectors,
-            }),
+            request.method,
+            &artifact_key,
+            provenance.clone(),
+            json!({ "rows": feature_vectors }),
         )?;
     }
-    write_selection_json(
+    store.write_enveloped(
         &paths.display_path(),
-        &json!({
-            "method": request.method.as_str(),
-            "artifact_key": artifact_key,
-            "rows": display,
-        }),
+        request.method,
+        &artifact_key,
+        provenance,
+        json!({ "rows": display }),
     )?;
     eprintln!(
         "[selection] wrote artifacts dir={}",
@@ -315,14 +306,6 @@ fn display_candidate_source(runtime_root: &Path, candidates_path: &Path) -> Stri
         .unwrap_or(candidates_path)
         .to_string_lossy()
         .to_string()
-}
-
-fn read_model_metadata(path: Option<&Path>) -> anyhow::Result<Option<ModelFeatureMetadata>> {
-    path.map(|path| {
-        let bytes = std::fs::read(path)?;
-        Ok(serde_json::from_slice(&bytes)?)
-    })
-    .transpose()
 }
 
 fn load_prepared_dataset_for_selection(
@@ -458,38 +441,35 @@ fn has_number(value: &Value, key: &str) -> bool {
     value.get(key).and_then(Value::as_f64).is_some()
 }
 
-struct LoadedModel {
-    runtime_model: LightGbmRuntimeModel,
-    metadata: ModelFeatureMetadata,
-}
-
 enum RuntimeModelBundle {
-    Single(LoadedModel),
+    Single(Box<dyn RankingModel>),
     Routed(RoutedModelBundle),
 }
 
-fn model_bundle_uses_features(
-    model: Option<&RuntimeModelBundle>,
-    accepts: impl Fn(&str) -> bool,
-) -> bool {
-    let uses_features = |metadata: &ModelFeatureMetadata| {
-        metadata
-            .numeric_columns
-            .iter()
-            .chain(metadata.categorical_columns.iter())
-            .any(|column| accepts(column))
-    };
-    match model {
-        Some(RuntimeModelBundle::Single(model)) => uses_features(&model.metadata),
-        Some(RuntimeModelBundle::Routed(bundle)) => {
-            bundle.models.values().any(|model| match model {
-                RuntimeRouteModel::LightGbm(model) => uses_features(&model.metadata),
-                #[cfg(test)]
-                RuntimeRouteModel::FactorScore { .. } => false,
-            })
+fn model_bundle_required_features<'a>(model: Option<&'a RuntimeModelBundle>) -> Vec<&'a str> {
+    let collect_from_model = |m: &'a dyn RankingModel, out: &mut Vec<&'a str>| {
+        if let Some(meta) = m.metadata() {
+            out.extend(meta.numeric_columns.iter().map(String::as_str));
+            out.extend(meta.categorical_columns.iter().map(String::as_str));
+        } else {
+            out.extend(m.required_features().iter().map(String::as_str));
         }
-        None => false,
+    };
+    let mut features = Vec::new();
+    match model {
+        Some(RuntimeModelBundle::Single(m)) => collect_from_model(m.as_ref(), &mut features),
+        Some(RuntimeModelBundle::Routed(bundle)) => {
+            for route_model in bundle.models.values() {
+                match route_model {
+                    RuntimeRouteModel::Ranking(m) => collect_from_model(m.as_ref(), &mut features),
+                    #[cfg(test)]
+                    RuntimeRouteModel::FactorScore { .. } => {}
+                }
+            }
+        }
+        None => {}
     }
+    features
 }
 
 struct RoutedModelBundle {
@@ -498,7 +478,7 @@ struct RoutedModelBundle {
 }
 
 enum RuntimeRouteModel {
-    LightGbm(LoadedModel),
+    Ranking(Box<dyn RankingModel>),
     #[cfg(test)]
     FactorScore {
         score_column: String,
@@ -563,7 +543,7 @@ fn load_runtime_model_bundle(
         artifacts.routing_path.as_deref(),
     ) {
         (Some(model_path), Some(metadata_path), _, None) => Ok(Some(RuntimeModelBundle::Single(
-            load_lightgbm_model(model_path, metadata_path)?,
+            ModelRegistry::load_from_paths(model_path, metadata_path)?,
         ))),
         (None, None, Some(model_dir), Some(routing_path)) => Ok(Some(RuntimeModelBundle::Routed(
             load_routed_model_bundle(model_dir, routing_path)?,
@@ -571,18 +551,6 @@ fn load_runtime_model_bundle(
         (None, None, None, None) => Ok(None),
         _ => anyhow::bail!("incomplete model artifact resolution"),
     }
-}
-
-fn load_lightgbm_model(model_path: &Path, metadata_path: &Path) -> anyhow::Result<LoadedModel> {
-    let metadata = read_model_metadata(Some(metadata_path))?
-        .ok_or_else(|| anyhow::anyhow!("model metadata was not loaded"))?;
-    let model_path_text = model_path.to_str().ok_or_else(|| {
-        anyhow::anyhow!("model path is not valid UTF-8: {}", model_path.display())
-    })?;
-    Ok(LoadedModel {
-        runtime_model: LightGbmRuntimeModel::from_file(model_path_text)?,
-        metadata,
-    })
 }
 
 fn load_routed_model_bundle(
@@ -595,10 +563,7 @@ fn load_routed_model_bundle(
         let child_dir = model_dir.join(relative_dir);
         models.insert(
             model_key.clone(),
-            RuntimeRouteModel::LightGbm(load_lightgbm_model(
-                &child_dir.join("model.txt"),
-                &child_dir.join("model_metadata.json"),
-            )?),
+            RuntimeRouteModel::Ranking(ModelRegistry::load_dir(&child_dir)?),
         );
     }
     Ok(RoutedModelBundle { manifest, models })
@@ -611,23 +576,26 @@ fn rank_candidates(
     method: Method,
     intraday: bool,
 ) -> anyhow::Result<(Vec<RankedCandidate>, Vec<FeatureVectorDiagnostic>)> {
+    let spec = method_spec(method);
     let factor_by_code = factors
         .iter()
         .map(|row| (row.code.as_str(), row))
         .collect::<BTreeMap<_, _>>();
-    let mut feature_vectors = Vec::new();
-    let mut scored = Vec::new();
-    for candidate in candidates {
-        let row = factor_by_code
-            .get(candidate.code.as_str())
-            .copied()
-            .ok_or_else(|| anyhow::anyhow!("missing factors for {}", candidate.code))?;
-        let (score, diagnostic) = score_candidate(&candidate.code, row, model, intraday)?;
-        if let Some(diagnostic) = diagnostic {
-            feature_vectors.push(diagnostic);
-        }
-        scored.push((candidate.code.clone(), score, row));
-    }
+    let ordered_rows = candidates
+        .iter()
+        .map(|candidate| {
+            factor_by_code
+                .get(candidate.code.as_str())
+                .copied()
+                .ok_or_else(|| anyhow::anyhow!("missing factors for {}", candidate.code))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let (raw_scores, feature_vectors) = score_candidates_batch(&ordered_rows, model, intraday)?;
+    let scored = ordered_rows
+        .into_iter()
+        .zip(raw_scores)
+        .map(|(row, score)| (row.code.clone(), score, row))
+        .collect::<Vec<_>>();
 
     let mut normalized_scores = vec![0.0; scored.len()];
     let mut raw_order = (0..scored.len()).collect::<Vec<_>>();
@@ -644,10 +612,9 @@ fn rank_candidates(
         } else {
             1.0
         };
-        normalized_scores[scored_index] = if method == Method::B2 {
-            adjust_b2_cyq_post_rerank_score(normalized_score, scored[scored_index].2)
-        } else {
-            normalized_score
+        normalized_scores[scored_index] = match spec.post_rerank {
+            Some(policy) => policy.adjust(normalized_score, scored[scored_index].2),
+            None => normalized_score,
         };
     }
 
@@ -682,66 +649,92 @@ fn rank_candidates(
     Ok((ranked, feature_vectors))
 }
 
-fn score_candidate(
-    code: &str,
-    row: &FactorRow,
+fn score_candidates_batch(
+    rows: &[&FactorRow],
     model: Option<&RuntimeModelBundle>,
     intraday: bool,
-) -> anyhow::Result<(f64, Option<FeatureVectorDiagnostic>)> {
-    if let Some(model) = model {
-        match model {
-            RuntimeModelBundle::Single(model) => {
-                let (score, diagnostic) = score_with_lightgbm(code, row, model, None)?;
-                return Ok((score, Some(diagnostic)));
+) -> anyhow::Result<(Vec<f64>, Vec<FeatureVectorDiagnostic>)> {
+    let Some(model) = model else {
+        let scores = rows
+            .iter()
+            .map(|row| match row.factors.get("model_score") {
+                Some(FactorValue::Number(score)) => *score,
+                _ => 0.0,
+            })
+            .collect();
+        return Ok((scores, Vec::new()));
+    };
+
+    match model {
+        RuntimeModelBundle::Single(ranking_model) => {
+            let owned_rows: Vec<FactorRow> = rows.iter().map(|r| (*r).clone()).collect();
+            let batch = ranking_model.score_batch(&owned_rows)?;
+            let mut scores = Vec::with_capacity(batch.len());
+            let mut diagnostics = Vec::with_capacity(batch.len());
+            for item in batch {
+                scores.push(item.raw_score);
+                if let Some(vector) = item.feature_vector {
+                    diagnostics.push(FeatureVectorDiagnostic {
+                        code: item.code,
+                        model_key: None,
+                        feature_names: vector.feature_names,
+                        values: vector.values,
+                        missing_numeric_features: vector.missing_numeric_features,
+                    });
+                }
             }
-            RuntimeModelBundle::Routed(bundle) => {
+            Ok((scores, diagnostics))
+        }
+        RuntimeModelBundle::Routed(bundle) => {
+            let mut grouped_indices: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+            for (idx, row) in rows.iter().enumerate() {
                 let context = route_context(row, intraday);
                 let model_key = select_routed_model_key(&bundle.manifest, &context);
+                grouped_indices.entry(model_key).or_default().push(idx);
+            }
+            let mut scores = vec![0.0; rows.len()];
+            let mut diagnostics_by_idx: Vec<Option<FeatureVectorDiagnostic>> =
+                vec![None; rows.len()];
+            for (model_key, indices) in grouped_indices {
                 let route_model = bundle
                     .models
                     .get(model_key)
                     .ok_or_else(|| anyhow::anyhow!("routed model '{model_key}' was not loaded"))?;
                 match route_model {
-                    RuntimeRouteModel::LightGbm(model) => {
-                        let (score, diagnostic) =
-                            score_with_lightgbm(code, row, model, Some(model_key))?;
-                        return Ok((score, Some(diagnostic)));
+                    RuntimeRouteModel::Ranking(ranking_model) => {
+                        let subset: Vec<FactorRow> =
+                            indices.iter().map(|&idx| rows[idx].clone()).collect();
+                        let batch = ranking_model.score_batch(&subset)?;
+                        for (idx, item) in indices.into_iter().zip(batch) {
+                            scores[idx] = item.raw_score;
+                            if let Some(vector) = item.feature_vector {
+                                diagnostics_by_idx[idx] = Some(FeatureVectorDiagnostic {
+                                    code: item.code,
+                                    model_key: Some(model_key.to_string()),
+                                    feature_names: vector.feature_names,
+                                    values: vector.values,
+                                    missing_numeric_features: vector.missing_numeric_features,
+                                });
+                            }
+                        }
                     }
                     #[cfg(test)]
                     RuntimeRouteModel::FactorScore { score_column } => {
-                        let Some(FactorValue::Number(score)) = row.factors.get(score_column) else {
-                            anyhow::bail!("missing routed factor score column {score_column}");
-                        };
-                        return Ok((*score, None));
+                        for idx in indices {
+                            let Some(FactorValue::Number(score)) =
+                                rows[idx].factors.get(score_column)
+                            else {
+                                anyhow::bail!("missing routed factor score column {score_column}");
+                            };
+                            scores[idx] = *score;
+                        }
                     }
                 }
             }
+            let diagnostics = diagnostics_by_idx.into_iter().flatten().collect();
+            Ok((scores, diagnostics))
         }
     }
-    if let Some(FactorValue::Number(score)) = row.factors.get("model_score") {
-        return Ok((*score, None));
-    }
-    Ok((0.0, None))
-}
-
-fn score_with_lightgbm(
-    code: &str,
-    row: &FactorRow,
-    model: &LoadedModel,
-    model_key: Option<&str>,
-) -> anyhow::Result<(f64, FeatureVectorDiagnostic)> {
-    let vector = build_feature_vector(row, &model.metadata)?;
-    let score = model.runtime_model.predict(&vector.values)?;
-    Ok((
-        score,
-        FeatureVectorDiagnostic {
-            code: code.to_string(),
-            model_key: model_key.map(str::to_string),
-            feature_names: vector.feature_names,
-            values: vector.values,
-            missing_numeric_features: vector.missing_numeric_features,
-        },
-    ))
 }
 
 fn route_context(row: &FactorRow, intraday: bool) -> BTreeMap<String, Option<String>> {

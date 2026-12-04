@@ -333,18 +333,19 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    MAIN["main.rs<br/>命令与流程编排"] --> SCREEN["screening.rs<br/>数据准备与股票池"]
-    SCREEN --> SOURCE["db.rs · db_check.rs<br/>DuckDB / Quack 与 stock-cache 表契约"]
+    MAIN["main.rs<br/>命令与流程编排"] --> SCREEN["screening/<br/>数据准备 · local_enrichment · 股票池"]
+    SCREEN --> SOURCE["db/<br/>client · sql · mapper · preflight · repository"]
     SCREEN --> CACHE["cache.rs<br/>Parquet 缓存与版本校验"]
     SCREEN --> STRATEGY["strategies/<br/>B2 · SCM/PBM"]
+    SCREEN --> ENV["environment/<br/>环境评估 · profiles"]
     MAIN --> RUN["engine/run.rs<br/>排序流程"]
     RUN --> CAND["engine/candidates.rs<br/>通用候选解析与因子适配"]
-    RUN --> INFER["engine/inference.rs<br/>模型路由与推理"]
-    RUN --> B2["engine/b2.rs<br/>B2 筹码分数调整"]
-    RUN --> ART["engine/artifacts.rs<br/>产物命名、路径与写入"]
-    CAND --> FACTOR["factors/<br/>通用数值因子 · B2 语义 · MA25 语义"]
+    RUN --> INFER["engine/inference.rs<br/>模型路由与批量推理"]
+    RUN --> METHOD["methods/<br/>MethodSpec · PostRerankPolicy · FactorEnricher"]
+    RUN --> ART["engine/artifacts.rs<br/>ArtifactEnvelope · ArtifactStore"]
+    MAIN --> PRES["charts/ · review/<br/>图表渲染 · HTML/表格展示"]
+    CAND --> FACTOR["factors/<br/>pipeline · family · macd_trend_state · b2_scoring"]
 ```
-
 本轮将三种策略共用的候选适配从 `engine/b2.rs` 移到 `engine/candidates.rs`，接口改为 `CandidateFactorProvider`；产物日期命名归入 `engine/artifacts.rs`，B2 专属筹码调整留在 `engine/b2.rs`。
 
 下一步整理优先级：
@@ -357,7 +358,7 @@ flowchart LR
 
 - prepared 缓存使用 Parquet schema 21，显式声明共享消费者和计算版本；缺失或版本不符时重建。
 - 候选输入必须包含 `method`、`pick_date`、`candidates`，策略和日期必须与请求一致；不接受裸数组或 `rows` 候选结构。
-- 因子产物使用 `rust-factor-library-v12`；`cyq_perf` 与 `cyq_chips` 是独立来源，分别按交易日或候选股票缓存并在 EOD 因子导出中 enrichment。`cyq_chips` 将逐价位分布聚合为集中度、支撑/套牢盘、主峰距离和离散度 5 个数值。模型 run 按 metadata 决定是否需要 CYQ；盘中和 Python 训练不请求 CYQ。缺数、部分覆盖和请求失败写入对应行诊断并输出汇总警告。
+- 因子产物使用 `rust-factor-library-v13`；`cyq_perf` 与 `cyq_chips` 是独立来源，分别按交易日或候选股票缓存并在 EOD 因子导出中 enrichment。`cyq_chips` 将逐价位分布聚合为集中度、支撑/套牢盘、主峰距离和离散度 5 个数值。模型 run 按 metadata 决定是否需要 CYQ；盘中和 Python 训练不请求 CYQ。缺数、部分覆盖和请求失败写入对应行诊断并输出汇总警告。
 - SCM/PBM 的共用语义因子统一为 `ma25_*`，不读取旧前缀。
 - 模型元数据必须明确声明类别编码；归档只读取 `models/archive/<method>/<version>/`。旧数据集、候选、因子和模型应按当前流程重新生成。
 

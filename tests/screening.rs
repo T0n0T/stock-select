@@ -782,6 +782,40 @@ fn screen_prepare_prefers_db_native_kdj_macd_and_rolling_values() {
 }
 
 #[test]
+fn screen_prepare_keeps_ma25_path_consistent_when_db_value_only_on_pick_date() {
+    let first_date = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    let rows = (0..30)
+        .map(|offset| {
+            let trade_date = first_date + Duration::days(offset);
+            let close = 10.0 + offset as f64 * 0.1;
+            let mut row = market_row_at_date(trade_date, close, 1000.0);
+            if offset == 29 {
+                row.db_factors.insert("rolling_ma25_qfq".to_string(), 11.0);
+            }
+            row
+        })
+        .collect::<Vec<_>>();
+
+    let prepared = prepare_test_market_rows(rows).unwrap();
+    let latest = prepared.last().unwrap();
+    let local_ma25 = prepared
+        .iter()
+        .rev()
+        .take(25)
+        .map(|row| row.close)
+        .sum::<f64>()
+        / 25.0;
+
+    assert!((local_ma25 - 11.7).abs() < 1e-9);
+    assert_eq!(latest.db_factors["rolling_ma25_qfq"], 11.0);
+    assert!(
+        (latest.ma25.unwrap() - local_ma25).abs() < 1e-9,
+        "latest ma25={:?}, local_ma25={local_ma25}",
+        latest.ma25
+    );
+}
+
+#[test]
 fn screen_prepare_fills_local_intraday_compatible_db_factors_without_overwriting_existing_values() {
     let temp = tempfile::tempdir().unwrap();
     let first_date = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
@@ -948,64 +982,214 @@ fn screen_missing_pick_date_rows_reports_latest_cached_date() {
     assert!(!prepared_cache_data_path(temp.path(), pick_date).exists());
 }
 
+fn ma25_scm_pbm_base_rows(first_date: NaiveDate) -> Vec<PreparedRow> {
+    let pick_date = first_date + Duration::days(429);
+    let mut rows = ma25_prepared_rows("000001.SZ", first_date, 430, true);
+    let focus_week = (pick_date - Duration::days(28)).iso_week();
+    for row in &mut rows {
+        if row.trade_date.iso_week() == focus_week {
+            row.volume = 10_000.0;
+        }
+    }
+    rows
+}
+
+fn set_row_below_ma25_full_body(row: &mut PreparedRow, depth_pct: f64) {
+    let ma25 = row.ma25.unwrap();
+    row.close = ma25 * (1.0 - depth_pct / 100.0);
+    row.open = row.close - 0.05;
+    row.high = row.close + 0.1;
+    row.low = row.close - 0.2;
+}
+
+fn build_pbm_positive_rows(
+    first_date: NaiveDate,
+    below_run: usize,
+    depth_pct: f64,
+) -> Vec<PreparedRow> {
+    let mut rows = ma25_scm_pbm_base_rows(first_date);
+    let latest = rows.len() - 1;
+    let run_start = latest - below_run;
+    for row in &mut rows[run_start..latest] {
+        set_row_below_ma25_full_body(row, depth_pct);
+    }
+    rows
+}
+
 #[test]
-fn screen_scm_and_pbm_partition_candidates_by_recent_ma25_path() {
+fn screen_scm_and_pbm_partition_candidates_by_positive_ma25_setups() {
     let first_date = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
     let pick_date = first_date + Duration::days(429);
-    let start_date = prepared_cache_start_date(pick_date);
 
-    for (method_name, signal) in [("scm", "SCM"), ("pbm", "PBM")] {
-        let temp = tempfile::tempdir().unwrap();
-        let method: Method = method_name.parse().unwrap();
-        let mut rows = ma25_prepared_rows("000001.SZ", first_date, 430, true);
-        let focus_week = (pick_date - Duration::days(28)).iso_week();
-        for row in &mut rows {
-            if row.trade_date.iso_week() == focus_week {
-                row.volume = 10_000.0;
-            }
-        }
-        let path_start = rows.len() - 20;
-        for (offset, row) in rows[path_start..].iter_mut().enumerate() {
-            let above_ma25 = if method_name == "scm" {
-                offset != 18
-            } else {
-                matches!(offset, 0..=5 | 19)
-            };
-            if !above_ma25 {
-                let ma25 = row.ma25.unwrap();
-                row.close = ma25 - 0.1;
-                row.open = row.close - 0.05;
-                row.high = row.close + 0.1;
-                row.low = row.close - 0.2;
-            }
-        }
-        write_prepared_cache(temp.path(), method, pick_date, start_date, pick_date, &rows).unwrap();
+    // 1. SCM 选中：昨日收盘 > MA25、昨日最低 < MA25、昨日实体低价 < MA25（实体跨线）、16/20 且 8/10。
+    let mut scm_straddle_body = ma25_scm_pbm_base_rows(first_date);
+    let prev_idx = scm_straddle_body.len() - 2;
+    let prev_ma25 = scm_straddle_body[prev_idx].ma25.unwrap();
+    scm_straddle_body[prev_idx].open = prev_ma25 - 0.25;
+    scm_straddle_body[prev_idx].close = prev_ma25 + 0.20;
+    scm_straddle_body[prev_idx].low = prev_ma25 - 0.35;
+    scm_straddle_body[prev_idx].high = prev_ma25 + 0.30;
 
-        let output_path = run_screen_with_loader(
-            ScreenRequest {
-                method,
-                pick_date,
-                runtime_root: temp.path().to_path_buf(),
-                duckdb_path: "fixture.duckdb".to_string(),
-                recompute: false,
-                write_prepared_cache: true,
-                pool_source: PoolSource::TurnoverTop,
-                pool_file: None,
-                export_factors: false,
-                environment_state: None,
-            },
-            |_duckdb_path, _start_date, _end_date| {
-                panic!("{method_name} screen test should reuse prepared cache")
-            },
-        )
-        .unwrap();
+    let scm_payload = run_screen_with_prepared_rows("scm", pick_date, scm_straddle_body.clone());
+    let pbm_payload = run_screen_with_prepared_rows("pbm", pick_date, scm_straddle_body);
+    assert_eq!(scm_payload["method"], "scm");
+    assert_eq!(scm_payload["count"], 1, "scm_payload={scm_payload}");
+    assert_eq!(scm_payload["candidates"][0]["signal"], "SCM");
+    assert_eq!(pbm_payload["count"], 0, "pbm_payload={pbm_payload}");
+    assert_eq!(pbm_payload["stats"]["fail_pbm_setup"], 1);
 
-        let payload: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(output_path).unwrap()).unwrap();
-        assert_eq!(payload["method"], method_name);
-        assert_eq!(payload["count"], 1, "payload={payload}");
-        assert_eq!(payload["candidates"][0]["signal"], signal);
+    // 2. SCM 选中：昨日收盘 > MA25、昨日最低 < MA25、昨日实体完全在 MA25 上方、16/20 且 8/10。
+    let mut scm_body_above = ma25_scm_pbm_base_rows(first_date);
+    let prev_idx = scm_body_above.len() - 2;
+    let prev_ma25 = scm_body_above[prev_idx].ma25.unwrap();
+    scm_body_above[prev_idx].open = prev_ma25 + 0.15;
+    scm_body_above[prev_idx].close = prev_ma25 + 0.35;
+    scm_body_above[prev_idx].low = prev_ma25 - 0.15;
+    scm_body_above[prev_idx].high = prev_ma25 + 0.45;
+
+    let scm_payload = run_screen_with_prepared_rows("scm", pick_date, scm_body_above.clone());
+    let pbm_payload = run_screen_with_prepared_rows("pbm", pick_date, scm_body_above);
+    assert_eq!(scm_payload["count"], 1, "scm_payload={scm_payload}");
+    assert_eq!(scm_payload["candidates"][0]["signal"], "SCM");
+    assert_eq!(pbm_payload["count"], 0, "pbm_payload={pbm_payload}");
+    assert_eq!(pbm_payload["stats"]["fail_pbm_setup"], 1);
+
+    // 3. PBM 选中：昨日实体高价 < MA25、今日收盘上穿、下方连续 3 天、深度 <= -3%。
+    let pbm_rows = build_pbm_positive_rows(first_date, 3, 3.5);
+    let pbm_payload = run_screen_with_prepared_rows("pbm", pick_date, pbm_rows.clone());
+    let scm_payload = run_screen_with_prepared_rows("scm", pick_date, pbm_rows);
+    assert_eq!(pbm_payload["method"], "pbm");
+    assert_eq!(pbm_payload["count"], 1, "pbm_payload={pbm_payload}");
+    assert_eq!(pbm_payload["candidates"][0]["signal"], "PBM");
+    assert_eq!(scm_payload["count"], 0, "scm_payload={scm_payload}");
+    assert_eq!(scm_payload["stats"]["fail_scm_setup"], 1);
+}
+
+#[test]
+fn scm_rejects_previous_close_at_or_below_ma25_even_with_sustained_days() {
+    let first_date = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
+    let pick_date = first_date + Duration::days(429);
+
+    for delta in [0.0, -0.1] {
+        let mut rows = ma25_scm_pbm_base_rows(first_date);
+        let prev_idx = rows.len() - 2;
+        let prev_ma25 = rows[prev_idx].ma25.unwrap();
+        rows[prev_idx].close = prev_ma25 + delta;
+        rows[prev_idx].open = rows[prev_idx].close - 0.1;
+        rows[prev_idx].low = prev_ma25 - 0.3;
+        rows[prev_idx].high = prev_ma25 + 0.1;
+
+        let payload = run_screen_with_prepared_rows("scm", pick_date, rows);
+        assert_eq!(payload["count"], 0, "delta={delta} payload={payload}");
+        assert_eq!(payload["stats"]["fail_scm_setup"], 1);
     }
+}
+
+#[test]
+fn pbm_requires_below_run_and_washout_depth_below_ma25() {
+    let first_date = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
+    let pick_date = first_date + Duration::days(429);
+
+    // 下方连续 3 天 + 深度 -3.5% -> 选中
+    let valid = build_pbm_positive_rows(first_date, 3, 3.5);
+    let payload = run_screen_with_prepared_rows("pbm", pick_date, valid);
+    assert_eq!(payload["count"], 1, "payload={payload}");
+    assert_eq!(payload["candidates"][0]["signal"], "PBM");
+
+    // 下方连续只有 2 天 -> 拒绝
+    let short_run = build_pbm_positive_rows(first_date, 2, 4.0);
+    let payload = run_screen_with_prepared_rows("pbm", pick_date, short_run);
+    assert_eq!(payload["count"], 0, "payload={payload}");
+    assert_eq!(payload["stats"]["fail_pbm_below_run"], 1);
+
+    // 下方连续 3 天，但深度只有 -2% -> 拒绝
+    let shallow = build_pbm_positive_rows(first_date, 3, 2.0);
+    let payload = run_screen_with_prepared_rows("pbm", pick_date, shallow);
+    assert_eq!(payload["count"], 0, "payload={payload}");
+    assert_eq!(payload["stats"]["fail_pbm_washout_depth"], 1);
+}
+
+#[test]
+fn scm_and_pbm_reject_grey_zone_and_prior_day_cross_candidates() {
+    let first_date = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
+    let pick_date = first_date + Duration::days(429);
+
+    // 灰色地带 1：昨日收盘 <= MA25，但昨日实体高价 > MA25（实体跨线、收盘在下），今日上穿 -> 既不是 SCM 也不是 PBM
+    let mut straddle_below_close = ma25_scm_pbm_base_rows(first_date);
+    let prev_idx = straddle_below_close.len() - 2;
+    let prev_ma25 = straddle_below_close[prev_idx].ma25.unwrap();
+    straddle_below_close[prev_idx].open = prev_ma25 + 0.25;
+    straddle_below_close[prev_idx].close = prev_ma25 - 0.15;
+    straddle_below_close[prev_idx].high = prev_ma25 + 0.35;
+    straddle_below_close[prev_idx].low = prev_ma25 - 0.30;
+
+    let scm_payload = run_screen_with_prepared_rows("scm", pick_date, straddle_below_close.clone());
+    let pbm_payload = run_screen_with_prepared_rows("pbm", pick_date, straddle_below_close);
+    assert_eq!(scm_payload["count"], 0, "scm_payload={scm_payload}");
+    assert_eq!(scm_payload["stats"]["fail_scm_setup"], 1);
+    assert_eq!(pbm_payload["count"], 0, "pbm_payload={pbm_payload}");
+    assert_eq!(pbm_payload["stats"]["fail_pbm_setup"], 1);
+
+    // 灰色地带 2：K3 + 深度 <= -3% 满足，但昨日实体高价 > MA25 -> 不能归 PBM，也不能归 SCM
+    let mut k3_deep_but_open_above = build_pbm_positive_rows(first_date, 3, 4.0);
+    let prev_idx = k3_deep_but_open_above.len() - 2;
+    let prev_ma25 = k3_deep_but_open_above[prev_idx].ma25.unwrap();
+    k3_deep_but_open_above[prev_idx].open = prev_ma25 + 0.20;
+    k3_deep_but_open_above[prev_idx].high = prev_ma25 + 0.30;
+
+    let scm_payload =
+        run_screen_with_prepared_rows("scm", pick_date, k3_deep_but_open_above.clone());
+    let pbm_payload = run_screen_with_prepared_rows("pbm", pick_date, k3_deep_but_open_above);
+    assert_eq!(scm_payload["count"], 0, "scm_payload={scm_payload}");
+    assert_eq!(scm_payload["stats"]["fail_scm_setup"], 1);
+    assert_eq!(pbm_payload["count"], 0, "pbm_payload={pbm_payload}");
+    assert_eq!(pbm_payload["stats"]["fail_pbm_setup"], 1);
+
+    // 灰色地带 3：昨日收盘 > MA25，但不满足 16/20 或 8/10 -> 既不是 SCM 也不是 PBM
+    let mut above_but_not_sustained = ma25_scm_pbm_base_rows(first_date);
+    let path_start = above_but_not_sustained.len() - 20;
+    for row in &mut above_but_not_sustained[path_start..path_start + 5] {
+        set_row_below_ma25_full_body(row, 4.0);
+    }
+    let scm_payload =
+        run_screen_with_prepared_rows("scm", pick_date, above_but_not_sustained.clone());
+    let pbm_payload = run_screen_with_prepared_rows("pbm", pick_date, above_but_not_sustained);
+    assert_eq!(scm_payload["count"], 0, "scm_payload={scm_payload}");
+    assert_eq!(scm_payload["stats"]["fail_scm_setup"], 1);
+    assert_eq!(pbm_payload["count"], 0, "pbm_payload={pbm_payload}");
+    assert_eq!(pbm_payload["stats"]["fail_pbm_setup"], 1);
+
+    // 旧语义样本：上穿发生在 1-4 天前（如 2 天前上穿），在新逻辑下不再进入 PBM，也不进入 SCM
+    let mut prior_day_cross = ma25_scm_pbm_base_rows(first_date);
+    let path_start = prior_day_cross.len() - 20;
+    // offset 10..=16 连续 7 天在 MA25 下方（深度 -4%），offset 17（2 天前）上穿，18/19 均收在 MA25 上方
+    for row in &mut prior_day_cross[path_start + 10..=path_start + 16] {
+        set_row_below_ma25_full_body(row, 4.0);
+    }
+    let scm_payload = run_screen_with_prepared_rows("scm", pick_date, prior_day_cross.clone());
+    let pbm_payload = run_screen_with_prepared_rows("pbm", pick_date, prior_day_cross);
+    assert_eq!(scm_payload["count"], 0, "scm_payload={scm_payload}");
+    assert_eq!(scm_payload["stats"]["fail_scm_setup"], 1);
+    assert_eq!(pbm_payload["count"], 0, "pbm_payload={pbm_payload}");
+    assert_eq!(pbm_payload["stats"]["fail_pbm_setup"], 1);
+}
+
+#[test]
+fn scm_and_pbm_are_mutually_exclusive_even_when_16_of_20_and_8_of_10_overlap_pbm_window() {
+    let first_date = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
+    let pick_date = first_date + Duration::days(429);
+
+    // 近 20 日中仅最后 3 日之前（offset 16, 17, 18）在 MA25 下方，其余 17 日在上方（满足 16/20，但不满足 8/10，且昨日实体在下方）
+    // 再测试昨日收盘在上方 vs 下方的所有边界，确保两者绝不同时选中。
+    let pbm_with_17_of_20 = build_pbm_positive_rows(first_date, 3, 3.5);
+    let scm_payload = run_screen_with_prepared_rows("scm", pick_date, pbm_with_17_of_20.clone());
+    let pbm_payload = run_screen_with_prepared_rows("pbm", pick_date, pbm_with_17_of_20);
+    assert_eq!(
+        scm_payload["count"].as_u64().unwrap() + pbm_payload["count"].as_u64().unwrap(),
+        1
+    );
+    assert_eq!(scm_payload["count"], 0);
+    assert_eq!(pbm_payload["count"], 1);
 }
 
 #[test]
@@ -1551,17 +1735,52 @@ fn scm_streaming_screen_discards_partial_cache_for_unknown_factor_key() {
     );
 }
 
-fn scm_pbm_macd_fixture(method: &str, first_date: NaiveDate) -> Vec<PreparedRow> {
-    let mut rows = ma25_prepared_rows("000001.SZ", first_date, 430, true);
-    let path_start = rows.len() - 20;
-    for (offset, row) in rows[path_start..].iter_mut().enumerate() {
-        if method == "pbm" && !matches!(offset, 0..=5 | 19) {
-            row.close = row.ma25.unwrap() - 0.1;
-            row.open = row.close - 0.05;
-            row.high = row.close + 0.1;
-            row.low = row.close - 0.2;
+#[test]
+fn streaming_screen_prepared_cache_accepts_sw_l2_weighted_context_factors() {
+    let temp = tempfile::tempdir().unwrap();
+    let pick_date = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    let request = ScreenRequest {
+        method: Method::Pbm,
+        pick_date,
+        runtime_root: temp.path().to_path_buf(),
+        duckdb_path: "fixture.duckdb".to_string(),
+        recompute: true,
+        write_prepared_cache: true,
+        pool_source: PoolSource::TurnoverTop,
+        pool_file: None,
+        export_factors: false,
+        environment_state: None,
+    };
+    let weighted_key =
+        "sw_l2_main_index_weighted_calc_daily_indicators_daily_macd_hist_asof_to_close_pct";
+
+    let result = run_db_native_screen_with_stream_loader(request, |_, _, _, _, consume| {
+        for offset in 0..236 {
+            let mut row = market_row_at_date(
+                NaiveDate::from_ymd_opt(2025, 5, 11).unwrap() + Duration::days(offset),
+                10.0 + offset as f64 * 0.01,
+                1000.0,
+            );
+            row.db_factors.insert(weighted_key.to_string(), 0.0);
+            consume(row)?;
         }
-    }
+        Ok(std::collections::BTreeMap::new())
+    });
+
+    assert!(
+        result.is_ok(),
+        "streaming screen should accept sw_l2 weighted context factor in prepared cache schema, got: {:?}",
+        result
+    );
+    assert!(prepared_cache_data_path(temp.path(), pick_date).exists());
+}
+
+fn scm_pbm_macd_fixture(method: &str, first_date: NaiveDate) -> Vec<PreparedRow> {
+    let mut rows = if method == "pbm" {
+        build_pbm_positive_rows(first_date, 3, 3.5)
+    } else {
+        ma25_scm_pbm_base_rows(first_date)
+    };
     rows.last_mut()
         .unwrap()
         .db_factors
@@ -1989,7 +2208,7 @@ fn screen_can_export_runtime_factor_artifact_before_selection() {
     assert_eq!(manifest["factor_source"], "rust_factor_library");
     assert_eq!(
         manifest["factor_library_version"],
-        "rust-factor-library-v12"
+        "rust-factor-library-v13"
     );
 }
 

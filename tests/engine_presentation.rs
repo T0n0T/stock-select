@@ -1,7 +1,5 @@
-use stock_select::engine::presentation::{
-    format_display_lines, format_display_table, limit_display_rows,
-};
 use stock_select::engine::types::DisplayRow;
+use stock_select::review::table::{format_display_lines, format_display_table, limit_display_rows};
 
 fn row(code: &str, rank: usize, score: f64) -> DisplayRow {
     DisplayRow {

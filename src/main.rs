@@ -1,47 +1,43 @@
 use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::{IsTerminal, Read};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
 
 use chrono::{Local, NaiveDate};
-use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
-use clap_complete::{Shell, generate};
-use serde::Serialize;
+use clap::{Args, CommandFactory, Parser, Subcommand};
+use clap_complete::{generate, Shell};
 use serde_json::json;
 use stock_select::cache::{load_prepared_cache_for_mode, prepared_cache_start_date};
+use stock_select::charts::renderer::{deterministic_chart_path, ChartRenderer};
 use stock_select::config::{resolve_config_value, resolve_runtime_root};
 use stock_select::db::{
-    fetch_db_native_daily_dataset, fetch_db_native_daily_dataset_for_intraday,
-    fetch_db_native_daily_rows_stream, fetch_db_native_daily_rows_unordered_stream,
+    fetch_db_native_daily_dataset, fetch_db_native_daily_rows_stream,
+    fetch_db_native_daily_rows_unordered_stream, fetch_db_native_daily_window, fetch_index_history,
     fetch_instrument_info, fetch_stock_period_macd_states, resolve_previous_trade_date,
+    MarketDataSource,
 };
 use stock_select::engine::artifacts::artifact_key_for_run;
 use stock_select::engine::artifacts::{
-    SelectionRunPaths, read_selection_json, write_selection_json,
+    read_selection_json, write_selection_json, SelectionRunPaths,
 };
-use stock_select::engine::capability::ensure_model_run_supported;
 use stock_select::engine::inference::{
-    LightGbmRuntimeModel, ModelFeatureMetadata, build_feature_vector,
+    build_feature_vector, LightGbmRuntimeModel, ModelFeatureMetadata,
 };
-use stock_select::engine::presentation::{
-    fill_missing_display_instrument_info, format_display_lines, format_display_table,
-    limit_display_rows, review_signal_symbol,
-};
-use stock_select::engine::run::{SelectionRunRequest, run_selection};
+use stock_select::engine::run::{run_selection, SelectionRunRequest};
 use stock_select::engine::types::{DisplayRow, LlmAnnotation};
 use stock_select::environment::{
-    ResolvedEnvironment, ensure_market_environment, normalize_environment_state,
-    persist_prepared_market_environment, prepared_market_state,
-    resolve_intraday_market_environment, resolve_market_environment,
-    resolve_window_environment_with_loader,
+    ensure_market_environment, normalize_environment_state, persist_prepared_market_environment,
+    prepared_market_state, resolve_intraday_market_environment, resolve_market_environment,
+    resolve_window_environment_with_loader, ResolvedEnvironment,
 };
 use stock_select::intraday::TushareRestProvider;
-use stock_select::model::{InstrumentInfo, MarketDataset, Method, PreparedRow};
-use stock_select::record::{RunRecordConfig, update_run_record};
+use stock_select::model::{InstrumentInfo, MarketDataset, Method};
+use stock_select::record::{update_run_record, RunRecordConfig};
+use stock_select::review::html::ReviewHtmlRenderer;
+use stock_select::review::table::{fill_missing_display_instrument_info, limit_display_rows};
+use stock_select::review::table::{ReviewOutputFormat, ReviewTableFormatter};
 use stock_select::screening::{
-    PoolSource, ScreenRequest, StreamOrder, run_db_native_intraday_screen_with_loaders,
-    run_db_native_screen_with_dataset_loader, run_db_native_screen_with_stream_loader,
+    run_db_native_screen_with_dataset_loader, run_db_native_screen_with_stream_loader, PoolSource,
+    ScreenRequest, ScreeningPipeline, StreamOrder,
 };
 
 #[derive(Debug, Parser)]
@@ -65,6 +61,7 @@ enum Commands {
     Run(RunArgs),
     ModelPredict(ModelPredictArgs),
     Completions(CompletionsArgs),
+    FactorManifest,
 }
 
 #[derive(Debug, Args)]
@@ -116,23 +113,6 @@ struct ScreenArgs {
     environment_reason: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum ReviewListFormat {
-    Auto,
-    Table,
-    Tsv,
-}
-
-impl ReviewListFormat {
-    fn lines(self, rows: &[DisplayRow]) -> Vec<String> {
-        match self {
-            Self::Table => format_display_table(rows),
-            Self::Auto if std::io::stdout().is_terminal() => format_display_table(rows),
-            _ => format_display_lines(rows),
-        }
-    }
-}
-
 #[derive(Debug, Args)]
 struct ReviewListArgs {
     #[command(flatten)]
@@ -143,7 +123,7 @@ struct ReviewListArgs {
 
     /// 输出格式：auto在终端显示对齐表格，管道输出TSV
     #[arg(long, value_enum, default_value = "auto")]
-    format: ReviewListFormat,
+    format: ReviewOutputFormat,
 
     #[arg(long)]
     runtime_root: Option<PathBuf>,
@@ -260,7 +240,6 @@ struct ReviewTaskMetadata {
 }
 
 const REVIEW_TASK_INSTRUCTION: &str = "读取本行股票和 chart_path 日线图，按 A 股游资/短线复盘口径给出 annotation。重点看题材辨识度、龙虎榜/游资痕迹、涨停或连板接力潜力、量价承接、情绪周期、长上影/放量滞涨/高位派发等风险。只输出 KEEP/CAUTION/REJECT，不改变 model_rank；llm_comment 写一句中文短线结论；详细分析写入 llm_raw 对应 JSON，review-merge 会汇总为 HTML 报告。";
-const MAX_RAW_REVIEW_REPORT_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Args)]
 struct CompletionsArgs {
@@ -334,34 +313,6 @@ struct RunArgs {
     recompute: bool,
 }
 
-#[derive(Debug, Serialize)]
-struct ChartPayload {
-    charts: Vec<ChartItem>,
-}
-
-#[derive(Debug, Serialize)]
-struct ChartItem {
-    code: String,
-    out_path: String,
-    rows: Vec<ChartRow>,
-}
-
-#[derive(Debug, Serialize)]
-struct ChartRow {
-    date: NaiveDate,
-    open: f64,
-    high: f64,
-    low: f64,
-    close: f64,
-    volume: f64,
-    ma25: Option<f64>,
-    zxdq: Option<f64>,
-    zxdkx: Option<f64>,
-    dif: f64,
-    dea: f64,
-    macd_hist: f64,
-}
-
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
@@ -394,6 +345,11 @@ fn main() -> anyhow::Result<()> {
                 "stock-select-rs",
                 &mut std::io::stdout(),
             );
+            Ok(())
+        }
+        Commands::FactorManifest => {
+            let manifest = stock_select::factors::manifest::build_factor_manifest();
+            println!("{}", serde_json::to_string_pretty(&manifest)?);
             Ok(())
         }
     }
@@ -458,23 +414,14 @@ fn run_screen_command(args: ScreenArgs) -> anyhow::Result<()> {
         export_factors: args.export_factors,
         environment_state,
     };
+    let pipeline = ScreeningPipeline::new(ConfiguredMarketSource::new(request.duckdb_path.clone()));
     let path = if args.method.intraday {
         let token = resolve_config_value(args.tushare_token.as_deref(), "TUSHARE_TOKEN")
             .ok_or_else(|| anyhow::anyhow!("A Tushare token is required for intraday mode."))?;
         let provider = TushareRestProvider::new(token)?;
-        run_db_native_intraday_screen(request, &provider)?
+        pipeline.run_intraday(request, &provider)?
     } else {
-        if should_use_streaming_screen(&request) {
-            run_db_native_screen_with_stream_loader(
-                request,
-                fetch_db_native_daily_rows_stream_if_configured,
-            )?
-        } else {
-            run_db_native_screen_with_dataset_loader(
-                request,
-                fetch_db_native_daily_dataset_if_configured,
-            )?
-        }
+        pipeline.run_eod(request)?
     };
     let display_path = path.strip_prefix(&runtime_root).unwrap_or(&path);
     println!("screen complete: {}", display_path.display());
@@ -482,7 +429,6 @@ fn run_screen_command(args: ScreenArgs) -> anyhow::Result<()> {
 }
 
 fn run_selection_command(args: RunArgs) -> anyhow::Result<()> {
-    ensure_model_run_supported(args.method.method)?;
     let runtime_root = resolve_runtime_root(args.runtime_root.as_deref());
     let duckdb_path =
         resolve_config_value(args.duckdb_path.as_deref(), "DUCKDB_PATH").unwrap_or_default();
@@ -601,14 +547,12 @@ fn run_selection_command(args: RunArgs) -> anyhow::Result<()> {
     )?;
     if artifact_args.limit.is_some() {
         eprintln!("[run] chart start");
-        match write_chart_artifacts(
-            &runtime_root,
+        match ChartRenderer::new(runtime_root.clone(), artifact_args.chart_workers).render_for_run(
             &paths,
             args.method.method,
             &artifact_key,
             pick_date,
             args.method.intraday,
-            artifact_args.chart_workers,
             artifact_args.limit,
         ) {
             Ok(rows) => eprintln!("[run] chart done rows={rows}"),
@@ -890,225 +834,22 @@ fn resolve_prepared_market_environment(
 fn run_chart_command(args: ArtifactCommandArgs) -> anyhow::Result<()> {
     let (runtime_root, paths, artifact_key, pick_date) =
         resolve_artifact_command_paths(&args, "chart")?;
-    let rows = write_chart_artifacts(
-        &runtime_root,
+    let renderer = ChartRenderer::new(runtime_root.clone(), args.chart_workers);
+    let rows = renderer.render_for_run(
         &paths,
         args.method.method,
         &artifact_key,
         pick_date,
         args.method.intraday,
-        args.chart_workers,
         None,
     )?;
-    let chart_dir = chart_output_dir(&runtime_root, args.method.method, &artifact_key);
+    let chart_dir = renderer.output_dir(args.method.method, &artifact_key);
     let display_path = chart_dir.strip_prefix(&runtime_root).unwrap_or(&chart_dir);
     println!("chart complete: {} rows={}", display_path.display(), rows);
     Ok(())
 }
 
-fn write_chart_artifacts(
-    runtime_root: &Path,
-    paths: &SelectionRunPaths,
-    method: Method,
-    artifact_key: &str,
-    pick_date: NaiveDate,
-    intraday: bool,
-    chart_workers: usize,
-    limit: Option<usize>,
-) -> anyhow::Result<usize> {
-    let rows = limit_display_rows(read_display_rows(&paths)?, limit)?;
-    let history_by_code = load_chart_histories(runtime_root, method, pick_date, intraday)?;
-    let chart_dir = chart_output_dir(runtime_root, method, artifact_key);
-    std::fs::create_dir_all(&chart_dir)?;
-    let mut charts = Vec::new();
-    for row in &rows {
-        let history = history_by_code
-            .get(row.code.as_str())
-            .ok_or_else(|| anyhow::anyhow!("No price history found for candidate: {}", row.code))?;
-        charts.push(ChartItem {
-            code: row.code.clone(),
-            out_path: chart_dir
-                .join(format!("{}_day.png", row.code))
-                .to_string_lossy()
-                .to_string(),
-            rows: history.iter().map(chart_row_from_prepared).collect(),
-        });
-    }
-    let payload_paths =
-        write_chart_payloads(runtime_root, method, artifact_key, charts, chart_workers)?;
-    run_chart_renderers(&payload_paths)?;
-    Ok(rows.len())
-}
-
-fn chart_output_dir(runtime_root: &Path, method: Method, artifact_key: &str) -> PathBuf {
-    runtime_root
-        .join("charts")
-        .join(format!("{}.{}", artifact_key, method.as_str()))
-}
-
-fn deterministic_chart_path(method: Method, artifact_key: &str, code: &str) -> String {
-    format!(
-        "charts/{}.{}//{}_day.png",
-        artifact_key,
-        method.as_str(),
-        code
-    )
-    .replace("//", "/")
-}
-
-fn write_chart_payloads(
-    runtime_root: &Path,
-    method: Method,
-    artifact_key: &str,
-    charts: Vec<ChartItem>,
-    chart_workers: usize,
-) -> anyhow::Result<Vec<PathBuf>> {
-    cleanup_chart_payloads(runtime_root, method, artifact_key)?;
-    let chunks = split_chart_items(charts, chart_workers);
-    let chunk_count = chunks.len();
-    let mut payload_paths = Vec::with_capacity(chunk_count);
-    for (idx, chunk) in chunks.into_iter().enumerate() {
-        let payload_path = if chunk_count == 1 {
-            runtime_root.join("charts").join(format!(
-                "{}.{}.payload.json",
-                artifact_key,
-                method.as_str()
-            ))
-        } else {
-            runtime_root.join("charts").join(format!(
-                "{}.{}.payload.part-{:02}-of-{:02}.json",
-                artifact_key,
-                method.as_str(),
-                idx + 1,
-                chunk_count
-            ))
-        };
-        write_selection_json(&payload_path, &ChartPayload { charts: chunk })?;
-        payload_paths.push(payload_path);
-    }
-    Ok(payload_paths)
-}
-
-fn cleanup_chart_payloads(
-    runtime_root: &Path,
-    method: Method,
-    artifact_key: &str,
-) -> anyhow::Result<()> {
-    let charts_dir = runtime_root.join("charts");
-    if !charts_dir.exists() {
-        return Ok(());
-    }
-    let prefix = format!("{}.{}.payload", artifact_key, method.as_str());
-    for entry in std::fs::read_dir(charts_dir)? {
-        let path = entry?.path();
-        let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
-            continue;
-        };
-        if name.starts_with(&prefix) && name.ends_with(".json") {
-            std::fs::remove_file(path)?;
-        }
-    }
-    Ok(())
-}
-
-fn split_chart_items(charts: Vec<ChartItem>, chart_workers: usize) -> Vec<Vec<ChartItem>> {
-    if charts.is_empty() {
-        return vec![Vec::new()];
-    }
-    let worker_count = chart_workers.max(1).min(charts.len());
-    let mut chunks = (0..worker_count).map(|_| Vec::new()).collect::<Vec<_>>();
-    for (idx, chart) in charts.into_iter().enumerate() {
-        chunks[idx % worker_count].push(chart);
-    }
-    chunks
-        .into_iter()
-        .filter(|chunk| !chunk.is_empty())
-        .collect()
-}
-
-fn run_chart_renderers(payload_paths: &[PathBuf]) -> anyhow::Result<()> {
-    if payload_paths.len() <= 1 {
-        if let Some(path) = payload_paths.first() {
-            let mut child = spawn_chart_renderer(path)?;
-            wait_chart_renderer(path, &mut child)?;
-        }
-        remove_chart_payloads(payload_paths);
-        return Ok(());
-    }
-
-    let mut children = Vec::with_capacity(payload_paths.len());
-    for payload_path in payload_paths {
-        children.push((payload_path.clone(), spawn_chart_renderer(payload_path)?));
-    }
-    let mut failures = Vec::new();
-    for (payload_path, mut child) in children {
-        if let Err(err) = wait_chart_renderer(&payload_path, &mut child) {
-            failures.push(err.to_string());
-        }
-    }
-    if !failures.is_empty() {
-        anyhow::bail!("local chart renderer failed: {}", failures.join("; "));
-    }
-    remove_chart_payloads(payload_paths);
-    Ok(())
-}
-
-fn remove_chart_payloads(payload_paths: &[PathBuf]) {
-    for path in payload_paths {
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
-
-fn spawn_chart_renderer(payload_path: &Path) -> anyhow::Result<Child> {
-    let payload = payload_path
-        .to_str()
-        .ok_or_else(|| anyhow::anyhow!("invalid chart payload path"))?;
-    if let Some(renderer) = std::env::var_os("STOCK_SELECT_CHART_RENDERER") {
-        return Command::new(renderer)
-            .args(["--input", payload])
-            .spawn()
-            .map_err(Into::into);
-    }
-    let script_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/render_charts.py");
-    let script = script_path
-        .to_str()
-        .ok_or_else(|| anyhow::anyhow!("invalid chart script path"))?;
-    Command::new("uv")
-        .args(["run", script, "--input", payload])
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .spawn()
-        .map_err(Into::into)
-}
-
-fn wait_chart_renderer(payload_path: &Path, child: &mut Child) -> anyhow::Result<()> {
-    let status = child.wait()?;
-    if !status.success() {
-        anyhow::bail!("{} status={status}", payload_path.display());
-    }
-    Ok(())
-}
-
-fn chart_row_from_prepared(row: &PreparedRow) -> ChartRow {
-    ChartRow {
-        date: row.trade_date,
-        open: row.open,
-        high: row.high,
-        low: row.low,
-        close: row.close,
-        volume: row.volume,
-        ma25: row.ma25,
-        zxdq: row.zxdq,
-        zxdkx: row.zxdkx,
-        dif: row.dif,
-        dea: row.dea,
-        macd_hist: row.macd_hist,
-    }
-}
-
 fn run_review_command(args: ReviewArgs) -> anyhow::Result<()> {
-    ensure_model_run_supported(args.method.method)?;
     let pick_date = resolve_pick_date(args.pick_date, args.method.intraday, "review")?;
     let runtime_root = resolve_runtime_root(args.runtime_root.as_deref());
     let duckdb_path = resolve_config_value(None, "DUCKDB_PATH").unwrap_or_default();
@@ -1287,8 +1028,7 @@ fn run_review_merge_command(args: ArtifactCommandArgs) -> anyhow::Result<()> {
             "rows": rows,
         }),
     )?;
-    write_llm_review_html_report(
-        &runtime_root,
+    ReviewHtmlRenderer::new(runtime_root.clone()).write_llm_review_html_report(
         &paths,
         args.method.method,
         &artifact_key,
@@ -1308,235 +1048,10 @@ fn run_review_merge_command(args: ArtifactCommandArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn write_llm_review_html_report(
-    runtime_root: &Path,
-    paths: &SelectionRunPaths,
-    method: Method,
-    artifact_key: &str,
-    rows: &[DisplayRow],
-    annotations: &[LlmAnnotation],
-) -> anyhow::Result<()> {
-    let task_rows = read_review_task_rows(paths).unwrap_or_default();
-    let html = render_llm_review_html_report(
-        runtime_root,
-        paths,
-        method,
-        artifact_key,
-        rows,
-        annotations,
-        &task_rows,
-    );
-    std::fs::write(paths.run_dir.join("llm_report.html"), html)?;
-    Ok(())
-}
-
-fn read_review_task_rows(
-    paths: &SelectionRunPaths,
-) -> anyhow::Result<BTreeMap<String, serde_json::Value>> {
-    let payload = read_selection_json(&paths.llm_tasks_path())?;
-    let rows = payload
-        .get("rows")
-        .and_then(|value| value.as_array())
-        .cloned()
-        .unwrap_or_default();
-    Ok(rows
-        .into_iter()
-        .filter_map(|row| {
-            let code = row.get("code")?.as_str()?.to_string();
-            Some((code, row))
-        })
-        .collect())
-}
-
-fn render_llm_review_html_report(
-    runtime_root: &Path,
-    paths: &SelectionRunPaths,
-    method: Method,
-    artifact_key: &str,
-    rows: &[DisplayRow],
-    annotations: &[LlmAnnotation],
-    task_rows: &BTreeMap<String, serde_json::Value>,
-) -> String {
-    let by_code = annotations
-        .iter()
-        .map(|annotation| (annotation.code.as_str(), annotation))
-        .collect::<BTreeMap<_, _>>();
-    let generated_at = Local::now().format("%Y-%m-%d %H:%M:%S");
-    let mut html = String::new();
-    html.push_str("<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">");
-    html.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
-    html.push_str("<title>LLM 游资复盘报告</title>");
-    html.push_str("<style>body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;margin:0;background:#f6f7f9;color:#172033}.wrap{max-width:1180px;margin:0 auto;padding:24px}h1{margin:0 0 8px;font-size:28px}.meta{color:#667085;margin-bottom:20px}.grid{display:grid;gap:16px}.card{background:#fff;border:1px solid #d9dee8;border-radius:8px;padding:16px}.head{display:flex;gap:12px;align-items:center;justify-content:space-between;border-bottom:1px solid #edf0f5;padding-bottom:10px;margin-bottom:12px}.title{font-size:18px;font-weight:700}.signal{font-size:28px;font-weight:800}.signal.up{color:#b42318}.signal.flat{color:#8a5a00}.signal.down{color:#175cd3}.kv{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin:12px 0}.kv div{background:#f8fafc;border:1px solid #eef2f6;border-radius:6px;padding:8px}.label{display:block;color:#667085;font-size:12px;margin-bottom:4px}.comment{font-size:15px;line-height:1.65}.flags span{display:inline-block;margin:0 6px 6px 0;padding:3px 8px;border-radius:999px;background:#eef4ff;color:#3538cd;font-size:12px}.chart{margin-top:12px}.chart img{max-width:100%;border:1px solid #d9dee8;border-radius:6px;background:#fff}.raw{white-space:pre-wrap;overflow:auto;max-height:260px;background:#111827;color:#e5e7eb;border-radius:6px;padding:12px;font-size:12px}.empty{color:#98a2b3}</style>");
-    html.push_str("</head><body><main class=\"wrap\">");
-    html.push_str(&format!(
-        "<h1>LLM 游资复盘报告</h1><div class=\"meta\">method={} · artifact={} · generated={}</div><section class=\"grid\">",
-        html_escape(method.as_str()),
-        html_escape(artifact_key),
-        html_escape(&generated_at.to_string())
-    ));
-
-    for row in rows {
-        let annotation = by_code.get(row.code.as_str()).copied();
-        let task = task_rows.get(&row.code);
-        let action = row.llm_action.as_deref().unwrap_or("-");
-        let signal = review_signal_symbol(row.llm_action.as_deref());
-        let signal_class = match signal {
-            "↑" => "up",
-            "↓" => "down",
-            "→" => "flat",
-            _ => "",
-        };
-        let name = row.name.as_deref().unwrap_or("-");
-        let industry = row.industry.as_deref().unwrap_or("-");
-        let rank = row
-            .model_rank
-            .map(|value| value.to_string())
-            .unwrap_or_else(|| "-".to_string());
-        let score = row
-            .model_score
-            .map(|value| format!("{value:.6}"))
-            .unwrap_or_else(|| "-".to_string());
-        let confidence = annotation
-            .and_then(|item| item.llm_confidence)
-            .map(|value| format!("{value:.2}"))
-            .unwrap_or_else(|| "-".to_string());
-        let comment = row
-            .llm_comment
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or("暂无子代理评价。");
-        let flags = if row.llm_risk_flags.is_empty() {
-            "<span class=\"empty\">-</span>".to_string()
-        } else {
-            row.llm_risk_flags
-                .iter()
-                .map(|flag| format!("<span>{}</span>", html_escape(flag)))
-                .collect::<Vec<_>>()
-                .join("")
-        };
-        let chart_path = task
-            .and_then(|item| item.get("chart_path"))
-            .and_then(|item| item.as_str());
-        let chart_html = chart_path
-            .map(|path| {
-                let report_path = report_relative_runtime_path(path);
-                format!(
-                    "<div class=\"chart\"><img src=\"{}\" alt=\"{} 日线图\"></div>",
-                    html_escape(&report_path),
-                    html_escape(&row.code)
-                )
-            })
-            .unwrap_or_else(|| "<div class=\"chart empty\">未找到 chart_path</div>".to_string());
-        let raw_text = annotation
-            .and_then(|item| item.raw_response_path.as_deref())
-            .and_then(|path| read_raw_review_response(runtime_root, paths, path));
-        let raw_html = raw_text
-            .map(|text| format!("<pre class=\"raw\">{}</pre>", html_escape(&text)))
-            .unwrap_or_else(|| "<div class=\"raw empty\">未提供原始子代理输出</div>".to_string());
-
-        html.push_str(&format!(
-            "<article class=\"card\"><div class=\"head\"><div class=\"title\">#{} {} {}</div><div class=\"signal {}\">{}</div></div>",
-            html_escape(&rank),
-            html_escape(&row.code),
-            html_escape(name),
-            signal_class,
-            html_escape(signal)
-        ));
-        html.push_str(&format!(
-            "<div class=\"kv\"><div><span class=\"label\">行业</span>{}</div><div><span class=\"label\">模型分</span>{}</div><div><span class=\"label\">动作</span>{}</div><div><span class=\"label\">置信度</span>{}</div></div>",
-            html_escape(industry),
-            html_escape(&score),
-            html_escape(action),
-            html_escape(&confidence)
-        ));
-        html.push_str(&format!(
-            "<div class=\"flags\">{}</div><p class=\"comment\">{}</p>{}<h3>子代理原始输出</h3>{}</article>",
-            flags,
-            html_escape(comment),
-            chart_html,
-            raw_html
-        ));
-    }
-
-    html.push_str("</section></main></body></html>\n");
-    html
-}
-
-fn report_relative_runtime_path(path: &str) -> String {
-    if path.starts_with('/') || path.starts_with("../") || path.starts_with("./") {
-        path.to_string()
-    } else {
-        format!("../../{path}")
-    }
-}
-
-fn read_raw_review_response(
-    runtime_root: &Path,
-    paths: &SelectionRunPaths,
-    raw_response_path: &str,
-) -> Option<String> {
-    let path = Path::new(raw_response_path);
-    if path.is_absolute() || raw_response_path.contains("..") {
-        return Some(
-            "raw_response_path 必须是 runtime 相对路径，且必须位于 llm_raw 目录。".to_string(),
-        );
-    }
-
-    let normalized = raw_response_path.trim_start_matches("./");
-    let run_dir_prefix = paths
-        .run_dir
-        .strip_prefix(runtime_root)
-        .ok()
-        .and_then(|path| path.to_str())
-        .map(|path| path.replace('\\', "/"));
-    let allowed = normalized.starts_with("llm_raw/")
-        || run_dir_prefix
-            .as_deref()
-            .is_some_and(|prefix| normalized.starts_with(&format!("{prefix}/llm_raw/")));
-    if !allowed {
-        return Some(
-            "raw_response_path 必须是 runtime 相对路径，且必须位于 llm_raw 目录。".to_string(),
-        );
-    }
-
-    let candidates = [runtime_root.join(path), paths.run_dir.join(path)];
-    candidates.into_iter().find_map(read_bounded_raw_response)
-}
-
-fn read_bounded_raw_response(path: PathBuf) -> Option<String> {
-    let metadata = std::fs::metadata(&path).ok()?;
-    if metadata.len() > MAX_RAW_REVIEW_REPORT_BYTES as u64 {
-        return Some(format!(
-            "原始子代理输出超过 {} KiB，HTML 报告不内嵌全文；请直接查看 raw_response_path 文件。",
-            MAX_RAW_REVIEW_REPORT_BYTES / 1024
-        ));
-    }
-    let mut file = File::open(path).ok()?;
-    let mut content = String::new();
-    file.read_to_string(&mut content).ok()?;
-    Some(content)
-}
-
-fn html_escape(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '&' => escaped.push_str("&amp;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            '"' => escaped.push_str("&quot;"),
-            '\'' => escaped.push_str("&#39;"),
-            _ => escaped.push(ch),
-        }
-    }
-    escaped
-}
-
 fn resolve_artifact_command_paths(
     args: &ArtifactCommandArgs,
     command: &str,
 ) -> anyhow::Result<(PathBuf, SelectionRunPaths, String, NaiveDate)> {
-    ensure_model_run_supported(args.method.method)?;
     let pick_date = resolve_pick_date(args.pick_date, args.method.intraday, command)?;
     let runtime_root = resolve_runtime_root(args.runtime_root.as_deref());
     let artifact_key = artifact_key_for_run(pick_date, args.method.intraday);
@@ -1562,38 +1077,6 @@ fn read_annotations(paths: &SelectionRunPaths) -> anyhow::Result<Vec<LlmAnnotati
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("llm annotations artifact missing rows"))?,
     )?)
-}
-
-fn load_chart_histories(
-    runtime_root: &std::path::Path,
-    method: Method,
-    pick_date: NaiveDate,
-    intraday: bool,
-) -> anyhow::Result<BTreeMap<String, Vec<PreparedRow>>> {
-    let start_date = prepared_cache_start_date(pick_date);
-    let prepared = load_prepared_cache_for_mode(
-        runtime_root,
-        method,
-        pick_date,
-        start_date,
-        pick_date,
-        intraday,
-    )?
-    .ok_or_else(|| {
-        anyhow::anyhow!(
-            "prepared cache not found for chart; run screen first for {} {}",
-            pick_date,
-            method.as_str()
-        )
-    })?;
-    let mut histories = BTreeMap::<String, Vec<PreparedRow>>::new();
-    for row in prepared {
-        histories.entry(row.ts_code.clone()).or_default().push(row);
-    }
-    for rows in histories.values_mut() {
-        rows.sort_by_key(|row| row.trade_date);
-    }
-    Ok(histories)
 }
 
 fn run_review_list(args: ReviewListArgs) -> anyhow::Result<()> {
@@ -1628,7 +1111,8 @@ where
         )?;
         let mut rows = limit_display_rows(rows, args.limit)?;
         stock_select::engine::entry::mark_uncalibrated_display(&mut rows, method);
-        for line in args.format.lines(&rows) {
+        let formatter = ReviewTableFormatter::new(args.format);
+        for line in formatter.format(&rows, std::io::stdout().is_terminal()) {
             println!("{line}");
         }
         return Ok(());
@@ -1717,7 +1201,8 @@ where
     let mut rows = limit_display_rows(rows, args.limit)?;
     fill_review_list_names(&mut rows, duckdb_path.as_deref(), name_loader)?;
     stock_select::engine::entry::mark_uncalibrated_display(&mut rows, method);
-    for line in args.format.lines(&rows) {
+    let formatter = ReviewTableFormatter::new(args.format);
+    for line in formatter.format(&rows, std::io::stdout().is_terminal()) {
         println!("{line}");
     }
     Ok(())
@@ -1757,6 +1242,91 @@ fn is_blank_display_value(value: Option<&str>) -> bool {
         .is_none()
 }
 
+/// CLI 层的行情数据源：只在真正发起查询时校验 `DUCKDB_PATH`。
+///
+/// 这样未配置 DB 时，prepared cache 命中路径仍完全不触碰数据库；
+/// 缓存未命中则沿用既有错误信息。
+struct ConfiguredMarketSource {
+    duckdb_path: String,
+}
+
+impl ConfiguredMarketSource {
+    fn new(duckdb_path: impl Into<String>) -> Self {
+        Self {
+            duckdb_path: duckdb_path.into(),
+        }
+    }
+
+    fn configured_path(&self) -> anyhow::Result<&str> {
+        if self.duckdb_path.trim().is_empty() {
+            anyhow::bail!("DUCKDB_PATH is required; set it in .env or pass --duckdb-path.");
+        }
+        Ok(&self.duckdb_path)
+    }
+}
+
+impl MarketDataSource for ConfiguredMarketSource {
+    fn fetch_daily_dataset(
+        &self,
+        start_date: NaiveDate,
+        end_date: NaiveDate,
+    ) -> anyhow::Result<MarketDataset> {
+        fetch_db_native_daily_dataset_if_configured(self.configured_path()?, start_date, end_date)
+    }
+
+    fn fetch_daily_window(
+        &self,
+        start_date: NaiveDate,
+        end_date: NaiveDate,
+    ) -> anyhow::Result<Vec<stock_select::model::MarketRow>> {
+        fetch_db_native_daily_window(self.configured_path()?, start_date, end_date)
+    }
+
+    fn fetch_daily_rows_stream(
+        &self,
+        start_date: NaiveDate,
+        end_date: NaiveDate,
+        order: StreamOrder,
+        consume: &mut dyn FnMut(stock_select::model::MarketRow) -> anyhow::Result<()>,
+    ) -> anyhow::Result<BTreeMap<String, stock_select::model::DbDataGap>> {
+        fetch_db_native_daily_rows_stream_if_configured(
+            self.configured_path()?,
+            start_date,
+            end_date,
+            order,
+            consume,
+        )
+    }
+
+    fn fetch_instrument_info(
+        &self,
+        codes: &[String],
+    ) -> anyhow::Result<BTreeMap<String, InstrumentInfo>> {
+        fetch_instrument_info(self.configured_path()?, codes)
+    }
+
+    fn fetch_index_history(
+        &self,
+        ts_code: &str,
+        start_date: NaiveDate,
+        end_date: NaiveDate,
+    ) -> anyhow::Result<Vec<stock_select::model::MarketRow>> {
+        fetch_index_history(self.configured_path()?, ts_code, start_date, end_date)
+    }
+
+    fn resolve_previous_trade_date(&self, trade_date: NaiveDate) -> anyhow::Result<NaiveDate> {
+        resolve_previous_trade_date(self.configured_path()?, trade_date)
+    }
+
+    fn fetch_stock_period_macd_states(
+        &self,
+        symbols: &[String],
+        pick_date: NaiveDate,
+    ) -> anyhow::Result<Vec<stock_select::intraday::MacdPeriodState>> {
+        fetch_stock_period_macd_states(self.configured_path()?, symbols, pick_date)
+    }
+}
+
 fn fetch_db_native_daily_dataset_if_configured(
     duckdb_path: &str,
     start_date: NaiveDate,
@@ -1788,29 +1358,12 @@ fn fetch_db_native_daily_rows_stream_if_configured(
     }
 }
 
-fn fetch_db_native_intraday_dataset_if_configured(
-    duckdb_path: &str,
-    start_date: NaiveDate,
-    end_date: NaiveDate,
-) -> anyhow::Result<MarketDataset> {
-    if duckdb_path.trim().is_empty() {
-        anyhow::bail!("DUCKDB_PATH is required; set it in .env or pass --duckdb-path.");
-    }
-    fetch_db_native_daily_dataset_for_intraday(duckdb_path, start_date, end_date)
-}
-
 fn run_db_native_intraday_screen(
     request: ScreenRequest,
     provider: &TushareRestProvider,
 ) -> anyhow::Result<PathBuf> {
-    run_db_native_intraday_screen_with_loaders(
-        request,
-        provider,
-        "15:00:00",
-        resolve_previous_trade_date,
-        fetch_db_native_intraday_dataset_if_configured,
-        fetch_stock_period_macd_states,
-    )
+    ScreeningPipeline::new(ConfiguredMarketSource::new(request.duckdb_path.clone()))
+        .run_intraday(request, provider)
 }
 
 #[cfg(test)]

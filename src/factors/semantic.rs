@@ -1,24 +1,24 @@
 use chrono::{Days, NaiveDate};
 
-use crate::environment_profiles::get_method_environment_profile;
+use crate::environment::profiles::get_method_environment_profile;
+use crate::factors::b2_scoring::{
+    infer_signal_type, previous_abnormal_move_mode, price_position_mode,
+    score_b2_previous_abnormal_move, score_b2_price_position, score_b2_trend_structure,
+    score_b2_volume_behavior,
+};
 use crate::factors::ma::push_b2_long_trend_factors;
 use crate::factors::macd::{macd_lines, push_b2_period_macd_factors};
+use crate::factors::macd_trend_state::{
+    classify_daily_macd_trend, classify_weekly_macd_trend, is_constructive_macd_trend_combo,
+    map_b2_macd_phase_score,
+};
 use crate::factors::price_position::{latest_bar_position_ratio, push_latest_upper_shadow_factor};
 use crate::factors::series::{
     FactorList, pct_change, push_category, push_number, rolling_mean_series,
 };
 use crate::factors::types::{FactorInputRow, FactorValue};
 use crate::factors::zx::zx_lines;
-use crate::macd_trends::{
-    classify_daily_macd_trend, classify_weekly_macd_trend, is_constructive_macd_trend_combo,
-    map_b2_macd_phase_score,
-};
 use crate::model::PreparedRow;
-use crate::review_protocol::infer_signal_type;
-use crate::reviewers::b2_scoring::{
-    previous_abnormal_move_mode, price_position_mode, score_b2_previous_abnormal_move,
-    score_b2_price_position, score_b2_trend_structure, score_b2_volume_behavior,
-};
 
 pub fn push_b2_semantic_factors(
     factors: &mut FactorList,
@@ -666,10 +666,6 @@ fn tail_slope_pct(values: &[Option<f64>], periods: usize) -> Option<f64> {
 #[derive(Debug, Clone, PartialEq)]
 struct B2BottomRepairProfile {
     refined: bool,
-    #[allow(dead_code)]
-    price_profile: &'static str,
-    #[allow(dead_code)]
-    neutral_tight_repair: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -783,26 +779,8 @@ fn b2_refined_bottom_repair_profile(history: &[PreparedRow]) -> Option<B2BottomR
     let volume_ratio = latest_volume_ratio(history, 5)?;
     let refined =
         breaks_top && close_holds_top && bottom_buffer && volume_ratio <= MAX_VOLUME_RATIO_5D;
-    let zxdq_slope_5d = tail_slope_pct(&history.iter().map(|row| row.zxdq).collect::<Vec<_>>(), 5);
-    let neutral_tight_repair = current_top >= left_top * 1.02
-        && latest_close >= left_top * 0.98
-        && current_top <= left_top * 1.80
-        && latest_close >= current_top * 0.65
-        && volume_ratio <= 1.50
-        && zxdq_slope_5d.is_none_or(|slope| slope >= -1.0);
-    let price_profile = if breaks_top && close_holds_top {
-        "breaks_top_close_holds_top"
-    } else if breaks_top {
-        "breaks_top_close_below_top"
-    } else {
-        "no_break_top"
-    };
 
-    Some(B2BottomRepairProfile {
-        refined,
-        price_profile,
-        neutral_tight_repair,
-    })
+    Some(B2BottomRepairProfile { refined })
 }
 
 fn latest_volume_ratio(history: &[PreparedRow], window: usize) -> Option<f64> {

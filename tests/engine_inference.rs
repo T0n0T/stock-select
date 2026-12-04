@@ -358,6 +358,7 @@ fn feature_vector_follows_metadata_order_and_defaults_missing_numeric_to_zero() 
             "env=weak".to_string(),
             "env=strong".to_string(),
         ],
+        ..Default::default()
     };
     let mut row = FactorRow::new("000001.SZ", Method::B2);
     row.factors
@@ -410,6 +411,7 @@ fn feature_vector_native_categorical_uses_code_maps_and_missing_code() {
             "env".to_string(),
             "signal_type".to_string(),
         ],
+        ..Default::default()
     };
     let mut row = FactorRow::new("000001.SZ", Method::B2);
     row.factors
@@ -468,4 +470,70 @@ fn lightgbm_runtime_matches_python_native_categorical_predictions() {
             parts[0]
         );
     }
+}
+
+#[test]
+fn model_registry_loads_lightgbm_with_default_format_and_scores_batch_equivalently() {
+    use stock_select::engine::inference::{DEFAULT_MODEL_FORMAT, ModelRegistry};
+
+    let fixture_dir = std::path::Path::new("tests/fixtures/native_categorical_model");
+    let model = ModelRegistry::load_dir(fixture_dir).unwrap();
+    assert_eq!(model.model_format(), DEFAULT_MODEL_FORMAT);
+    assert_eq!(model.required_features(), &["x", "env"]);
+
+    let csv = std::fs::read_to_string(fixture_dir.join("predictions.csv")).unwrap();
+    let mut rows = Vec::new();
+    let mut expected = Vec::new();
+    for line in csv.lines().skip(1) {
+        let parts: Vec<&str> = line.split(',').collect();
+        let mut row = FactorRow::new(parts[0], Method::B2);
+        row.factors.insert(
+            "x".to_string(),
+            FactorValue::Number(parts[1].parse::<f64>().unwrap()),
+        );
+        row.factors.insert(
+            "env".to_string(),
+            FactorValue::Category(parts[2].to_string()),
+        );
+        rows.push(row);
+        expected.push(parts[3].parse::<f64>().unwrap());
+    }
+
+    let scored = model.score_batch(&rows).unwrap();
+    assert_eq!(scored.len(), expected.len());
+    for (item, exp) in scored.iter().zip(expected.iter()) {
+        assert!((item.raw_score - exp).abs() < 1e-9);
+        assert!(item.feature_vector.is_some());
+    }
+}
+
+#[test]
+fn model_registry_rejects_unknown_model_format() {
+    use stock_select::engine::inference::ModelRegistry;
+
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("model.bin"), b"dummy").unwrap();
+    std::fs::write(
+        temp.path().join("model_metadata.json"),
+        serde_json::json!({
+            "model_format": "unknown_format_v99",
+            "model_file": "model.bin",
+            "numeric_columns": ["x"],
+            "categorical_columns": [],
+            "categorical_levels": {},
+            "categorical_encoding": "one_hot",
+            "feature_names": ["x"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let err = match ModelRegistry::load_dir(temp.path()) {
+        Ok(_) => panic!("expected unknown model_format to fail"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("unsupported model_format"),
+        "unexpected error: {err}"
+    );
 }
