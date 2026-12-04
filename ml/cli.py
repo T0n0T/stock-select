@@ -17,6 +17,7 @@ from .model_ops import promote as model_promote
 from .model_ops import status as model_status
 from .review import recurring_candidates
 from .scoring import export_lgbm_scores, score_blends
+from .training import pipeline as train_rolling
 from .training import train_lgbm_rank
 from .tuning import grid as tune_lgbm_rank
 
@@ -43,6 +44,7 @@ def build_parser() -> argparse.ArgumentParser:
     train = subparsers.add_parser("train")
     train_subparsers = train.add_subparsers(dest="command")
     train_lgbm_rank.add_parser(train_subparsers)
+    train_rolling.add_parser(train_subparsers)
 
     tune = subparsers.add_parser("tune")
     tune_subparsers = tune.add_subparsers(dest="command")
