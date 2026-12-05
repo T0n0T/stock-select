@@ -66,10 +66,40 @@ class RuleBacktestTest(unittest.TestCase):
         from ml.cli import build_parser
         parser=build_parser()
         args=parser.parse_args(["backtest","run","--signals","signals.csv","--market-data","market.parquet",
-                               "--output","report.json","--exit-policy","exit.json","--backtest-end-date","2026-11-19"])
+                               "--output","report.json","--exit-policy","exit.json","--backtest-end-date","2026-11-19",
+                               "--max-positions","6"])
         self.assertEqual(str(args.exit_policy),"exit.json")
+        self.assertEqual(args.max_positions, 6)
         args=parser.parse_args(["tune","lgbm-rank","--strategy","optuna","--objective","akquant","--exit-policy","exit.json"])
         self.assertEqual(str(args.exit_policy),"exit.json")
+
+    def test_cli_main_forwards_max_positions_to_backtest_config(self):
+        from pathlib import Path
+        from unittest.mock import patch
+        from ml.cli import build_parser
+        from ml.backtest import akquant_gateway, cli as backtest_cli, report as backtest_report, signal_bundle
+
+        parser = build_parser()
+        args = parser.parse_args([
+            "backtest", "run",
+            "--signals", "signals.csv",
+            "--market-data", "market.parquet",
+            "--output", "report.json",
+            "--max-positions", "6",
+        ])
+        captured = {}
+        def fake_run(_market, _signals, config, **_kwargs):
+            captured["config"] = config
+            return object()
+        with (
+            patch.object(akquant_gateway, "load_market_data", return_value={}),
+            patch.object(signal_bundle, "load_signal_bundle", return_value=SignalBundle({})),
+            patch.object(akquant_gateway, "run_akquant_backtest", side_effect=fake_run),
+            patch.object(backtest_report, "write_report", return_value={"equity_curve": []}),
+        ):
+            rc = backtest_cli.main_from_args(args)
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured["config"].max_positions, 6)
 
     def test_exit_rules_match_label_dates_and_close_prices_with_overlapping_batches(self):
         dates,market=market_fixture()

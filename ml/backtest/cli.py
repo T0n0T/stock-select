@@ -13,6 +13,12 @@ def add_parser(subparsers: argparse._SubParsersAction) -> argparse.ArgumentParse
     parser.add_argument("--output", type=Path, required=True, help="JSON report output path")
     parser.add_argument("--top-n", type=int, default=3)
     parser.add_argument("--holding-days", type=int, default=3)
+    parser.add_argument(
+        "--max-positions",
+        type=int,
+        default=None,
+        help="规则退出固定槽位上限（如 6 或 9），按等权槽位分配仓位并避免蚂蚁仓；默认不限",
+    )
     parser.add_argument("--entry-policy", type=Path, help="独立的开仓许可与每日预算 JSON 配置")
     parser.add_argument("--exit-policy", type=Path, help="MA25/放量阳线半线/T+3/KDJ 的退出 JSON 配置，替代固定持有期")
     parser.add_argument("--backtest-end-date", help="规则退出的最后估值日期 YYYY-MM-DD，未退出持仓保留市值")
@@ -50,6 +56,7 @@ def main_from_args(args: argparse.Namespace) -> int:
         lot_size=args.lot_size,
         t_plus_one=args.t_plus_one,
         defer_suspended_exit=args.defer_suspended_exit,
+        max_positions=args.max_positions,
     )
     signals = load_signal_bundle(args.signals, method=args.method)
     entry_policy = load_entry_policy(args.entry_policy) if args.entry_policy else None
