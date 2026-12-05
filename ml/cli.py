@@ -12,13 +12,13 @@ from .backtest import cli as backtest_cli
 from .dataset import rank_dataset
 from .diagnostics import controlled_rerank
 from .model_ops import archive as model_archive
-from .model_ops import native_parity as model_native_parity
+from .model_ops import parity as model_parity
 from .model_ops import promote as model_promote
 from .model_ops import status as model_status
 from .review import recurring_candidates
 from .scoring import export_lgbm_scores, score_blends
 from .training import pipeline as train_rolling
-from .training import train_lgbm_rank
+from .training.legacy import train_lgbm_rank
 from .tuning import grid as tune_lgbm_rank
 
 
@@ -66,7 +66,7 @@ def build_parser() -> argparse.ArgumentParser:
     model_promote.add_dry_run_promote_parser(model_subparsers)
     model_promote.add_promote_parser(model_subparsers)
     model_promote.add_rollback_parser(model_subparsers)
-    model_native_parity.add_native_parity_parser(model_subparsers)
+    model_parity.add_native_parity_parser(model_subparsers)
 
     review = subparsers.add_parser("review")
     review_subparsers = review.add_subparsers(dest="command")
