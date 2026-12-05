@@ -31,8 +31,10 @@ use stock_select::intraday::TushareRestProvider;
 use stock_select::model::{InstrumentInfo, MarketDataset, Method};
 use stock_select::record::{update_run_record, RunRecordConfig};
 use stock_select::review::html::ReviewHtmlRenderer;
-use stock_select::review::table::{fill_missing_display_instrument_info, limit_display_rows};
-use stock_select::review::table::{ReviewOutputFormat, ReviewTableFormatter};
+use stock_select::review::table::{
+    fill_missing_display_instrument_info, limit_display_rows, ReviewContextSummary,
+    ReviewOutputFormat, ReviewTableFormatter,
+};
 use stock_select::screening::{
     run_db_native_screen_with_dataset_loader, run_db_native_screen_with_stream_loader, PoolSource,
     ScreenRequest, ScreeningPipeline, StreamOrder,
@@ -1126,20 +1128,15 @@ where
 
     // Try reading from cache first
     if display_path.exists() && !args.recompute {
-        let payload = read_selection_json(&display_path)?;
-        let rows: Vec<DisplayRow> = serde_json::from_value(
-            payload
-                .get("rows")
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("display artifact missing rows"))?,
-        )?;
-        let mut rows = limit_display_rows(rows, args.limit)?;
-        stock_select::engine::entry::mark_uncalibrated_display(&mut rows, method);
-        let formatter = ReviewTableFormatter::new(args.format);
-        for line in formatter.format(&rows, std::io::stdout().is_terminal()) {
-            println!("{line}");
-        }
-        return Ok(());
+        return render_review_list_display(
+            &paths,
+            method,
+            args.limit,
+            args.format,
+            duckdb_path.as_deref(),
+            name_loader,
+            true,
+        );
     }
 
     // Model-first review: run screen + selection, then display
@@ -1215,21 +1212,62 @@ where
     )?;
 
     // Read and display results from the now-existing artifact
-    let payload = read_selection_json(&display_path)?;
-    let rows: Vec<DisplayRow> = serde_json::from_value(
+    render_review_list_display(
+        &paths,
+        method,
+        args.limit,
+        args.format,
+        duckdb_path.as_deref(),
+        name_loader,
+        false,
+    )
+}
+
+fn render_review_list_display<F>(
+    paths: &SelectionRunPaths,
+    method: Method,
+    limit: Option<usize>,
+    format: ReviewOutputFormat,
+    duckdb_path: Option<&str>,
+    name_loader: F,
+    best_effort_names: bool,
+) -> anyhow::Result<()>
+where
+    F: FnOnce(&str, &[String]) -> anyhow::Result<BTreeMap<String, InstrumentInfo>>,
+{
+    let payload = read_selection_json(&paths.display_path())?;
+    let mut all_rows: Vec<DisplayRow> = serde_json::from_value(
         payload
             .get("rows")
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("display artifact missing rows"))?,
     )?;
-    let mut rows = limit_display_rows(rows, args.limit)?;
-    fill_review_list_names(&mut rows, duckdb_path.as_deref(), name_loader)?;
-    stock_select::engine::entry::mark_uncalibrated_display(&mut rows, method);
-    let formatter = ReviewTableFormatter::new(args.format);
-    for line in formatter.format(&rows, std::io::stdout().is_terminal()) {
+    stock_select::engine::entry::mark_uncalibrated_display(&mut all_rows, method);
+    let context = load_review_context_summary(paths, &all_rows);
+    let mut rows = limit_display_rows(all_rows, limit)?;
+    if best_effort_names {
+        let _ = fill_review_list_names(&mut rows, duckdb_path, name_loader);
+    } else {
+        fill_review_list_names(&mut rows, duckdb_path, name_loader)?;
+    }
+    let formatter = ReviewTableFormatter::new(format);
+    for line in formatter.format_with_context(&rows, context.as_ref(), std::io::stdout().is_terminal())
+    {
         println!("{line}");
     }
     Ok(())
+}
+
+fn load_review_context_summary(
+    paths: &SelectionRunPaths,
+    rows: &[DisplayRow],
+) -> Option<ReviewContextSummary> {
+    let run_path = paths.run_path();
+    if !run_path.exists() {
+        return None;
+    }
+    let run_payload = read_selection_json(&run_path).ok()?;
+    ReviewContextSummary::from_run_json(&run_payload, rows)
 }
 
 fn fill_review_list_names<F>(
@@ -1511,6 +1549,75 @@ mod tests {
 
         fill_review_list_names(&mut rows, Some("   "), |_duckdb_path, _codes| {
             panic!("blank DuckDB path must not trigger instrument name loading")
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn review_list_cache_hit_fills_missing_names_and_ignores_loader_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime_root = temp.path();
+        let paths = SelectionRunPaths::new(runtime_root, Method::Pbm, "2026-12-02");
+        write_selection_json(
+            &paths.display_path(),
+            &json!({
+                "rows": [
+                    {
+                        "code": "000858.SZ",
+                        "name": null,
+                        "industry": null,
+                        "model_rank": 1,
+                        "model_score": 1.0,
+                        "raw_model_score": 1.2839,
+                        "llm_action": null,
+                        "llm_risk_flags": []
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+
+        let make_args = || ReviewListArgs {
+            method: MethodArgs {
+                method: Method::Pbm,
+                intraday: false,
+            },
+            limit: Some(5),
+            format: ReviewOutputFormat::Tsv,
+            runtime_root: Some(runtime_root.to_path_buf()),
+            duckdb_path: Some("fixture.duckdb".to_string()),
+            pick_date: NaiveDate::from_ymd_opt(2026, 12, 2),
+            tushare_token: None,
+            recompute: false,
+            pool_file: None,
+            pool_source: PoolSource::TurnoverTop,
+            model_path: None,
+            model_feature_metadata_path: None,
+            environment_state: None,
+            environment_reason: None,
+            record: false,
+            record_window_trading_days: None,
+        };
+
+        let mut called = false;
+        run_review_list_with_name_loader(make_args(), |duckdb_path, codes| {
+            called = true;
+            assert_eq!(duckdb_path, "fixture.duckdb");
+            assert_eq!(codes, &["000858.SZ".to_string()]);
+            Ok(BTreeMap::from([(
+                "000858.SZ".to_string(),
+                InstrumentInfo {
+                    name: Some("五粮液".to_string()),
+                    industry: Some("白酒".to_string()),
+                },
+            )]))
+        })
+        .unwrap();
+        assert!(called, "cached review-list should try to fill missing instrument info");
+
+        // Loader errors on cached display must degrade gracefully without failing review-list
+        run_review_list_with_name_loader(make_args(), |_duckdb_path, _codes| {
+            anyhow::bail!("simulated unavailable db")
         })
         .unwrap();
     }

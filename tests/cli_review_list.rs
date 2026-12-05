@@ -294,3 +294,102 @@ fn review_list_can_select_aligned_table_or_tsv_from_cached_display() {
     );
     assert_eq!(output("auto"), tsv);
 }
+
+#[test]
+fn review_list_table_displays_market_context_and_raw_score_while_tsv_stays_clean() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("select/2026-12-01.pbm");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("run.json"),
+        serde_json::to_vec_pretty(&json!({
+            "method": "pbm",
+            "pick_date": "2026-12-01",
+            "intraday": false,
+            "rows": 17,
+            "market_env_score": {
+                "total_score": 16.94,
+                "state_5": "weak"
+            },
+            "sentiment_cycle": {
+                "phase": "ebb",
+                "limit_up_count": 71,
+                "limit_down_count": 37,
+                "up_ratio": 0.2752,
+                "breadth_note": "全市场普跌（上涨占比 27.5%），亏钱效应主导，退潮空仓"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("display.json"),
+        serde_json::to_vec_pretty(&json!({
+            "rows": [
+                {
+                    "code": "601139.SH",
+                    "name": "深圳燃气",
+                    "industry": "供气供热",
+                    "model_rank": 1,
+                    "model_score": 1.0,
+                    "raw_model_score": 1.526726,
+                    "llm_action": null,
+                    "llm_risk_flags": []
+                },
+                {
+                    "code": "603855.SH",
+                    "name": "华荣股份",
+                    "industry": "专用机械",
+                    "model_rank": 2,
+                    "model_score": 0.9375,
+                    "raw_model_score": 1.395188,
+                    "llm_action": "KEEP",
+                    "llm_risk_flags": []
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let run_fmt = |format: &str| {
+        let bytes = Command::cargo_bin("stock-select-rs")
+            .unwrap()
+            .current_dir(temp.path())
+            .env_remove("DUCKDB_PATH")
+            .args([
+                "review-list",
+                "--method",
+                "pbm",
+                "--pick-date",
+                "2026-12-01",
+                "--runtime-root",
+                temp.path().to_str().unwrap(),
+                "--format",
+                format,
+            ])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        String::from_utf8(bytes).unwrap()
+    };
+
+    let table = run_fmt("table");
+    assert!(table.contains("市场状态: 2026-12-01 PBM"));
+    assert!(table.contains("环境分 16.94 (偏弱/weak)"));
+    assert!(table.contains("退潮(ebb)"));
+    assert!(table.contains("情绪说明: 全市场普跌"));
+    assert!(table.contains("原分 / 归一"));
+    assert!(table.contains("+1.5267 (1.000)"));
+    assert!(table.contains("+1.3952 (0.938)"));
+    assert!(!table.contains('\t'));
+
+    let tsv = run_fmt("tsv");
+    let lines: Vec<&str> = tsv.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0], "1\t601139.SH\t深圳燃气\t供气供热\t+1.5267 (1.000)\t-");
+    assert_eq!(lines[1], "2\t603855.SH\t华荣股份\t专用机械\t+1.3952 (0.938)\t↑");
+    assert_eq!(run_fmt("auto"), tsv);
+}

@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use crate::cache::{
     history_payload_for_code, load_prepared_dataset_for_mode, prepared_cache_start_date,
 };
+use crate::db::fetch_instrument_info;
 use crate::engine::artifacts::{
     artifact_key_for_run, sha256_file_hex, ArtifactProvenance, ArtifactStore, SelectionRunPaths,
 };
@@ -30,6 +31,7 @@ use crate::factors::registry::{
 };
 use crate::methods::{enrichers_for_required_features, method_spec, EnrichContext};
 use crate::model::{Candidate, Method, PreparedDataset, PreparedRow};
+use crate::review::fill_missing_display_instrument_info;
 use crate::screening::load_db_native_prepared_window;
 
 const FEATURE_VECTORS_ARTIFACT: &str = "feature_vectors.json";
@@ -205,7 +207,8 @@ pub fn run_selection(request: SelectionRunRequest) -> anyhow::Result<SelectionRu
         ranked.len(),
         feature_vectors.len()
     );
-    let display = display_rows(&candidates, &ranked);
+    let mut display = display_rows(&candidates, &ranked);
+    fill_display_instrument_info_best_effort(&mut display, &request.duckdb_path);
 
     let model_sha256 = model_artifacts
         .model_path
@@ -294,6 +297,30 @@ pub fn run_selection(request: SelectionRunRequest) -> anyhow::Result<SelectionRu
         run_dir: paths.run_dir,
         rows: ranked.len(),
     })
+}
+
+fn fill_display_instrument_info_best_effort(display: &mut [DisplayRow], duckdb_path: &str) {
+    if duckdb_path.trim().is_empty() {
+        return;
+    }
+    let missing_codes: Vec<String> = display
+        .iter()
+        .filter(|row| {
+            row.name.as_deref().map(str::trim).is_none_or(str::is_empty)
+                || row
+                    .industry
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(str::is_empty)
+        })
+        .map(|row| row.code.clone())
+        .collect();
+    if missing_codes.is_empty() {
+        return;
+    }
+    if let Ok(instruments) = fetch_instrument_info(duckdb_path, &missing_codes) {
+        fill_missing_display_instrument_info(display, &instruments);
+    }
 }
 
 fn inject_environment_factor(
