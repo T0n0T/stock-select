@@ -1,4 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+#[cfg(test)]
+use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -730,6 +732,7 @@ fn prepared_row_window(rows: &[PreparedRow]) -> Option<(NaiveDate, NaiveDate, u3
     Some((start_date, end_date, trading_days))
 }
 
+#[cfg(test)]
 fn write_prepared_cache_rows_file(path: &Path, rows: &[PreparedRow]) -> anyhow::Result<()> {
     let factor_keys = prepared_cache_factor_keys(rows);
     write_prepared_cache_rows_file_with_keys(path, rows, &factor_keys)
@@ -826,10 +829,12 @@ fn write_prepared_cache_row_refs_file(
     Ok(())
 }
 
+#[cfg(test)]
 fn prepared_cache_factor_keys(rows: &[PreparedRow]) -> Vec<String> {
     prepared_cache_factor_keys_optimized(rows)
 }
 
+#[cfg(test)]
 fn prepared_cache_factor_keys_optimized(rows: &[PreparedRow]) -> Vec<String> {
     let mut keys = rows
         .iter()
@@ -962,10 +967,12 @@ fn prepared_row_refs_record_batch_optimized(
     Ok(RecordBatch::try_new(schema, arrays)?)
 }
 
+#[cfg(test)]
 fn required_f64_array(rows: &[PreparedRow], value: impl Fn(&PreparedRow) -> f64) -> ArrayRef {
     Arc::new(Float64Array::from_iter_values(rows.iter().map(value)))
 }
 
+#[cfg(test)]
 fn optional_f64_array(
     rows: &[PreparedRow],
     value: impl Fn(&PreparedRow) -> Option<f64>,
@@ -975,6 +982,7 @@ fn optional_f64_array(
     ))
 }
 
+#[cfg(test)]
 fn boolean_array(rows: &[PreparedRow], value: impl Fn(&PreparedRow) -> bool) -> ArrayRef {
     Arc::new(BooleanArray::from(
         rows.iter().map(value).collect::<Vec<_>>(),

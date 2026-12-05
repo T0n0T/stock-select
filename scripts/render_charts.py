@@ -4,6 +4,7 @@
 #   "matplotlib>=3.8",
 #   "mplfinance>=0.12.10b0",
 #   "pandas>=2.2",
+#   "six>=1.16",
 # ]
 # ///
 from __future__ import annotations

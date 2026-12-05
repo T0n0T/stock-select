@@ -15,37 +15,6 @@ pub enum B2PreviousAbnormalMoveMode {
     Lenient,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct B2VerdictInput<'a> {
-    pub total_score: f64,
-    pub trend_structure: f64,
-    pub price_position: f64,
-    pub volume_behavior: f64,
-    pub previous_abnormal_move: f64,
-    pub macd_phase: f64,
-    pub signal: Option<&'a str>,
-    pub signal_type: &'a str,
-    pub close_above_ma25_pct: Option<f64>,
-    pub ma25_above_zxdkx_pct: Option<f64>,
-    pub zxdq_5d_slope_pct: Option<f64>,
-    pub profile: Option<&'a MethodEnvironmentProfile>,
-    pub strong_negative_macd_guard: bool,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct B2WatchInput<'a> {
-    pub verdict: &'a str,
-    pub total_score: f64,
-    pub trend_structure: f64,
-    pub price_position: f64,
-    pub volume_behavior: f64,
-    pub previous_abnormal_move: f64,
-    pub macd_phase: f64,
-    pub elastic_watch_reason: Option<&'a str>,
-    pub signal: Option<&'a str>,
-    pub signal_type: &'a str,
-}
-
 pub fn score_b2_trend_structure(
     close: &[f64],
     low: &[f64],
@@ -169,42 +138,6 @@ pub fn score_b2_price_position(
     }
 }
 
-pub fn score_b2_volume_behavior(close: &[f64], volume: &[f64]) -> f64 {
-    if close.len() < 20 || volume.len() < 20 {
-        return 3.0;
-    }
-    let latest = close.len() - 1;
-    let recent_close = &close[close.len() - 20..];
-    let recent_volume = &volume[volume.len() - 20..];
-    let latest_close = close[latest];
-    let previous_close = close[latest - 1];
-    let latest_volume = volume[volume.len() - 1];
-    let average_close_5 = mean_tail(recent_close, 5);
-    let average_volume_5 = mean_tail(recent_volume, 5);
-    let average_volume_20 = mean(recent_volume);
-    let high_close_20 = recent_close
-        .iter()
-        .copied()
-        .fold(f64::NEG_INFINITY, f64::max);
-
-    if latest_close < average_close_5 && latest_volume >= average_volume_5 {
-        return 1.0;
-    }
-    if latest_close < average_close_5 {
-        return 2.0;
-    }
-    if latest_close >= high_close_20 * 0.98
-        && latest_close >= previous_close
-        && latest_volume >= average_volume_5 * 0.80
-    {
-        return 5.0;
-    }
-    if latest_close >= high_close_20 * 0.95 && latest_volume <= average_volume_20 * 1.80 {
-        return 4.0;
-    }
-    3.0
-}
-
 pub fn score_b2_previous_abnormal_move(
     open: &[f64],
     close: &[f64],
@@ -298,218 +231,15 @@ pub fn infer_signal_type(
     latest_close: f64,
     latest_open: f64,
     trend_structure: f64,
-    volume_behavior: f64,
     price_position: f64,
-    ignore_volume_risk: bool,
 ) -> &'static str {
     if trend_structure <= 2.0 {
         return "distribution_risk";
-    }
-    if !ignore_volume_risk {
-        if volume_behavior <= 1.0 {
-            return "distribution_risk";
-        }
-        if volume_behavior <= 2.0 && trend_structure < 4.0 {
-            return "distribution_risk";
-        }
     }
     if latest_close >= latest_open && trend_structure >= 4.0 && price_position >= 3.0 {
         return "trend_start";
     }
     "rebound"
-}
-
-pub fn infer_b2_verdict(input: B2VerdictInput<'_>) -> &'static str {
-    let profile_state = input.profile.map(|profile| profile.state.as_str());
-    let strong_negative_macd_guard_required = input.profile.is_some_and(|profile| {
-        profile.state == "strong"
-            && input.price_position >= 4.0
-            && input.trend_structure == 4.0
-            && input.volume_behavior >= 5.0
-    });
-
-    if input.signal_type == "distribution_risk" {
-        if input.macd_phase >= 4.5
-            && input.previous_abnormal_move >= 5.0
-            && input.trend_structure >= 3.0
-            && input.price_position >= 3.0
-            && input.total_score >= 3.6
-        {
-            return "WATCH";
-        }
-        return "FAIL";
-    }
-
-    let is_weak_profile = profile_state == Some("weak");
-    let strong_macd_setup = input.macd_phase >= 4.5
-        && input.previous_abnormal_move >= 5.0
-        && input.trend_structure >= 3.0
-        && input.price_position >= 2.0
-        && input.volume_behavior >= 2.0
-        && input.total_score >= 3.6
-        && (profile_state.is_none() || profile_state == Some("strong"));
-    if strong_macd_setup {
-        if strong_negative_macd_guard_required && !input.strong_negative_macd_guard {
-            return "WATCH";
-        }
-        return "PASS";
-    }
-
-    let overheat_extension = input
-        .close_above_ma25_pct
-        .is_some_and(|value| value >= 10.0)
-        || input
-            .ma25_above_zxdkx_pct
-            .is_some_and(|value| value >= 15.0);
-    let pass_threshold = input
-        .profile
-        .map(|profile| profile.pass_threshold)
-        .unwrap_or(4.0);
-
-    let mut strong_trend_start_mid_macd_setup = input.signal_type == "trend_start"
-        && input.previous_abnormal_move >= 5.0
-        && input.trend_structure >= 4.0
-        && input.price_position >= 3.0
-        && input.volume_behavior >= 3.0
-        && input.total_score >= pass_threshold
-        && !overheat_extension
-        && !is_weak_profile
-        && (input.macd_phase >= 4.2
-            || (input.macd_phase >= 3.5
-                && input.price_position >= 5.0
-                && (profile_state.is_none() || profile_state == Some("strong"))
-                && input.total_score >= pass_threshold.max(4.2)));
-    if profile_state == Some("neutral")
-        && input.signal_type == "trend_start"
-        && input.price_position >= 4.0
-        && input.macd_phase >= 4.2
-    {
-        strong_trend_start_mid_macd_setup = false;
-    }
-    if strong_trend_start_mid_macd_setup {
-        if strong_negative_macd_guard_required && !input.strong_negative_macd_guard {
-            return "WATCH";
-        }
-        return "PASS";
-    }
-
-    if profile_state == Some("neutral")
-        && input.signal_type == "trend_start"
-        && input.trend_structure >= 3.0
-        && input.price_position == 4.0
-        && input.volume_behavior >= 3.0
-        && input.previous_abnormal_move >= 5.0
-        && (3.8..4.2).contains(&input.macd_phase)
-        && input.total_score >= 4.0
-        && input.zxdq_5d_slope_pct.is_none_or(|value| value >= 0.0)
-        && !overheat_extension
-    {
-        return "PASS";
-    }
-
-    if profile_state == Some("neutral")
-        && matches!(input.signal_type, "rebound" | "trend_start")
-        && input.trend_structure == 3.0
-        && input.price_position >= 3.0
-        && [2.0, 3.0].contains(&input.volume_behavior)
-        && input.previous_abnormal_move >= 5.0
-        && input.macd_phase < 4.5
-        && input.total_score >= 3.45
-        && input.price_position >= 4.0
-        && input.zxdq_5d_slope_pct.is_none_or(|value| value >= 0.0)
-        && !overheat_extension
-    {
-        return "PASS";
-    }
-
-    if input.total_score >= 3.3 {
-        "WATCH"
-    } else {
-        "FAIL"
-    }
-}
-
-pub fn infer_b2_elastic_watch(input: &B2WatchInput<'_>) -> (bool, Option<&'static str>) {
-    if input.verdict != "WATCH" {
-        return (false, None);
-    }
-    if (4.2..4.5).contains(&input.macd_phase)
-        && input.price_position >= 4.0
-        && input.previous_abnormal_move >= 5.0
-        && input.total_score >= 4.0
-    {
-        return (true, Some("mid_macd_elastic_watch"));
-    }
-    if input.volume_behavior < 2.0
-        && input.trend_structure >= 4.0
-        && input.price_position >= 4.0
-        && input.previous_abnormal_move >= 5.0
-        && input.total_score >= 4.0
-    {
-        return (true, Some("low_volume_elastic_watch"));
-    }
-    (false, None)
-}
-
-pub fn score_b2_watch(input: B2WatchInput<'_>) -> Option<f64> {
-    if input.verdict != "WATCH" {
-        return None;
-    }
-    let mut score = 0.0;
-    score += (input.total_score - 3.3).max(0.0) * 28.0;
-    score += (input.trend_structure - 3.0).max(0.0) * 8.0;
-    score += (input.price_position - 3.0).max(0.0) * 7.0;
-    score += (input.volume_behavior - 2.0).max(0.0) * 7.0;
-    score += (input.previous_abnormal_move - 3.0).max(0.0) * 6.0;
-
-    if (4.2..4.5).contains(&input.macd_phase) {
-        score += 16.0;
-    } else if (3.8..4.2).contains(&input.macd_phase) {
-        score += 9.0;
-    } else if input.macd_phase >= 4.5 {
-        score += 6.0;
-    }
-
-    match input.elastic_watch_reason {
-        Some("mid_macd_elastic_watch") => score += 12.0,
-        Some("low_volume_elastic_watch") => score += 5.0,
-        _ => {}
-    }
-    if signal_eq(input.signal, "B5") {
-        score -= 30.0;
-    }
-    if input.signal_type == "trend_start" {
-        score += 8.0;
-    } else if input.signal_type == "distribution_risk" {
-        score -= 25.0;
-    }
-    Some(round2(score))
-}
-
-pub fn infer_b2_watch_tier(
-    verdict: &str,
-    watch_score: Option<f64>,
-    elastic_watch_reason: Option<&str>,
-    signal: Option<&str>,
-) -> Option<&'static str> {
-    if verdict != "WATCH" {
-        return None;
-    }
-    if signal_eq(signal, "B5") {
-        return Some("WATCH-C");
-    }
-    let score = watch_score.unwrap_or(0.0);
-    if matches!(
-        elastic_watch_reason,
-        Some("mid_macd_elastic_watch" | "low_volume_elastic_watch")
-    ) && score >= 65.0
-    {
-        Some("WATCH-A")
-    } else if score >= 50.0 {
-        Some("WATCH-B")
-    } else {
-        Some("WATCH-C")
-    }
 }
 
 pub fn price_position_mode(profile: &MethodEnvironmentProfile) -> B2PricePositionMode {
@@ -536,10 +266,6 @@ fn profile_mode<'a>(profile: Option<&'a MethodEnvironmentProfile>, field: &str) 
         .unwrap_or("default")
 }
 
-fn signal_eq(signal: Option<&str>, expected: &str) -> bool {
-    signal.unwrap_or("").trim().eq_ignore_ascii_case(expected)
-}
-
 fn max_tail(values: &[f64], len: usize) -> Option<f64> {
     values
         .iter()
@@ -562,27 +288,4 @@ fn min_tail(values: &[f64], len: usize) -> Option<f64> {
         .fold(None, |acc: Option<f64>, value| {
             Some(acc.map_or(value, |current| current.min(value)))
         })
-}
-
-fn mean_tail(values: &[f64], len: usize) -> f64 {
-    let start = values.len().saturating_sub(len);
-    mean(&values[start..])
-}
-
-fn mean(values: &[f64]) -> f64 {
-    let mut total = 0.0;
-    let mut count = 0.0;
-    for value in values.iter().copied().filter(|value| value.is_finite()) {
-        total += value;
-        count += 1.0;
-    }
-    if count == 0.0 {
-        f64::NAN
-    } else {
-        total / count
-    }
-}
-
-fn round2(value: f64) -> f64 {
-    (value * 100.0).round() / 100.0
 }

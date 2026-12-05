@@ -4,7 +4,6 @@ use crate::environment::profiles::get_method_environment_profile;
 use crate::factors::b2_scoring::{
     infer_signal_type, previous_abnormal_move_mode, price_position_mode,
     score_b2_previous_abnormal_move, score_b2_price_position, score_b2_trend_structure,
-    score_b2_volume_behavior,
 };
 use crate::factors::ma::push_b2_long_trend_factors;
 use crate::factors::macd::{macd_lines, push_b2_period_macd_factors};
@@ -393,12 +392,17 @@ fn push_b2_review_factors(
     if profile.state == "weak" && trend_structure > 4.0 {
         trend_structure = 4.0;
     }
-    let volume_behavior = score_b2_volume_behavior(&close, &volume);
     let previous_abnormal_move = score_b2_previous_abnormal_move(
         &open,
         &close,
         &volume,
         previous_abnormal_move_mode(&profile),
+    );
+    let signal_type = infer_signal_type(
+        *close.last().unwrap_or(&f64::NAN),
+        *open.last().unwrap_or(&f64::NAN),
+        trend_structure,
+        price_position,
     );
     let mut macd_phase = map_b2_macd_phase_score(
         prepared.len(),
@@ -411,30 +415,14 @@ fn push_b2_review_factors(
         profile.state.as_str(),
         b2_refined_bottom_repair_profile(&prepared).as_ref(),
         signal,
-        infer_signal_type(
-            *close.last().unwrap_or(&f64::NAN),
-            *open.last().unwrap_or(&f64::NAN),
-            trend_structure,
-            volume_behavior,
-            price_position,
-            true,
-        ),
+        signal_type,
         trend_structure,
         price_position,
         previous_abnormal_move,
     );
-    let signal_type = infer_signal_type(
-        *close.last().unwrap_or(&f64::NAN),
-        *open.last().unwrap_or(&f64::NAN),
-        trend_structure,
-        volume_behavior,
-        price_position,
-        true,
-    );
 
     push_number(factors, "trend_structure", Some(trend_structure));
     push_number(factors, "price_position", Some(price_position));
-    push_number(factors, "volume_behavior", Some(volume_behavior));
     push_number(
         factors,
         "previous_abnormal_move",
