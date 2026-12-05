@@ -30,12 +30,17 @@ class BacktestConfig:
     t_plus_one: bool = True
     timezone: str = "Asia/Shanghai"
     defer_suspended_exit: bool = False
+    max_positions: int | None = None
 
     def __post_init__(self) -> None:
         if not 0 < self.capital_allocation <= 1:
             raise ValueError("capital_allocation must be greater than zero and at most one")
         if self.lot_size <= 0:
             raise ValueError("lot_size must be greater than zero")
+        if self.max_positions is not None and (
+            type(self.max_positions) is not int or self.max_positions <= 0
+        ):
+            raise ValueError("max_positions must be a positive integer")
 
 
 def _market_frame(frame: "pd.DataFrame", *, source: Path) -> "pd.DataFrame":

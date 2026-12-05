@@ -350,6 +350,68 @@ class AkQuantBacktestIntegrationTest(unittest.TestCase):
         self.assertIsInstance(json.dumps(report, ensure_ascii=False, allow_nan=False), str)
         self.assertIsNone(report["metrics"]["optional_metric"])
 
+    def test_rule_exit_fixed_slots_caps_concurrent_positions_and_equalizes_slot_budget(self):
+        import pandas as pd
+        from ml.backtest.akquant_gateway import BacktestConfig, run_akquant_backtest
+        from ml.backtest.rule_exit import ExitPolicyConfig
+        from ml.backtest.signal_bundle import SignalBundle, SignalRow
+
+        with self.assertRaises(ValueError):
+            BacktestConfig(max_positions=0)
+
+        dates = pd.bdate_range("2026-01-02", periods=35)
+        date_keys = [item.date().isoformat() for item in dates]
+        symbols = ("A", "B", "C", "D", "E", "F")
+        market = {}
+        for idx, symbol in enumerate(symbols):
+            base = 10.0 + idx
+            # Smooth uptrend above MA25 with steady volume (no exit triggers during entry window)
+            prices = [base * (1.012 ** day_i) for day_i in range(len(dates))]
+            market[symbol] = pd.DataFrame(
+                {
+                    "datetime": dates,
+                    "open": prices,
+                    "high": [p * 1.005 for p in prices],
+                    "low": [p * 0.995 for p in prices],
+                    "close": prices,
+                    "volume": [1_000_000.0] * len(dates),
+                }
+            )
+
+        sig_d0, sig_d1, sig_d2 = date_keys[26], date_keys[27], date_keys[28]
+        signals = SignalBundle(
+            {
+                sig_d0: (SignalRow(sig_d0, "A", 1.0, 1), SignalRow(sig_d0, "B", 0.9, 2)),
+                sig_d1: (SignalRow(sig_d1, "C", 1.0, 1), SignalRow(sig_d1, "D", 0.9, 2)),
+                sig_d2: (SignalRow(sig_d2, "E", 1.0, 1), SignalRow(sig_d2, "F", 0.9, 2)),
+            }
+        )
+        config = BacktestConfig(
+            top_n=2,
+            holding_days=3,
+            capital_allocation=0.90,
+            initial_cash=1_000_000.0,
+            max_positions=3,
+        )
+        result = run_akquant_backtest(
+            market,
+            signals,
+            config,
+            exit_policy=ExitPolicyConfig(),
+            end_date=date_keys[33],
+        )
+        buys = result.orders_df[result.orders_df["side"] == "buy"]
+        self.assertEqual(list(buys["symbol"]), ["A", "B", "C"])
+        # Each slot receives equal target allocation (~300k), not decaying leftovers
+        notionals = buys["quantity"] * buys["avg_price"]
+        for notional in notionals:
+            self.assertGreater(notional, 270_000.0)
+            self.assertLess(notional, 330_000.0)
+        actions = {day: action for day, action in result.strategy.action_history}
+        self.assertEqual(actions[sig_d0].enter, ("A", "B"))
+        self.assertEqual(actions[sig_d1].enter, ("C",))
+        self.assertEqual(actions[sig_d2].enter, ())
+
 
 if __name__ == "__main__":
     unittest.main()

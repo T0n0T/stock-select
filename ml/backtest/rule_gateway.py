@@ -126,18 +126,31 @@ def run_rule_backtest(
             self.active = remaining
             codes = selections.get(day, ())
             decision = decisions.get(day)
+            entered_codes: tuple[str, ...] = ()
             if decision is not None:
                 account = self.get_account()
                 # 同周期卖单可能尚待撮合；已即时到账的卖出所得不再重复相加。
                 cash_headroom = max(account["cash"], before["cash"] + expected_sales)
-                target = account["equity"] * decision.daily_equity_fraction if codes else 0.0
-                budget = min(target, max(0.,cash_headroom)*config.capital_allocation)
+                if config.max_positions is not None:
+                    occupied = len(self.active) + len(self.pending_entries)
+                    free_slots = max(0, config.max_positions - occupied)
+                    open_codes = codes[:free_slots]
+                    slot_target = account["equity"] * config.capital_allocation / config.max_positions
+                    target = slot_target * len(open_codes)
+                    budget = min(target, max(0., cash_headroom) * config.capital_allocation)
+                    slots = len(open_codes) if open_codes else 1
+                else:
+                    open_codes = codes
+                    target = account["equity"] * decision.daily_equity_fraction if open_codes else 0.0
+                    budget = min(target, max(0., cash_headroom) * config.capital_allocation)
+                    slots = config.top_n if score_gate is not None else (len(open_codes) if open_codes else 1)
+                entered_codes = open_codes
                 record = {"date": day, "equity": account["equity"], "cash": account["cash"],
-                          "target_budget": target, "daily_budget": budget, "submitted_notional_at_close": 0.0}
+                          "target_budget": target, "daily_budget": budget, "submitted_notional_at_close": 0.0,
+                          "active_positions": len(self.active), "entered_count": len(open_codes)}
                 self.daily_budgets.append(record)
-                for code in codes:
+                for code in open_codes:
                     price = prepared.bars[code][day].close
-                    slots = config.top_n if score_gate is not None else len(codes)
                     quantity = floor(budget/slots/price/config.lot_size)*config.lot_size
                     if quantity:
                         receipt = self.buy(code, quantity=quantity, tag=day, fill_mode=aq.NextOpen())
@@ -145,9 +158,9 @@ def run_rule_backtest(
                         record["submitted_notional_at_close"] += quantity*price
             self.open_batches = [{"signal_date": batch["signal_date"], "code": batch["code"],
                                   "quantity": batch["quantity"], **asdict(batch["state"])} for batch in self.active]
-            action = HoldingAction(enter=codes, exit=tuple(dict.fromkeys(exited)),
+            action = HoldingAction(enter=entered_codes, exit=tuple(dict.fromkeys(exited)),
                                    holding_day=max((session-batch["state"].entry_session for batch in self.active),default=0),
-                                   reason="rule_exit" if exited else ("enter" if codes else "holding"), entry_decision=decision)
+                                   reason="rule_exit" if exited else ("enter" if entered_codes else "holding"), entry_decision=decision)
             self.action_history.append((day, action))
 
     data = {}
