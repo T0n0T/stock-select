@@ -111,8 +111,12 @@ def raw_factor_columns_for_method(method: str) -> list[str]:
     return list(METHOD_RAW_FACTOR_COLUMNS[validate_method(method)])
 
 
+def _dedupe_columns(columns: Sequence[str]) -> list[str]:
+    return list(dict.fromkeys(columns))
+
+
 def confirmed_training_columns_for_method(method: str) -> list[str]:
-    return (
+    return _dedupe_columns(
         training_categorical_columns_for_method(method)
         + training_macd_numeric_columns_for_method(method)
         + context_numeric_columns_for_method(method)
@@ -121,7 +125,7 @@ def confirmed_training_columns_for_method(method: str) -> list[str]:
 
 
 def dataset_columns_for_method(method: str) -> list[str]:
-    return (
+    return _dedupe_columns(
         IDENTITY_COLUMNS
         + REVIEW_METADATA_COLUMNS
         + confirmed_training_columns_for_method(method)

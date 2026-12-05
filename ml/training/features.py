@@ -130,9 +130,11 @@ def select_feature_columns(
     else:
         allowed_categorical = method_categorical_columns
     excluded = IDENTITY_COLUMNS | LABEL_COLUMNS | NON_FEATURE_COLUMNS
+    seen: set[str] = set()
     for column in columns:
-        if column in excluded:
+        if column in excluded or column in seen:
             continue
+        seen.add(column)
         if column in allowed_categorical:
             categorical.append(column)
         elif column in raw_numeric_columns or rank_dataset_schema.is_index_context_factor_column(column):

@@ -57,6 +57,33 @@ class RankDatasetTest(unittest.TestCase):
             for method in ("b2", "scm", "pbm"):
                 self.assertIn(column, raw_factor_columns_for_method(method))
 
+    def test_schema_and_feature_selection_columns_are_deduplicated_for_all_methods(self):
+        from ml.training.features import select_feature_columns
+
+        for method in rank_dataset_schema.SUPPORTED_METHODS:
+            with self.subTest(method=method):
+                confirmed = rank_dataset_schema.confirmed_training_columns_for_method(method)
+                self.assertEqual(len(confirmed), len(set(confirmed)))
+
+                dataset_cols = rank_dataset_schema.dataset_columns_for_method(method)
+                self.assertEqual(len(dataset_cols), len(set(dataset_cols)))
+
+                row_cols = rank_dataset_schema.dataset_columns_for_rows(
+                    [{"date": "2026-12-01", "market_env_score": 70.0}],
+                    method=method,
+                )
+                self.assertEqual(len(row_cols), len(set(row_cols)))
+
+                duplicated_input = list(dataset_cols) + list(dataset_cols[:10])
+                for feature_set in ("raw_numeric", "raw_plus_signal", "raw_plus_signal_macd", "all"):
+                    numeric, categorical = select_feature_columns(
+                        duplicated_input,
+                        feature_set=feature_set,
+                        method=method,
+                    )
+                    self.assertEqual(len(numeric), len(set(numeric)))
+                    self.assertEqual(len(categorical), len(set(categorical)))
+
     def test_multiperiod_structure_survives_artifact_dataset_and_training(self):
         from ml.training.features import select_feature_columns
         factors = {
