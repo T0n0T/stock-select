@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from ml.methods import SUPPORTED_METHODS
+from ml.core.methods import SUPPORTED_METHODS
 
 import argparse
 import csv
@@ -8,8 +8,8 @@ import json
 from pathlib import Path
 from typing import Any, Sequence
 
-from ml.paths import PROJECT_ROOT
-from ml.parallelism import MAX_WORKERS, parse_worker_count, resolve_num_threads
+from ml.core.paths import PROJECT_ROOT
+from ml.core.parallelism import MAX_WORKERS, parse_worker_count, resolve_num_threads
 
 from .artifacts import build_model_metadata, write_feature_manifest, write_model_artifacts
 from .evaluation import (

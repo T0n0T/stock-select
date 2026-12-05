@@ -6,7 +6,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from ml.methods import validate_method
+from ml.core.methods import validate_method
 
 
 DEFAULT_MANIFEST_PATH = Path(__file__).resolve().with_name("factor_manifest.json")

@@ -7,7 +7,7 @@
 # ///
 from __future__ import annotations
 
-from ml.methods import SUPPORTED_METHODS
+from ml.core.methods import SUPPORTED_METHODS
 
 import argparse
 import csv
@@ -15,7 +15,7 @@ import json
 from pathlib import Path
 from typing import Any, Sequence
 
-from ml.paths import PROJECT_ROOT
+from ml.core.paths import PROJECT_ROOT
 from ml.training.artifacts import build_model_metadata, write_model_artifacts as persist_model_artifacts
 from ml.training.evaluation import grouped_by_date
 from ml.training.features import (

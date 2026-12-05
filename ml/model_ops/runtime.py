@@ -4,8 +4,8 @@ import os
 from pathlib import Path
 from typing import Mapping
 
-from ml.env import load_dotenv_values
-from ml.methods import validate_method
+from ml.core.env import load_dotenv_values
+from ml.core.methods import validate_method
 
 
 RUNTIME_ROOT_ENV = "STOCK_SELECT_RUNTIME_ROOT"

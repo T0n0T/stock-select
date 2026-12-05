@@ -121,7 +121,7 @@ def train_model_result(
     seed: int = 17,
     training_objective: str = "lambdarank",
 ) -> TrainedModelResult:
-    from ml.parallelism import resolve_num_threads
+    from ml.core.parallelism import resolve_num_threads
 
     num_threads = resolve_num_threads(num_threads)
     import lightgbm as lgb

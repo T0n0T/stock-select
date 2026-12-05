@@ -6,9 +6,9 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from ml.db import query_rows
-from ml.methods import validate_method
-from ml.security_identity import fetch_security_aliases
+from ml.core.db import query_rows
+from ml.core.methods import validate_method
+from ml.core.security_identity import fetch_security_aliases
 
 from .schema import (
     DEFAULT_BENCHMARK_INDEX_CODE,

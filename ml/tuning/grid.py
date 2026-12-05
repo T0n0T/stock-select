@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from ml.methods import SUPPORTED_METHODS
+from ml.core.methods import SUPPORTED_METHODS
 
 import argparse
 import json
@@ -10,7 +10,7 @@ from typing import Any, Sequence
 from .configs import training_kwargs_from_trial
 from .objectives import resolve_objective
 from ml.training import train_lgbm_rank
-from ml.parallelism import MAX_WORKERS, parse_worker_count
+from ml.core.parallelism import MAX_WORKERS, parse_worker_count
 
 
 def default_grid_trials(max_trials: int = 12) -> list[dict[str, Any]]:

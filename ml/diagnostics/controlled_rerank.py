@@ -7,7 +7,7 @@
 # ///
 from __future__ import annotations
 
-from ml.methods import SUPPORTED_METHODS
+from ml.core.methods import SUPPORTED_METHODS
 
 import argparse
 import csv
@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
-from ml.paths import PROJECT_ROOT
+from ml.core.paths import PROJECT_ROOT
 from ml.training.evaluation import average_metric_dicts, evaluate_model
 from ml.training.features import (
     DEFAULT_CATEGORICAL_ENCODING,

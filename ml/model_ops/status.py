@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from ml.methods import SUPPORTED_METHODS
+from ml.core.methods import SUPPORTED_METHODS
 
 import argparse
 import json

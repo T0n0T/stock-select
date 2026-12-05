@@ -1,9 +1,7 @@
+"""Compatibility alias for ``ml.core.methods``."""
 from __future__ import annotations
 
-SUPPORTED_METHODS = ("b2", "scm", "pbm")
+import sys as _sys
+from ml.core import methods as _impl
 
-
-def validate_method(method: str) -> str:
-    if method not in SUPPORTED_METHODS:
-        raise ValueError(f"unsupported method: {method}; expected b2, scm, or pbm")
-    return method
+_sys.modules[__name__] = _impl

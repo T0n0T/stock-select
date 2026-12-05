@@ -7,7 +7,7 @@ from typing import Any, Sequence
 import numpy as np
 from numpy.typing import ArrayLike
 
-from ml.parallelism import resolve_num_threads
+from ml.core.parallelism import resolve_num_threads
 from ml.training.base import DEFAULT_MODEL_FILE, DEFAULT_MODEL_FORMAT
 from ml.training.matrices import safe_feature_names
 

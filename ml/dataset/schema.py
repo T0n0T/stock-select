@@ -10,7 +10,7 @@ import math
 from typing import Any, Sequence
 
 from ml.contracts.factor_manifest import load_factor_manifest
-from ml.methods import SUPPORTED_METHODS, validate_method
+from ml.core.methods import SUPPORTED_METHODS, validate_method
 
 from .labels import as_float
 
