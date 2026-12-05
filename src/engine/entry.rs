@@ -256,6 +256,22 @@ pub fn load_score_entry_policy(
     model: Option<&Path>,
     metadata: Option<&Path>,
 ) -> anyhow::Result<Option<(ScoreEntryPolicy, bool)>> {
+    load_score_entry_policy_with_method(model, metadata, None)
+}
+
+pub fn load_score_entry_policy_for_method(
+    model: Option<&Path>,
+    metadata: Option<&Path>,
+    expected_method: crate::model::Method,
+) -> anyhow::Result<Option<(ScoreEntryPolicy, bool)>> {
+    load_score_entry_policy_with_method(model, metadata, Some(expected_method))
+}
+
+fn load_score_entry_policy_with_method(
+    model: Option<&Path>,
+    metadata: Option<&Path>,
+    expected_method: Option<crate::model::Method>,
+) -> anyhow::Result<Option<(ScoreEntryPolicy, bool)>> {
     let Some(metadata) = metadata else {
         return Ok(None);
     };
@@ -265,9 +281,14 @@ pub fn load_score_entry_policy(
     };
     let policy: ScoreEntryPolicy = serde_json::from_value(value.clone())?;
     policy.validate()?;
-    let matches = if let Some(path) = model {
-        let digest = format!("{:x}", Sha256::digest(std::fs::read(path)?));
-        digest == policy.model_sha256
+    let method_matches = expected_method.is_none_or(|method| policy.method == method.as_str());
+    let matches = if method_matches {
+        if let Some(path) = model {
+            let digest = format!("{:x}", Sha256::digest(std::fs::read(path)?));
+            digest == policy.model_sha256
+        } else {
+            false
+        }
     } else {
         false
     };

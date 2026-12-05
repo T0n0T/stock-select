@@ -672,13 +672,55 @@ fn route_value_matches(actual: Option<&Option<String>>, expected: &Value) -> boo
     }
 }
 
+fn deserialize_string_or_default<'de, D>(
+    deserializer: D,
+    default_fn: fn() -> String,
+) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(default_fn))
+}
+
+fn deserialize_model_format<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_string_or_default(deserializer, default_model_format)
+}
+
+fn deserialize_model_file<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_string_or_default(deserializer, default_model_file)
+}
+
+fn deserialize_model_preprocess<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_string_or_default(deserializer, default_model_preprocess)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelFeatureMetadata {
-    #[serde(default = "default_model_format")]
+    #[serde(
+        default = "default_model_format",
+        deserialize_with = "deserialize_model_format"
+    )]
     pub model_format: String,
-    #[serde(default = "default_model_file")]
+    #[serde(
+        default = "default_model_file",
+        deserialize_with = "deserialize_model_file"
+    )]
     pub model_file: String,
-    #[serde(default = "default_model_preprocess")]
+    #[serde(
+        default = "default_model_preprocess",
+        deserialize_with = "deserialize_model_preprocess"
+    )]
     pub preprocess: String,
     pub numeric_columns: Vec<String>,
     pub categorical_columns: Vec<String>,

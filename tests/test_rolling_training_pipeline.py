@@ -565,6 +565,69 @@ class RollingTrainingPipelineTest(unittest.TestCase):
                 summary = json.loads((out_intraday / "rank_dataset_summary.json").read_text(encoding="utf-8"))
                 self.assertIn("skipped_market_regime_for_intraday", summary["warnings"])
 
+    def test_promote_validates_rolling_report_and_parity_factor_rows_respects_method(self):
+        from ml.cli import main as ml_main
+        from ml.model_ops.native_parity import parity_factor_rows
+        from ml.model_ops.promote import validate_model_artifacts
+
+        rows = _synthetic_dataset(n_days=28, per_day=8)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            dataset_path = root / "rank_dataset.csv"
+            out_dir = root / "rolling_out"
+            with dataset_path.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=list(rows[0].keys()))
+                writer.writeheader()
+                writer.writerows(rows)
+
+            exit_code = ml_main(
+                [
+                    "train",
+                    "rolling",
+                    "--dataset",
+                    str(dataset_path),
+                    "--output-dir",
+                    str(out_dir),
+                    "--method",
+                    "pbm",
+                    "--adapter",
+                    "icir",
+                    "--preprocess",
+                    "day_zscore",
+                    "--selector",
+                    "ortho_icir",
+                    "--max-features",
+                    "3",
+                    "--min-days",
+                    "5",
+                    "--train-window-dates",
+                    "12",
+                    "--step-dates",
+                    "5",
+                    "--purge-gap",
+                    "2",
+                    "--numeric-columns",
+                    "f_signal,f_dup,f_noise",
+                ]
+            )
+            self.assertEqual(exit_code, 0)
+            self.assertTrue((out_dir / "rolling_report.json").is_file())
+
+            validation = validate_model_artifacts(out_dir, require_report=True, expected_method="pbm")
+            self.assertEqual(validation["decision"], "allow")
+            self.assertIsNotNone(validation["report"])
+            self.assertGreaterEqual(validation["report"]["rolling_fold_count"], 2)
+            self.assertIn("overall_mean_rank_ic", validation["report"]["rolling_summary"])
+
+            with self.assertRaises(ValueError):
+                validate_model_artifacts(out_dir, require_report=True, expected_method="b2")
+
+        factor_rows = parity_factor_rows(
+            [{"date": "2026-11-20", "code": "000001.SZ", "method": "pbm", "f_good": 1.5}],
+            {"numeric_columns": ["f_good"], "categorical_columns": []},
+        )
+        self.assertEqual(factor_rows[0]["method"], "pbm")
+
 
 if __name__ == "__main__":
     unittest.main()

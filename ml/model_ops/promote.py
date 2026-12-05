@@ -178,6 +178,7 @@ def find_report(candidate_dir: Path, explicit_report: Path | None = None) -> Pat
         "lgbm_rank_report_raw_numeric.json",
         "lgbm_rank_report.json",
         "lgbm_rank_report_all.json",
+        "rolling_report.json",
     ]
     for name in names:
         path = candidate_dir / name
@@ -193,22 +194,43 @@ def validate_report(report_path: Path, *, expected_method: str | None = None) ->
     if expected_method is not None and method is not None and method != expected_method:
         raise ValueError(f"训练报告 method={method} 与目标 method={expected_method} 不一致: {report_path}")
     rolling_summary = report.get("rolling_summary")
-    if not isinstance(rolling_summary, dict):
-        raise ValueError(f"训练报告缺少 rolling_summary: {report_path}")
-    model_avg = rolling_summary.get("test_avg")
-    if not isinstance(model_avg, dict) or not model_avg:
-        raise ValueError(f"训练报告缺少 rolling_summary.test_avg: {report_path}")
+    if isinstance(rolling_summary, dict):
+        model_avg = rolling_summary.get("test_avg")
+        if not isinstance(model_avg, dict) or not model_avg:
+            raise ValueError(f"训练报告缺少 rolling_summary.test_avg: {report_path}")
+        return {
+            "report_path": str(report_path),
+            "method": method,
+            "dataset": report.get("dataset"),
+            "feature_manifest": report.get("feature_manifest"),
+            "model_params": report.get("model_params"),
+            "rolling_summary": model_avg,
+            "rolling_fold_count": len(report.get("rolling_folds") or []),
+            "decision": "allow",
+        }
 
-    return {
-        "report_path": str(report_path),
-        "method": method,
-        "dataset": report.get("dataset"),
-        "feature_manifest": report.get("feature_manifest"),
-        "model_params": report.get("model_params"),
-        "rolling_summary": model_avg,
-        "rolling_fold_count": len(report.get("rolling_folds") or []),
-        "decision": "allow",
-    }
+    # 兼容新版 `stock-select-ml train rolling` 产出的 `rolling_report.json`
+    folds = report.get("folds")
+    overall_ic = report.get("overall_mean_rank_ic")
+    if isinstance(folds, list) and folds and isinstance(overall_ic, (int, float)):
+        recipe = report.get("recipe") if isinstance(report.get("recipe"), dict) else {}
+        summary_metrics: dict[str, Any] = {
+            "overall_mean_rank_ic": float(overall_ic),
+        }
+        if isinstance(report.get("oof_row_count"), int):
+            summary_metrics["oof_row_count"] = int(report["oof_row_count"])
+        return {
+            "report_path": str(report_path),
+            "method": method,
+            "dataset": report.get("dataset"),
+            "feature_manifest": report.get("feature_manifest"),
+            "model_params": recipe.get("adapter_params") or recipe,
+            "rolling_summary": summary_metrics,
+            "rolling_fold_count": len(folds),
+            "decision": "allow",
+        }
+
+    raise ValueError(f"训练报告缺少 rolling_summary 或有效 folds/overall_mean_rank_ic: {report_path}")
 
 
 def validate_model_routing_manifest(candidate_dir: Path) -> dict[str, Any]:
@@ -269,7 +291,7 @@ def validate_routed_model_artifacts(
     resolved_report = find_report(candidate_dir, report_path)
     report_summary = None
     if resolved_report is None and require_report:
-        raise ValueError("发布前要求训练报告，但候选目录未找到 lgbm_rank_report*.json")
+        raise ValueError("发布前要求训练报告，但候选目录未找到 lgbm_rank_report*.json 或 rolling_report.json")
     if resolved_report is not None:
         report_summary = validate_report(resolved_report, expected_method=expected_method)
 
@@ -346,7 +368,7 @@ def validate_model_artifacts(
     resolved_report = find_report(candidate_dir, report_path)
     report_summary = None
     if resolved_report is None and require_report:
-        raise ValueError("发布前要求训练报告，但候选目录未找到 lgbm_rank_report*.json")
+        raise ValueError("发布前要求训练报告，但候选目录未找到 lgbm_rank_report*.json 或 rolling_report.json")
     if resolved_report is not None:
         report_summary = validate_report(resolved_report, expected_method=expected_method)
 

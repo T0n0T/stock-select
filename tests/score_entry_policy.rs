@@ -257,4 +257,54 @@ fn min_market_score_gate_enforces_continuous_regime_threshold() {
     );
 }
 
+#[test]
+fn load_score_entry_policy_for_method_rejects_mismatched_method_binding() {
+    use sha2::{Digest, Sha256};
+    use stock_select::engine::entry::load_score_entry_policy_for_method;
+    use stock_select::model::Method;
+
+    let temp = tempfile::tempdir().unwrap();
+    let model_path = temp.path().join("model.txt");
+    let metadata_path = temp.path().join("model_metadata.json");
+    std::fs::write(&model_path, b"dummy-model").unwrap();
+    let sha = format!("{:x}", Sha256::digest(b"dummy-model"));
+    std::fs::write(
+        &metadata_path,
+        serde_json::json!({
+            "score_entry_policy": {
+                "schema_version": 1,
+                "status": "research",
+                "method": "scm",
+                "model_sha256": sha,
+                "calibration_end_date": "2026-11-20",
+                "gate": {
+                    "open_min_score": 0.5,
+                    "discard_below_score": -0.5,
+                    "top_n": 3
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (_, matched_scm) = load_score_entry_policy_for_method(
+        Some(&model_path),
+        Some(&metadata_path),
+        Method::Scm,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(matched_scm);
+
+    let (_, matched_pbm) = load_score_entry_policy_for_method(
+        Some(&model_path),
+        Some(&metadata_path),
+        Method::Pbm,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(!matched_pbm);
+}
+
 use chrono::Datelike;

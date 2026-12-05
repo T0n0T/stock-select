@@ -35,10 +35,11 @@ def parity_factor_rows(rows: Sequence[dict[str, Any]], metadata: dict[str, Any])
                 factors[column] = parsed
         for column in categorical_columns:
             factors[column] = str(row.get(column) or "unknown")
+        row_method = str(row.get("method") or metadata.get("method") or "b2")
         result.append(
             {
                 "code": f"{row.get('date') or 'unknown'}|{row.get('code') or index}",
-                "method": "b2",
+                "method": row_method,
                 "factors": factors,
                 "diagnostics": {},
             }

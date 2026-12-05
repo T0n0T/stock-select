@@ -678,3 +678,21 @@ fn model_resolution_rejects_invalid_model_file_metadata() {
     .unwrap();
     assert!(resolve_method_model_artifacts(Method::Pbm, temp.path()).is_err());
 }
+
+#[test]
+fn metadata_deserializes_explicit_null_defaults_matching_python() {
+    let parsed: ModelFeatureMetadata = serde_json::from_value(serde_json::json!({
+        "model_format": null,
+        "model_file": null,
+        "preprocess": null,
+        "numeric_columns": ["f1"],
+        "categorical_columns": [],
+        "categorical_levels": {},
+        "categorical_encoding": "one_hot",
+        "feature_names": ["f1"]
+    }))
+    .unwrap();
+    assert_eq!(parsed.model_format, "lightgbm_text");
+    assert_eq!(parsed.model_file, "model.txt");
+    assert_eq!(parsed.preprocess, "none");
+}

@@ -15,7 +15,7 @@ use crate::engine::candidates::{
     candidate_from_json, CandidateFactorProvider, CandidatePayloadFactorProvider,
 };
 use crate::engine::entry::{
-    assess_ranked_entries_with_context, load_score_entry_policy, EntryContext,
+    assess_ranked_entries_with_context, load_score_entry_policy_for_method, EntryContext,
 };
 use crate::engine::inference::{
     read_model_routing_manifest, resolve_method_model_artifacts_for_mode_with_overrides,
@@ -74,9 +74,10 @@ pub fn run_selection(request: SelectionRunRequest) -> anyhow::Result<SelectionRu
     )?;
     let spec = method_spec(request.method);
     let model = load_runtime_model_bundle(&model_artifacts)?;
-    let entry_binding = load_score_entry_policy(
+    let entry_binding = load_score_entry_policy_for_method(
         model_artifacts.model_path.as_deref(),
         model_artifacts.metadata_path.as_deref(),
+        request.method,
     )?;
     let mut candidates =
         read_candidates(&request.candidates_path, request.pick_date, request.method)?;
