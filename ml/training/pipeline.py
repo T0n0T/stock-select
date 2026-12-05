@@ -11,7 +11,7 @@ from typing import Any, Sequence
 
 import numpy as np
 
-from ml.backtest.signal_bundle import SignalBundle, SignalRow
+from ml.policy.signal_bundle import SignalBundle, SignalRow
 from ml.dataset.schema import is_index_context_factor_column
 from ml.core.methods import SUPPORTED_METHODS
 from ml.training.artifacts import build_model_metadata, write_adapter_artifacts

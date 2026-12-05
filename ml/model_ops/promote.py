@@ -355,7 +355,7 @@ def validate_model_artifacts(
     model_sha256 = file_hash(model_path)
     metadata_sha256 = file_hash(metadata_path)
     if "score_entry_policy" in metadata:
-        from ml.backtest.score_gate import validate_bound_score_policy
+        from ml.policy.score_gate import validate_bound_score_policy
         validate_bound_score_policy(metadata["score_entry_policy"], model_sha256, expected_method)
     native_parity = None
     if metadata_summary.get("categorical_encoding") == "native":

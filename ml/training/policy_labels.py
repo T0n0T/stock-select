@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Any, Sequence
 
-from ml.backtest.rule_exit import ExitMarket
+from ml.policy.rule_exit import ExitMarket
 from .labels import as_float
 
 

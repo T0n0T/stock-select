@@ -10,7 +10,7 @@ import math
 from pathlib import Path
 from typing import Any, Sequence
 
-from ml.backtest.signal_bundle import SignalBundle, SignalRow
+from ml.policy.signal_bundle import SignalBundle, SignalRow
 from ml.backtest.akquant_gateway import BacktestConfig, load_market_data, run_akquant_backtest
 from ml.backtest.report import write_report
 from ml.training.labels import as_float, rows_for_dates
@@ -245,7 +245,7 @@ class PortfolioEvaluator:
         self.label_summary = {}
         self.root.mkdir(parents=True, exist_ok=True)
         if getattr(args, "exit_policy", None):
-            from ml.backtest.rule_exit import ExitMarket, load_exit_policy
+            from ml.policy.rule_exit import ExitMarket, load_exit_policy
             from ml.training.policy_labels import align_exit_labels
             self.exit_policy = load_exit_policy(args.exit_policy)
             self.exit_market = ExitMarket(self.market, self.exit_policy)
