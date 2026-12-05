@@ -71,10 +71,10 @@ def write_adapter_artifacts(
 ) -> dict[str, str]:
     output_dir.mkdir(parents=True, exist_ok=True)
     resolved_metadata = {
+        **metadata,
         "model_format": metadata.get("model_format") or adapter.model_format,
         "model_file": metadata.get("model_file") or getattr(adapter, "default_model_file", DEFAULT_MODEL_FILE),
         "preprocess": metadata.get("preprocess") or DEFAULT_MODEL_PREPROCESS,
-        **metadata,
     }
     model_path = adapter.export(output_dir, resolved_metadata)
     metadata_path = output_dir / "model_metadata.json"

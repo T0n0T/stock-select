@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 use stock_select::engine::inference::{
-    LightGbmRuntimeModel, ModelFeatureMetadata, build_feature_vector, default_model_dir,
-    resolve_method_model_artifacts, resolve_method_model_artifacts_for_mode,
-    resolve_method_model_artifacts_for_route, resolve_method_model_artifacts_with_overrides,
+    build_feature_vector, default_model_dir, resolve_method_model_artifacts,
+    resolve_method_model_artifacts_for_mode, resolve_method_model_artifacts_for_route,
+    resolve_method_model_artifacts_with_overrides, LightGbmRuntimeModel, ModelFeatureMetadata,
 };
 use stock_select::engine::types::{FactorRow, FactorValue};
 use stock_select::model::Method;
@@ -94,10 +94,9 @@ fn b2_intraday_model_resolution_rejects_blocked_state() {
 
     let err = resolve_method_model_artifacts_for_mode(Method::B2, temp.path(), true).unwrap_err();
 
-    assert!(
-        err.to_string()
-            .contains("intraday model is not published yet")
-    );
+    assert!(err
+        .to_string()
+        .contains("intraday model is not published yet"));
 }
 
 #[test]
@@ -202,10 +201,9 @@ fn b2_model_resolution_does_not_use_legacy_default_artifacts() {
     std::fs::write(model_dir.join("model_metadata.json"), "{}\n").unwrap();
 
     let err = resolve_method_model_artifacts(Method::B2, temp.path()).unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("missing default b2 model artifacts")
-    );
+    assert!(err
+        .to_string()
+        .contains("missing default b2 model artifacts"));
 }
 
 #[test]
@@ -216,10 +214,9 @@ fn b2_model_resolution_rejects_half_deployed_model() {
     std::fs::write(model_dir.join("model.txt"), "tree\n").unwrap();
 
     let err = resolve_method_model_artifacts(Method::B2, temp.path()).unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("incomplete default b2 model artifacts")
-    );
+    assert!(err
+        .to_string()
+        .contains("incomplete default b2 model artifacts"));
 }
 
 #[test]
@@ -429,6 +426,22 @@ fn feature_vector_native_categorical_uses_code_maps_and_missing_code() {
 }
 
 #[test]
+fn feature_vector_treats_non_finite_numeric_values_as_missing() {
+    let metadata = ModelFeatureMetadata {
+        numeric_columns: vec!["x".to_string()],
+        feature_names: vec!["x".to_string()],
+        ..Default::default()
+    };
+    let mut row = FactorRow::new("000001.SZ", Method::B2);
+    row.factors
+        .insert("x".to_string(), FactorValue::Number(f64::NAN));
+
+    let vector = build_feature_vector(&row, &metadata).unwrap();
+    assert_eq!(vector.values, vec![0.0]);
+    assert_eq!(vector.missing_numeric_features, vec!["x"]);
+}
+
+#[test]
 fn lightgbm_runtime_loads_exported_b2_rank_model() {
     let model_path = std::path::Path::new("tests/fixtures/b2_model/model.txt");
     let model = LightGbmRuntimeModel::from_file(model_path.to_str().unwrap()).unwrap();
@@ -474,7 +487,7 @@ fn lightgbm_runtime_matches_python_native_categorical_predictions() {
 
 #[test]
 fn model_registry_loads_lightgbm_with_default_format_and_scores_batch_equivalently() {
-    use stock_select::engine::inference::{DEFAULT_MODEL_FORMAT, ModelRegistry};
+    use stock_select::engine::inference::{ModelRegistry, DEFAULT_MODEL_FORMAT};
 
     let fixture_dir = std::path::Path::new("tests/fixtures/native_categorical_model");
     let model = ModelRegistry::load_dir(fixture_dir).unwrap();
@@ -605,8 +618,14 @@ fn model_registry_loads_linear_json_and_applies_batch_preprocess() {
     assert_eq!(scored.len(), 2);
     assert!((scored[0].raw_score - (-2.5)).abs() < 1e-12);
     assert!((scored[1].raw_score - 3.5).abs() < 1e-12);
-    assert_eq!(scored[0].feature_vector.as_ref().unwrap().values, vec![-1.0, 1.0]);
-    assert_eq!(scored[1].feature_vector.as_ref().unwrap().values, vec![1.0, -1.0]);
+    assert_eq!(
+        scored[0].feature_vector.as_ref().unwrap().values,
+        vec![-1.0, 1.0]
+    );
+    assert_eq!(
+        scored[1].feature_vector.as_ref().unwrap().values,
+        vec![1.0, -1.0]
+    );
 }
 
 #[test]
@@ -642,4 +661,20 @@ fn linear_json_rejects_mismatched_feature_names_or_invalid_weights() {
     .unwrap();
 
     assert!(ModelRegistry::load_dir(temp.path()).is_err());
+}
+
+#[test]
+fn model_resolution_rejects_invalid_model_file_metadata() {
+    let temp = tempfile::tempdir().unwrap();
+    let model_dir = temp.path().join("models/pbm");
+    std::fs::create_dir_all(&model_dir).unwrap();
+    std::fs::write(model_dir.join("model_metadata.json"), "{\n").unwrap();
+    assert!(resolve_method_model_artifacts(Method::Pbm, temp.path()).is_err());
+
+    std::fs::write(
+        model_dir.join("model_metadata.json"),
+        serde_json::json!({"model_file": "../outside.txt"}).to_string(),
+    )
+    .unwrap();
+    assert!(resolve_method_model_artifacts(Method::Pbm, temp.path()).is_err());
 }

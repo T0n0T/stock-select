@@ -139,6 +139,12 @@ class LightGbmRankAdapter:
         y_val: ArrayLike | None = None,
         val_groups: Sequence[int] | None = None,
     ) -> None:
+        y_raw = np.asarray(y_train, dtype=float)
+        if self.objective == "lambdarank":
+            self._validate_lambdarank_labels(y_raw, "y_train")
+            if y_val is not None:
+                self._validate_lambdarank_labels(np.asarray(y_val, dtype=float), "y_val")
+
         import lightgbm as lgb
 
         X = np.asarray(X_train, dtype=float)
@@ -150,7 +156,7 @@ class LightGbmRankAdapter:
             raise ValueError("feature_names length must match X_train columns")
         self.lightgbm_feature_names_ = safe_feature_names(self.feature_names)
 
-        y = np.asarray(y_train, dtype=int if self.objective == "lambdarank" else float)
+        y = y_raw.astype(int) if self.objective == "lambdarank" else y_raw
         dataset_kwargs: dict[str, Any] = {
             "label": y,
             "feature_name": self.lightgbm_feature_names_,
@@ -170,7 +176,7 @@ class LightGbmRankAdapter:
 
         if self.early_stopping_rounds > 0 and X_val is not None and y_val is not None:
             valid_kwargs: dict[str, Any] = {
-                "label": np.asarray(y_val, dtype=int if self.objective == "lambdarank" else float),
+                "label": np.asarray(y_val, dtype=float).astype(int) if self.objective == "lambdarank" else np.asarray(y_val, dtype=float),
                 "free_raw_data": False,
             }
             if self.objective == "lambdarank":
@@ -220,8 +226,21 @@ class LightGbmRankAdapter:
         model_file = str(metadata.get("model_file") or self.default_model_file)
         model_path = output_dir / model_file
         model_path.parent.mkdir(parents=True, exist_ok=True)
-        self.booster_.save_model(str(model_path))
+        if self.best_iteration_ is None:
+            self.booster_.save_model(str(model_path))
+        else:
+            self.booster_.save_model(str(model_path), num_iteration=self.best_iteration_)
         return model_path
+
+    def _validate_lambdarank_labels(self, values: np.ndarray, name: str) -> None:
+        if values.ndim != 1 or values.size == 0 or not np.all(np.isfinite(values)):
+            raise ValueError(f"{name} for lambdarank must be a non-empty finite 1D array")
+        if np.any(values < 0):
+            raise ValueError(f"{name} for lambdarank must be non-negative")
+        if np.any(values != np.floor(values)):
+            raise ValueError(f"{name} for lambdarank must contain integer-valued labels")
+        if float(np.max(values)) > len(self.label_gain) - 1:
+            raise ValueError(f"{name} for lambdarank exceeds label_gain range 0..{len(self.label_gain) - 1}")
 
     @classmethod
     def load(cls, model_path: Path, *, feature_names: Sequence[str] | None = None) -> LightGbmRankAdapter:

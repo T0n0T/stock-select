@@ -1,5 +1,5 @@
 use stock_select::engine::entry::{
-    EntryAction, ScoreEntryGate, ScoreEntryPolicy, load_score_entry_policy,
+    load_score_entry_policy, EntryAction, ScoreEntryGate, ScoreEntryPolicy,
 };
 
 fn gate() -> ScoreEntryGate {
@@ -44,15 +44,27 @@ fn raw_score_boundaries_environment_and_rank_produce_three_actions() {
 }
 
 #[test]
+fn non_finite_raw_score_cannot_open_when_score_thresholds_are_disabled() {
+    let gate: ScoreEntryGate = serde_json::from_value(serde_json::json!({
+        "open_min_score": 0.0,
+        "discard_below_score": -0.2,
+        "top_n": 2,
+        "score_threshold_enabled": false
+    }))
+    .unwrap();
+    let assessment = gate.decide(Some(f64::INFINITY), Some(1), Some("strong"));
+    assert_eq!(assessment.action, EntryAction::Observe);
+    assert!(assessment.reason.contains("非有限"));
+}
+
+#[test]
 fn invalid_thresholds_and_unknown_fields_are_rejected() {
     let mut value = serde_json::to_value(gate()).unwrap();
     value["open_min_score"] = serde_json::json!(-0.3);
-    assert!(
-        serde_json::from_value::<ScoreEntryGate>(value)
-            .unwrap()
-            .validate()
-            .is_err()
-    );
+    assert!(serde_json::from_value::<ScoreEntryGate>(value)
+        .unwrap()
+        .validate()
+        .is_err());
     let mut value = serde_json::to_value(gate()).unwrap();
     value["typo"] = serde_json::json!(1);
     assert!(serde_json::from_value::<ScoreEntryGate>(value).is_err());
@@ -67,24 +79,18 @@ fn policy_is_bound_to_model_date_and_eod_mode() {
     .unwrap();
     let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
     assert!(policy.applicability(&"a".repeat(64), day, false).is_none());
-    assert!(
-        policy
-            .applicability(&"b".repeat(64), day, false)
-            .unwrap()
-            .contains("不匹配")
-    );
-    assert!(
-        policy
-            .applicability(&"a".repeat(64), day, true)
-            .unwrap()
-            .contains("盘后")
-    );
-    assert!(
-        policy
-            .applicability(&"a".repeat(64), day.with_day(1).unwrap(), false)
-            .unwrap()
-            .contains("校准")
-    );
+    assert!(policy
+        .applicability(&"b".repeat(64), day, false)
+        .unwrap()
+        .contains("不匹配"));
+    assert!(policy
+        .applicability(&"a".repeat(64), day, true)
+        .unwrap()
+        .contains("盘后"));
+    assert!(policy
+        .applicability(&"a".repeat(64), day.with_day(1).unwrap(), false)
+        .unwrap()
+        .contains("校准"));
 }
 
 #[test]
@@ -146,7 +152,8 @@ fn breadth_and_sentiment_cycle_gates_operate_independently_of_raw_score_for_debe
     };
     // De-Beta model raw_score can be negative and still Open when rank, env, breadth & sentiment pass.
     assert_eq!(
-        gate.decide_with_context(Some(-0.5), Some(1), &ok_ctx).action,
+        gate.decide_with_context(Some(-0.5), Some(1), &ok_ctx)
+            .action,
         EntryAction::Open
     );
 
@@ -186,6 +193,20 @@ fn breadth_and_sentiment_cycle_gates_operate_independently_of_raw_score_for_debe
     }))
     .unwrap();
     assert!(invalid.validate().is_err());
+
+    let invalid_case = ScoreEntryGate {
+        blocked_sentiment_phases: vec!["Ebb".to_string()],
+        ..gate
+    };
+    assert!(invalid_case.validate().is_err());
+
+    let invalid_context = EntryContext {
+        sentiment_phase: Some("Ebb"),
+        ..ok_ctx
+    };
+    let invalid_context_assessment =
+        invalid_case.decide_with_context(Some(0.5), Some(1), &invalid_context);
+    assert_eq!(invalid_context_assessment.action, EntryAction::Observe);
 }
 
 #[test]

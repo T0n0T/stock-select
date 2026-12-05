@@ -11,6 +11,160 @@ from ml.paths import PROJECT_ROOT
 
 
 class PreprocessingAndModelsTest(unittest.TestCase):
+    def test_linear_params_and_finite_export_contract(self):
+        from ml.training.models.linear import LinearRankAdapter
+
+        adapter = LinearRankAdapter(solver="huber", alpha=2.0, huber_delta=1.2, max_iter=7, standardize=True)
+        self.assertEqual(adapter.params_dict(), {
+            "solver": "huber", "alpha": 2.0, "huber_delta": 1.2,
+            "huber_max_iter": 7, "standardize": True,
+        })
+        adapter.fit(np.ones((3, 1)), np.array([1.0, 2.0, 3.0]))
+        self.assertTrue(np.all(np.isfinite(adapter.weights_)))
+
+    def test_icir_two_days_with_equal_candidate_count_is_stable(self):
+        from ml.training.models.linear import LinearRankAdapter
+
+        X = np.array([[1.0], [2.0], [3.0], [1.0], [2.0], [3.0]])
+        y = np.array([1.0, 2.0, 3.0, 1.0, 2.0, 3.0])
+        adapter = LinearRankAdapter(solver="icir")
+        adapter.fit(X, y, dates=["2026-08-01"] * 3 + ["2026-08-02"] * 3)
+        self.assertLessEqual(abs(float(adapter.weights_[0])), 1.0)
+
+    def test_icir_daily_weight_ignores_candidate_count(self):
+        from unittest.mock import patch
+        from ml.training.models.linear import LinearRankAdapter
+
+        X = np.arange(8, dtype=float).reshape(4, 2)
+        y = np.arange(4, dtype=float)
+        adapter = LinearRankAdapter(solver="icir")
+        with patch(
+            "ml.training.models.linear._correlation",
+            side_effect=[0.2, 0.8, 0.4, 0.4],
+        ):
+            adapter.fit(X, y, dates=["2026-08-01"] + ["2026-08-02"] * 3)
+        self.assertAlmostEqual(float(adapter.weights_[0]), 0.17241379, places=6)
+
+    def test_regime_anchor_uses_equal_day_means(self):
+        from ml.training.pipeline import FoldRunner, TrainingRecipe
+        from unittest.mock import patch
+
+        runner = FoldRunner(TrainingRecipe(weighter="regime_similarity", regime_columns=("r",)))
+        rows = [
+            {"date": "2026-08-01", "code": "a", "r": "0"},
+            {"date": "2026-08-01", "code": "b", "r": "10"},
+            {"date": "2026-08-02", "code": "c", "r": "1"},
+        ]
+        captured = {}
+
+        def capture_anchor(self, dates, *, regime_vectors=None, anchor_vector=None):
+            captured["anchor"] = np.asarray(anchor_vector)
+            return np.ones(len(dates))
+
+        with patch("ml.training.pipeline.RegimeSimilarityWeighter.compute_weights", capture_anchor):
+            weights = runner._compute_sample_weights(rows)
+        self.assertEqual(weights.shape, (3,))
+        np.testing.assert_allclose(captured["anchor"], [3.0])
+
+    def test_native_categorical_rejects_linear_adapter_with_guidance(self):
+        from ml.training.pipeline import FoldRunner, TrainingRecipe
+
+        runner = FoldRunner(TrainingRecipe(adapter_name="ridge", categorical_encoding="native"))
+        rows = [
+            {"date": "2026-08-01", "code": "A", "f": 1, "category": "x", "y": 0.1},
+            {"date": "2026-08-01", "code": "B", "f": 2, "category": "y", "y": 0.2},
+        ]
+        with self.assertRaisesRegex(ValueError, "one_hot"):
+            runner.fit_fold(rows, numeric_columns=["f"], categorical_columns=["category"])
+
+    def test_lambdarank_rejects_continuous_and_negative_labels(self):
+        from ml.training.models.lgbm import LightGbmRankAdapter
+
+        adapter = LightGbmRankAdapter(objective="lambdarank", feature_names=["f"])
+        with self.assertRaises(ValueError):
+            adapter.fit(np.ones((2, 1)), np.array([0.5, 1.0]), groups=[1, 1])
+        with self.assertRaises(ValueError):
+            adapter.fit(np.ones((2, 1)), np.array([-1, 1]), groups=[1, 1])
+        for labels in (np.array([0.0, np.nan]), np.array([0.0, 4.0])):
+            with self.subTest(labels=labels):
+                with self.assertRaises(ValueError):
+                    adapter.fit(np.ones((2, 1)), labels, groups=[1, 1])
+
+    def test_lightgbm_export_uses_best_iteration(self):
+        from ml.training.models.lgbm import LightGbmRankAdapter
+
+        class BoosterStub:
+            def __init__(self):
+                self.saved = None
+
+            def save_model(self, path, **kwargs):
+                self.saved = (path, kwargs)
+
+        adapter = LightGbmRankAdapter(objective="regression")
+        adapter.booster_ = BoosterStub()
+        adapter.best_iteration_ = 7
+        with tempfile.TemporaryDirectory() as temp_dir:
+            adapter.export(Path(temp_dir), {})
+        self.assertEqual(adapter.booster_.saved[1], {"num_iteration": 7})
+
+    def test_native_parity_preprocess_sampling_keeps_whole_days(self):
+        from ml.model_ops.native_parity import select_sample_rows
+
+        rows = [
+            {"date": day, "code": f"{index:03d}"}
+            for day in ["2026-08-01", "2026-08-02", "2026-08-03", "2026-08-04"]
+            for index in range(4)
+        ]
+        selected = select_sample_rows(rows, 8, preprocess="day_rank")
+        self.assertEqual(len(selected), 8)
+        self.assertEqual(len({row["date"] for row in selected}), 2)
+        self.assertEqual([sum(row["date"] == day for row in selected) for day in sorted({row["date"] for row in selected})], [4, 4])
+
+    def test_native_parity_cli_allows_linear_model_format(self):
+        from ml.model_ops.native_parity import add_native_parity_parser
+        import argparse
+
+        parser = argparse.ArgumentParser()
+        subparsers = parser.add_subparsers()
+        add_native_parity_parser(subparsers)
+        args = parser.parse_args([
+            "native-parity", "model", "--dataset", "dataset.csv", "--allow-non-native",
+        ])
+        self.assertTrue(args.allow_non_native)
+
+    def test_linear_export_rejects_non_finite_model_values(self):
+        from ml.training.models.linear import LinearRankAdapter
+
+        adapter = LinearRankAdapter(feature_names=["f"])
+        adapter.fit(np.array([[1.0], [2.0]]), np.array([1.0, 2.0]))
+        adapter.intercept_ = float("nan")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with self.assertRaises(ValueError):
+                adapter.export(Path(temp_dir), {})
+
+    def test_as_float_rejects_infinite_values(self):
+        from ml.training.labels import as_float
+
+        self.assertIsNone(as_float("inf"))
+        self.assertIsNone(as_float("-inf"))
+
+    def test_adapter_artifacts_resolve_empty_metadata_defaults(self):
+        from ml.training.artifacts import write_adapter_artifacts
+        from ml.training.models.linear import LinearRankAdapter
+
+        adapter = LinearRankAdapter(feature_names=["f"])
+        adapter.fit(np.array([[1.0], [2.0]]), np.array([1.0, 2.0]))
+        with tempfile.TemporaryDirectory() as temp_dir:
+            paths = write_adapter_artifacts(
+                adapter,
+                {"model_format": "", "model_file": "", "preprocess": None, "feature_names": ["f"]},
+                Path(temp_dir),
+            )
+            metadata = json.loads(Path(paths["metadata"]).read_text(encoding="utf-8"))
+            self.assertEqual(metadata["model_format"], "linear_json")
+            self.assertEqual(metadata["model_file"], "weights.json")
+            self.assertEqual(metadata["preprocess"], "none")
+
     def test_day_rank_and_day_zscore_match_rust_semantics_with_missing_and_categoricals(self):
         from ml.training.preprocessing import make_feature_preprocessor
 

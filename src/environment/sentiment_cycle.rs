@@ -170,6 +170,7 @@ fn classify_phase(
     board_chg: i32,
     today_breadth: Option<&MarketBreadth>,
     prev_breadths: &[&MarketBreadth],
+    prev_day_breadth: Option<&MarketBreadth>,
 ) -> (SentimentPhase, String, bool) {
     let up_ratio = today_breadth.map(|b| b.up_ratio);
     let ld_cnt = today_breadth.map(|b| b.limit_down_count);
@@ -182,7 +183,7 @@ fn classify_phase(
     } else {
         &prev_up_ratios[..]
     };
-    let prev_day_up = prev_up_ratios.last().copied();
+    let prev_day_up = prev_day_breadth.map(|breadth| breadth.up_ratio);
 
     let prev_cold = ma5 <= 45.0
         || prev5_up_ma5.is_some_and(|v| v < 0.35)
@@ -216,10 +217,7 @@ fn classify_phase(
             prev_cold,
         );
     }
-    if h5ago >= 4
-        && (today_h as i32) <= (h5ago as i32) - 3
-        && up_ratio.is_none_or(|r| r < 0.45)
-    {
+    if h5ago >= 4 && (today_h as i32) <= (h5ago as i32) - 3 && up_ratio.is_none_or(|r| r < 0.45) {
         return (
             SentimentPhase::Ebb,
             "连板高度明显腰斩且市场偏弱，退潮特征，空仓观望".to_string(),
@@ -324,6 +322,9 @@ pub fn assess_sentiment_cycle(
         board_chg,
         today_breadth,
         &prev_breadths,
+        prev5
+            .last()
+            .and_then(|item| breadth_by_date.get(&item.trade_date)),
     );
 
     Some(MarketSentimentCycle {
@@ -346,13 +347,26 @@ pub fn assess_sentiment_cycle(
 
 fn table_exists(conn: &DuckDbConnection, table_name: &str) -> anyhow::Result<bool> {
     let rows = conn.query_rows(
-        "SELECT CAST(COUNT(*) AS BIGINT) AS cnt FROM information_schema.tables WHERE table_name = $1",
+        "SELECT CAST(COUNT(*) AS BIGINT) AS cnt FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = $1",
         &[DuckDbParameter::Text(table_name.to_string())],
     )?;
     Ok(rows
         .first()
         .and_then(|row| row.try_get::<i64>("cnt").ok())
         .is_some_and(|count| count > 0))
+}
+
+fn table_columns(
+    conn: &DuckDbConnection,
+    table_name: &str,
+) -> anyhow::Result<std::collections::BTreeSet<String>> {
+    let rows = conn.query_rows(
+        "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1",
+        &[DuckDbParameter::Text(table_name.to_string())],
+    )?;
+    rows.into_iter()
+        .map(|row| row.try_get::<String>("column_name"))
+        .collect::<anyhow::Result<std::collections::BTreeSet<_>>>()
 }
 
 pub fn assess_sentiment_cycle_from_duckdb(
@@ -380,18 +394,35 @@ pub fn assess_sentiment_cycle_from_duckdb(
     let window_days = &days[days.len() - 6..];
     let start_day = window_days[0];
 
+    let has_limit_code_column = table_columns(conn, "stock_limit_list_ths")?.contains("ts_code");
+    let limit_rows_sql = if has_limit_code_column {
+        "SELECT trade_date, ts_code, tag FROM stock_limit_list_ths \
+         WHERE limit_type = '涨停池' AND trade_date >= $1 AND trade_date <= $2"
+    } else {
+        "SELECT trade_date, CAST(NULL AS VARCHAR) AS ts_code, tag FROM stock_limit_list_ths \
+         WHERE limit_type = '涨停池' AND trade_date >= $1 AND trade_date <= $2"
+    };
     let limit_rows = conn.query_rows(
-        "SELECT trade_date, tag FROM stock_limit_list_ths \
-         WHERE limit_type = '涨停池' AND trade_date >= $1 AND trade_date <= $2",
+        limit_rows_sql,
         &[DuckDbParameter::Date(start_day), DuckDbParameter::Date(day)],
     )?;
-    let mut stats_by_day: BTreeMap<NaiveDate, (usize, u32)> = window_days
-        .iter()
-        .map(|&d| (d, (0usize, 0u32)))
-        .collect();
+    let mut stats_by_day: BTreeMap<NaiveDate, (usize, u32)> =
+        window_days.iter().map(|&d| (d, (0usize, 0u32))).collect();
+    let mut seen_limit_codes: BTreeMap<NaiveDate, std::collections::BTreeSet<String>> =
+        BTreeMap::new();
     for row in limit_rows {
         let trade_date = row.try_get::<NaiveDate>("trade_date")?;
         if let Some(entry) = stats_by_day.get_mut(&trade_date) {
+            if has_limit_code_column {
+                let ts_code = row.try_get::<String>("ts_code")?;
+                if !seen_limit_codes
+                    .entry(trade_date)
+                    .or_default()
+                    .insert(ts_code)
+                {
+                    continue;
+                }
+            }
             let tag = row.try_get::<Option<String>>("tag")?;
             let height = parse_board_height(tag.as_deref());
             entry.0 += 1;
@@ -400,11 +431,13 @@ pub fn assess_sentiment_cycle_from_duckdb(
     }
     let limit_window: Vec<DailyLimitStats> = stats_by_day
         .into_iter()
-        .map(|(trade_date, (limit_up_count, max_board))| DailyLimitStats {
-            trade_date,
-            limit_up_count,
-            max_board,
-        })
+        .map(
+            |(trade_date, (limit_up_count, max_board))| DailyLimitStats {
+                trade_date,
+                limit_up_count,
+                max_board,
+            },
+        )
         .collect();
 
     let mut breadth_by_date = BTreeMap::new();
@@ -419,7 +452,7 @@ pub fn assess_sentiment_cycle_from_duckdb(
                     CAST(SUM(CASE WHEN pct_chg <= {LIMIT_DOWN_PCT_THRESHOLD} THEN 1 ELSE 0 END) AS BIGINT) AS ld_cnt, \
                     CAST(MEDIAN(pct_chg) AS DOUBLE) AS med_pct \
                  FROM stock_stk_factor_pro \
-                 WHERE trade_date >= $1 AND trade_date <= $2 AND pct_chg IS NOT NULL \
+                    WHERE trade_date >= $1 AND trade_date <= $2 AND pct_chg IS NOT NULL AND isfinite(pct_chg) \
                  GROUP BY trade_date"
             ),
             &[DuckDbParameter::Date(start_day), DuckDbParameter::Date(day)],
@@ -436,7 +469,9 @@ pub fn assess_sentiment_cycle_from_duckdb(
             let up_count = row.try_get::<i64>("up_cnt")?.max(0) as usize;
             let down_count = row.try_get::<i64>("down_cnt")?.max(0) as usize;
             let limit_down_count = row.try_get::<i64>("ld_cnt")?.max(0) as usize;
-            let median_pct_chg = row.try_get::<Option<f64>>("med_pct")?;
+            let median_pct_chg = row
+                .try_get::<Option<f64>>("med_pct")?
+                .filter(|value| value.is_finite());
             breadth_by_date.insert(
                 trade_date,
                 MarketBreadth {
@@ -557,11 +592,9 @@ mod tests {
     #[test]
     fn duckdb_loader_degrades_cleanly_when_table_absent_and_reads_when_present() {
         let empty_conn = open_duckdb(":memory:").unwrap();
-        assert!(
-            assess_sentiment_cycle_from_duckdb(&empty_conn, d(5))
-                .unwrap()
-                .is_none()
-        );
+        assert!(assess_sentiment_cycle_from_duckdb(&empty_conn, d(5))
+            .unwrap()
+            .is_none());
 
         let conn = open_duckdb(":memory:").unwrap();
         conn.execute_batch(
@@ -593,5 +626,19 @@ mod tests {
         assert_eq!(cycle.max_board, 5);
         assert_eq!(cycle.board_chg, 2);
         assert_eq!(cycle.phase, SentimentPhase::Climax);
+    }
+
+    #[test]
+    fn missing_t_minus_one_breadth_does_not_use_t_minus_two_for_launch_detection() {
+        let w = window(&[(100, 3), (100, 3), (100, 3), (100, 3), (100, 3), (65, 3)]);
+        let mut breadth_by_day = BTreeMap::new();
+        for i in 0..3 {
+            breadth_by_day.insert(d(i), breadth(0.60, 1));
+        }
+        breadth_by_day.insert(d(3), breadth(0.30, 1));
+        breadth_by_day.insert(d(5), breadth(0.75, 1));
+
+        let cycle = assess_sentiment_cycle(d(5), &w, &breadth_by_day).unwrap();
+        assert_eq!(cycle.phase, SentimentPhase::Diffuse);
     }
 }

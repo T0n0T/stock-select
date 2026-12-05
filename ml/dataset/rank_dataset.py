@@ -311,6 +311,12 @@ def main_from_args(args: argparse.Namespace) -> int:
                 binary=getattr(args, "binary", None),
                 duckdb_path=duckdb_path,
             )
+            requested_dates = {str(row.get("date")) for row in training_input_rows if row.get("date")}
+            missing_regime_dates = sorted(requested_dates - set(market_regime_by_date))
+            if not market_regime_by_date:
+                warnings.append("empty_market_regime")
+            elif missing_regime_dates:
+                warnings.append(f"missing_market_regime_dates:{','.join(missing_regime_dates)}")
     rows = build_dataset_rows(
         training_input_rows,
         prices,

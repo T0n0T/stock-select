@@ -46,6 +46,15 @@ class LinearRankAdapter:
         self.feature_means_: np.ndarray | None = None
         self.feature_stds_: np.ndarray | None = None
 
+    def params_dict(self) -> dict[str, Any]:
+        return {
+            "solver": self.solver,
+            "alpha": self.alpha,
+            "huber_delta": self.huber_delta,
+            "huber_max_iter": self.max_iter,
+            "standardize": self.standardize,
+        }
+
     def _fit_standardizer(self, X: np.ndarray, weights: np.ndarray) -> np.ndarray:
         if not self.standardize:
             self.feature_means_ = None
@@ -119,12 +128,13 @@ class LinearRankAdapter:
                     ic = _correlation(X[rows, col], y[rows], rank=True)
                     if ic is None:
                         continue
-                    w_day = float(np.sum(sample_weight[rows]))
+                    w_day = float(np.mean(sample_weight[rows]))
                     if w_day <= 0.0:
                         continue
                     daily_ics.append(ic)
                     daily_weights.append(w_day)
-                if not daily_ics:
+                min_ic_days = 1 if len(groups) == 1 else 2
+                if len(daily_ics) < min_ic_days:
                     continue
                 ics_arr = np.asarray(daily_ics, dtype=float)
                 w_arr = np.asarray(daily_weights, dtype=float)
@@ -132,7 +142,7 @@ class LinearRankAdapter:
                 mean_ic = float(np.sum(ics_arr * w_arr) / w_total)
                 var_ic = float(np.sum(w_arr * (ics_arr - mean_ic) ** 2) / w_total)
                 std_ic = float(np.sqrt(max(var_ic, 0.0)))
-                scores[col] = mean_ic / std_ic if std_ic > 1e-12 else mean_ic
+                scores[col] = mean_ic / max(std_ic, 0.05)
         else:
             w_sum = float(np.sum(sample_weight))
             y_mean = float(np.sum(y * sample_weight) / w_sum)
@@ -194,6 +204,9 @@ class LinearRankAdapter:
         else:
             intercept, coef = self._solve_icir(X_scaled, y, weights, dates)
 
+        if not np.isfinite(intercept) or not np.all(np.isfinite(coef)):
+            raise ValueError("fitted linear model parameters must be finite")
+
         self.intercept_ = float(intercept)
         self.weights_ = np.asarray(coef, dtype=float)
 
@@ -235,7 +248,7 @@ class LinearRankAdapter:
         if self.feature_means_ is not None and self.feature_stds_ is not None:
             payload["feature_means"] = [float(v) for v in self.feature_means_.tolist()]
             payload["feature_stds"] = [float(v) for v in self.feature_stds_.tolist()]
-        model_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        model_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
         return model_path
 
     @classmethod

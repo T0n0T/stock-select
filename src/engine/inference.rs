@@ -99,7 +99,10 @@ impl LightGbmModel {
         Self::from_metadata(model_path, metadata)
     }
 
-    pub fn from_metadata(model_path: &Path, metadata: ModelFeatureMetadata) -> anyhow::Result<Self> {
+    pub fn from_metadata(
+        model_path: &Path,
+        metadata: ModelFeatureMetadata,
+    ) -> anyhow::Result<Self> {
         let preprocessor = BatchPreprocessor::from_name(&metadata.preprocess)?;
         let model_path_text = model_path.to_str().ok_or_else(|| {
             anyhow::anyhow!("model path is not valid UTF-8: {}", model_path.display())
@@ -220,7 +223,10 @@ impl LinearRankModel {
         Self::from_metadata(model_path, metadata)
     }
 
-    pub fn from_metadata(model_path: &Path, metadata: ModelFeatureMetadata) -> anyhow::Result<Self> {
+    pub fn from_metadata(
+        model_path: &Path,
+        metadata: ModelFeatureMetadata,
+    ) -> anyhow::Result<Self> {
         let preprocessor = BatchPreprocessor::from_name(&metadata.preprocess)?;
         let spec: LinearModelSpec = serde_json::from_slice(&std::fs::read(model_path)?)?;
         spec.validate(&metadata)?;
@@ -235,17 +241,16 @@ impl LinearRankModel {
         let mut score = self.spec.intercept;
         match (&self.spec.feature_means, &self.spec.feature_stds) {
             (Some(means), Some(stds)) => {
-                for (((&x, &w), &m), &s) in values
-                    .iter()
-                    .zip(&self.spec.weights)
-                    .zip(means)
-                    .zip(stds)
+                for (((&x, &w), &m), &s) in
+                    values.iter().zip(&self.spec.weights).zip(means).zip(stds)
                 {
+                    let x = if x.is_finite() { x } else { 0.0 };
                     score += ((x - m) / s) * w;
                 }
             }
             _ => {
                 for (&x, &w) in values.iter().zip(&self.spec.weights) {
+                    let x = if x.is_finite() { x } else { 0.0 };
                     score += x * w;
                 }
             }
@@ -294,12 +299,12 @@ impl ModelRegistry {
         let metadata: ModelFeatureMetadata =
             serde_json::from_slice(&std::fs::read(metadata_path)?)?;
         match metadata.model_format.as_str() {
-            DEFAULT_MODEL_FORMAT => {
-                Ok(Box::new(LightGbmModel::from_metadata(model_path, metadata)?))
-            }
-            LINEAR_JSON_MODEL_FORMAT => {
-                Ok(Box::new(LinearRankModel::from_metadata(model_path, metadata)?))
-            }
+            DEFAULT_MODEL_FORMAT => Ok(Box::new(LightGbmModel::from_metadata(
+                model_path, metadata,
+            )?)),
+            LINEAR_JSON_MODEL_FORMAT => Ok(Box::new(LinearRankModel::from_metadata(
+                model_path, metadata,
+            )?)),
             other => anyhow::bail!("unsupported model_format: {other}"),
         }
     }
@@ -308,26 +313,48 @@ impl ModelRegistry {
         let metadata_path = model_dir.join("model_metadata.json");
         let metadata: ModelFeatureMetadata =
             serde_json::from_slice(&std::fs::read(&metadata_path)?)?;
-        let model_path = model_dir.join(&metadata.model_file);
+        let model_path = Self::resolve_model_file(model_dir)?;
         match metadata.model_format.as_str() {
-            DEFAULT_MODEL_FORMAT => {
-                Ok(Box::new(LightGbmModel::from_metadata(&model_path, metadata)?))
-            }
-            LINEAR_JSON_MODEL_FORMAT => {
-                Ok(Box::new(LinearRankModel::from_metadata(&model_path, metadata)?))
-            }
+            DEFAULT_MODEL_FORMAT => Ok(Box::new(LightGbmModel::from_metadata(
+                &model_path,
+                metadata,
+            )?)),
+            LINEAR_JSON_MODEL_FORMAT => Ok(Box::new(LinearRankModel::from_metadata(
+                &model_path,
+                metadata,
+            )?)),
             other => anyhow::bail!("unsupported model_format: {other}"),
         }
     }
 
     pub fn resolve_model_file(model_dir: &Path) -> anyhow::Result<PathBuf> {
         let metadata_path = model_dir.join("model_metadata.json");
-        if !metadata_path.exists() {
+        if !metadata_path.is_file() {
             return Ok(model_dir.join(DEFAULT_MODEL_FILE));
         }
-        let metadata: ModelFeatureMetadata =
-            serde_json::from_slice(&std::fs::read(&metadata_path)?)?;
-        Ok(model_dir.join(&metadata.model_file))
+        let metadata: Value = serde_json::from_slice(&std::fs::read(&metadata_path)?)?;
+        let model_file = metadata
+            .get("model_file")
+            .map(|value| {
+                value.as_str().ok_or_else(|| {
+                    anyhow::anyhow!("model_metadata.json model_file must be a string")
+                })
+            })
+            .transpose()?
+            .unwrap_or(DEFAULT_MODEL_FILE);
+        let relative = Path::new(model_file);
+        anyhow::ensure!(
+            !model_file.is_empty(),
+            "model_metadata.json model_file cannot be empty"
+        );
+        anyhow::ensure!(
+            !relative.is_absolute()
+                && !relative
+                    .components()
+                    .any(|component| matches!(component, std::path::Component::ParentDir)),
+            "model_metadata.json model_file must be a relative path without parent traversal"
+        );
+        Ok(model_dir.join(relative))
     }
 }
 
@@ -534,9 +561,8 @@ fn resolve_complete_model_dir(
     }
 
     let metadata_path = model_dir.join("model_metadata.json");
-    let model_path = if metadata_path.exists() {
-        ModelRegistry::resolve_model_file(model_dir)
-            .unwrap_or_else(|_| model_dir.join(DEFAULT_MODEL_FILE))
+    let model_path = if metadata_path.is_file() {
+        ModelRegistry::resolve_model_file(model_dir)?
     } else {
         model_dir.join(DEFAULT_MODEL_FILE)
     };
@@ -544,7 +570,7 @@ fn resolve_complete_model_dir(
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or(DEFAULT_MODEL_FILE);
-    match (model_path.exists(), metadata_path.exists()) {
+    match (model_path.is_file(), metadata_path.is_file()) {
         (true, true) => Ok(ResolvedMethodModelArtifacts {
             model_path: Some(model_path),
             metadata_path: Some(metadata_path),
@@ -697,7 +723,7 @@ pub fn build_feature_vector(
     for column in &metadata.numeric_columns {
         feature_names.push(column.clone());
         match row.factors.get(column) {
-            Some(FactorValue::Number(value)) => values.push(*value),
+            Some(FactorValue::Number(value)) if value.is_finite() => values.push(*value),
             Some(FactorValue::Bool(value)) => values.push(if *value { 1.0 } else { 0.0 }),
             _ => {
                 values.push(0.0);

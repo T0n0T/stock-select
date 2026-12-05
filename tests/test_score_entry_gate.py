@@ -19,6 +19,11 @@ class ScoreEntryGateTest(unittest.TestCase):
         self.assertEqual(gate.decide(0., 2, "strong").action, "open")
         self.assertEqual(gate.decide(.3, 3, "strong").action, "observe")
 
+    def test_missing_candidate_count_fails_closed(self):
+        gate = self.gate(min_candidates=2)
+        decision = gate.decide(1.0, 1, "strong", candidate_count=None)
+        self.assertEqual((decision.action, decision.reason), ("observe", "missing_candidate_count"))
+
     def test_missing_score_rank_and_environment_never_open(self):
         gate = self.gate()
         for value in [None, math.nan, math.inf, -math.inf]:

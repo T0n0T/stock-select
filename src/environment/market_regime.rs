@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use crate::db::{DuckDbConnection, DuckDbParameter};
 use crate::environment::score_index_environment_series;
 use crate::environment::sentiment_cycle::{
-    DailyLimitStats, LIMIT_DOWN_PCT_THRESHOLD, MIN_BREADTH_SAMPLE, MarketBreadth,
-    MarketSentimentCycle, SentimentPhase, assess_sentiment_cycle, parse_board_height,
+    assess_sentiment_cycle, parse_board_height, DailyLimitStats, MarketBreadth,
+    MarketSentimentCycle, SentimentPhase, LIMIT_DOWN_PCT_THRESHOLD, MIN_BREADTH_SAMPLE,
 };
 
 pub const MIN_PROMO_POOL: usize = 10;
@@ -78,6 +78,14 @@ pub fn linear_score(value: Option<f64>, low: f64, high: f64) -> f64 {
 }
 
 pub fn compute_market_env_score(facts: &DailyMarketFacts) -> MarketEnvScore {
+    compute_market_env_score_with_availability(facts, true, facts.seal_rate.is_some())
+}
+
+fn compute_market_env_score_with_availability(
+    facts: &DailyMarketFacts,
+    has_limit_data: bool,
+    has_seal_rate_data: bool,
+) -> MarketEnvScore {
     let strong_diff = facts
         .strong_up_pct
         .zip(facts.strong_down_pct)
@@ -87,9 +95,21 @@ pub fn compute_market_env_score(facts: &DailyMarketFacts) -> MarketEnvScore {
         + 0.20 * linear_score(facts.median_pct_chg, -1.2, 1.3)
         + 0.10 * linear_score(strong_diff, -13.0, 14.0);
 
-    let speculation_score = 0.30 * linear_score(Some(facts.limit_up_count as f64), 35.0, 97.0)
-        + 0.40 * linear_score(facts.seal_rate.map(|r| r * 100.0), 57.0, 75.0)
-        + 0.30 * linear_score(Some(facts.max_board as f64), 4.0, 9.0);
+    let speculation_score =
+        0.30 * linear_score(
+            has_limit_data.then_some(facts.limit_up_count as f64),
+            35.0,
+            97.0,
+        ) + 0.40
+            * linear_score(
+                has_seal_rate_data
+                    .then_some(facts.seal_rate)
+                    .flatten()
+                    .map(|r| r * 100.0),
+                57.0,
+                75.0,
+            )
+            + 0.30 * linear_score(has_limit_data.then_some(facts.max_board as f64), 4.0, 9.0);
 
     let resilience_score = 100.0 - linear_score(facts.strong_down_pct, 2.0, 18.0);
 
@@ -103,11 +123,13 @@ pub fn compute_market_env_score(facts: &DailyMarketFacts) -> MarketEnvScore {
     let ma20_norm = linear_score(facts.above_ma20_pct, 22.0, 76.0);
     let trend_score = 0.60 * dual_index_norm + 0.40 * ma20_norm;
 
-    let total_score = (0.35 * profit_score
-        + 0.25 * speculation_score
-        + 0.20 * resilience_score
-        + 0.20 * trend_score)
-        .clamp(0.0, 100.0);
+    let total_score = round2(
+        (0.35 * profit_score
+            + 0.25 * speculation_score
+            + 0.20 * resilience_score
+            + 0.20 * trend_score)
+            .clamp(0.0, 100.0),
+    );
 
     let state_5 = if total_score >= 70.0 {
         "strong"
@@ -132,7 +154,7 @@ pub fn compute_market_env_score(facts: &DailyMarketFacts) -> MarketEnvScore {
     .to_string();
 
     MarketEnvScore {
-        total_score: round2(total_score),
+        total_score,
         profit_score: round2(profit_score),
         speculation_score: round2(speculation_score),
         resilience_score: round2(resilience_score),
@@ -177,13 +199,23 @@ fn round2(value: f64) -> f64 {
 
 fn table_exists(conn: &DuckDbConnection, table_name: &str) -> anyhow::Result<bool> {
     let rows = conn.query_rows(
-        "SELECT CAST(COUNT(*) AS BIGINT) AS cnt FROM information_schema.tables WHERE table_name = $1",
+        "SELECT CAST(COUNT(*) AS BIGINT) AS cnt FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = $1",
         &[DuckDbParameter::Text(table_name.to_string())],
     )?;
     Ok(rows
         .first()
         .and_then(|row| row.try_get::<i64>("cnt").ok())
         .is_some_and(|count| count > 0))
+}
+
+fn table_columns(conn: &DuckDbConnection, table_name: &str) -> anyhow::Result<BTreeSet<String>> {
+    let rows = conn.query_rows(
+        "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1",
+        &[DuckDbParameter::Text(table_name.to_string())],
+    )?;
+    rows.into_iter()
+        .map(|row| row.try_get::<String>("column_name"))
+        .collect::<anyhow::Result<BTreeSet<_>>>()
 }
 
 #[derive(Default)]
@@ -198,6 +230,7 @@ struct BreadthAggRow {
     limit_down_count: usize,
     above_ma20_pct: Option<f64>,
     broken_limit_count: usize,
+    broken_limit_data_available: bool,
 }
 
 pub fn assess_market_regime_series_from_duckdb(
@@ -213,11 +246,33 @@ pub fn assess_market_regime_series_from_duckdb(
     let has_index_pro = table_exists(conn, "index_idx_factor_pro")?;
 
     let limit_lookback_start = start_date - Duration::days(30);
-    let index_lookback_start = start_date - Duration::days(140);
+    let index_lookback_start = start_date - Duration::days(260);
 
     // 1. Batch aggregate daily breadth, above_ma20_pct, strong_down_pct & broken_limit_count
     let mut breadth_map: BTreeMap<NaiveDate, BreadthAggRow> = BTreeMap::new();
     if has_factor_pro {
+        let columns = table_columns(conn, "stock_stk_factor_pro")?;
+        let has_ma20_columns = ["close_qfq", "ma_qfq_20"]
+            .iter()
+            .all(|column| columns.contains(*column));
+        let has_broken_price_columns = ["pre_close", "high", "close"]
+            .iter()
+            .all(|column| columns.contains(*column));
+        let above_ma20_count_sql = if has_ma20_columns {
+            "CAST(SUM(CASE WHEN close_qfq IS NOT NULL AND ma_qfq_20 IS NOT NULL AND close_qfq > ma_qfq_20 THEN 1 ELSE 0 END) AS BIGINT)"
+        } else {
+            "CAST(0 AS BIGINT)"
+        };
+        let ma20_valid_count_sql = if has_ma20_columns {
+            "CAST(SUM(CASE WHEN close_qfq IS NOT NULL AND ma_qfq_20 IS NOT NULL THEN 1 ELSE 0 END) AS BIGINT)"
+        } else {
+            "CAST(0 AS BIGINT)"
+        };
+        let broken_count_sql = if has_broken_price_columns {
+            "CAST(SUM(CASE WHEN pre_close > 0 AND high IS NOT NULL AND close IS NOT NULL AND close < high AND high >= ROUND(pre_close * (1.0 + CASE WHEN LEFT(ts_code, 3) IN ('300','301','688','689') THEN 0.20 WHEN RIGHT(ts_code, 2) = 'BJ' THEN 0.30 ELSE 0.10 END), 2) - 0.005 THEN 1 ELSE 0 END) AS BIGINT)"
+        } else {
+            "CAST(0 AS BIGINT)"
+        };
         let sql = format!(
             "SELECT \
                 trade_date, \
@@ -229,11 +284,11 @@ pub fn assess_market_regime_series_from_duckdb(
                 CAST(SUM(CASE WHEN pct_chg >= 3.0 THEN 1 ELSE 0 END) AS BIGINT) AS strong_up_cnt, \
                 CAST(SUM(CASE WHEN pct_chg <= -3.0 THEN 1 ELSE 0 END) AS BIGINT) AS strong_down_cnt, \
                 CAST(SUM(CASE WHEN pct_chg <= {LIMIT_DOWN_PCT_THRESHOLD} THEN 1 ELSE 0 END) AS BIGINT) AS ld_cnt, \
-                CAST(SUM(CASE WHEN close_qfq IS NOT NULL AND ma_qfq_20 IS NOT NULL AND close_qfq > ma_qfq_20 THEN 1 ELSE 0 END) AS BIGINT) AS above_ma20_cnt, \
-                CAST(SUM(CASE WHEN close_qfq IS NOT NULL AND ma_qfq_20 IS NOT NULL THEN 1 ELSE 0 END) AS BIGINT) AS ma20_valid_cnt, \
-                CAST(SUM(CASE WHEN pre_close > 0 AND high IS NOT NULL AND close IS NOT NULL AND close < high AND high >= ROUND(pre_close * (1.0 + CASE WHEN LEFT(ts_code, 3) IN ('300','301','688','689') THEN 0.20 WHEN RIGHT(ts_code, 2) = 'BJ' THEN 0.30 ELSE 0.10 END), 2) - 0.005 THEN 1 ELSE 0 END) AS BIGINT) AS broken_cnt \
+                {above_ma20_count_sql} AS above_ma20_cnt, \
+                {ma20_valid_count_sql} AS ma20_valid_cnt, \
+                {broken_count_sql} AS broken_cnt \
              FROM stock_stk_factor_pro \
-             WHERE trade_date >= $1 AND trade_date <= $2 AND pct_chg IS NOT NULL \
+             WHERE trade_date >= $1 AND trade_date <= $2 AND pct_chg IS NOT NULL AND isfinite(pct_chg) \
              GROUP BY trade_date \
              ORDER BY trade_date"
         );
@@ -263,14 +318,19 @@ pub fn assess_market_regime_series_from_duckdb(
                     total_count: total,
                     up_count,
                     down_count,
-                    avg_pct_chg: row.try_get::<Option<f64>>("avg_pct")?,
-                    median_pct_chg: row.try_get::<Option<f64>>("med_pct")?,
+                    avg_pct_chg: row
+                        .try_get::<Option<f64>>("avg_pct")?
+                        .filter(|value| value.is_finite()),
+                    median_pct_chg: row
+                        .try_get::<Option<f64>>("med_pct")?
+                        .filter(|value| value.is_finite()),
                     strong_up_pct: Some(strong_up_cnt as f64 / total as f64 * 100.0),
                     strong_down_pct: Some(strong_down_cnt as f64 / total as f64 * 100.0),
                     limit_down_count,
                     above_ma20_pct: (ma20_valid_cnt > 0)
                         .then(|| above_ma20_cnt as f64 / ma20_valid_cnt as f64 * 100.0),
                     broken_limit_count,
+                    broken_limit_data_available: has_broken_price_columns,
                 },
             );
         }
@@ -279,10 +339,11 @@ pub fn assess_market_regime_series_from_duckdb(
     // 2. Batch load limit-up pools (ts_code set + max_board per date)
     let mut limit_codes_by_date: BTreeMap<NaiveDate, BTreeSet<String>> = BTreeMap::new();
     let mut max_board_by_date: BTreeMap<NaiveDate, u32> = BTreeMap::new();
+    let mut broken_limit_codes_by_date: BTreeMap<NaiveDate, BTreeSet<String>> = BTreeMap::new();
     if has_limit_list {
         for row in conn.query_rows(
-            "SELECT trade_date, ts_code, tag FROM stock_limit_list_ths \
-             WHERE limit_type = '涨停池' AND trade_date >= $1 AND trade_date <= $2",
+            "SELECT trade_date, ts_code, limit_type, tag FROM stock_limit_list_ths \
+             WHERE trade_date >= $1 AND trade_date <= $2",
             &[
                 DuckDbParameter::Date(limit_lookback_start),
                 DuckDbParameter::Date(end_date),
@@ -290,14 +351,33 @@ pub fn assess_market_regime_series_from_duckdb(
         )? {
             let trade_date = row.try_get::<NaiveDate>("trade_date")?;
             let ts_code = row.try_get::<String>("ts_code")?;
+            let limit_type = row.try_get::<String>("limit_type")?;
             let tag = row.try_get::<Option<String>>("tag")?;
-            let height = parse_board_height(tag.as_deref());
-            limit_codes_by_date
-                .entry(trade_date)
-                .or_default()
-                .insert(ts_code);
-            let entry = max_board_by_date.entry(trade_date).or_insert(0);
-            *entry = (*entry).max(height);
+            limit_codes_by_date.entry(trade_date).or_default();
+            if limit_type == "涨停池" {
+                let height = parse_board_height(tag.as_deref());
+                limit_codes_by_date
+                    .entry(trade_date)
+                    .or_default()
+                    .insert(ts_code);
+                let entry = max_board_by_date.entry(trade_date).or_insert(0);
+                *entry = (*entry).max(height);
+            } else if limit_type == "炸板池" {
+                broken_limit_codes_by_date
+                    .entry(trade_date)
+                    .or_default()
+                    .insert(ts_code);
+            }
+        }
+        if let (Some(&min_limit_date), Some(&max_limit_date)) = (
+            limit_codes_by_date.keys().next(),
+            limit_codes_by_date.keys().next_back(),
+        ) {
+            for &trade_date in breadth_map.keys() {
+                if (min_limit_date..=max_limit_date).contains(&trade_date) {
+                    limit_codes_by_date.entry(trade_date).or_default();
+                }
+            }
         }
     }
 
@@ -309,10 +389,10 @@ pub fn assess_market_regime_series_from_duckdb(
                 FROM (SELECT DISTINCT trade_date FROM stock_stk_factor_pro WHERE trade_date >= $1 AND trade_date <= $2) \
             ) \
             SELECT cal.next_date AS trade_date, CAST(AVG(p.pct_chg) AS DOUBLE) AS premium \
-            FROM stock_limit_list_ths l \
+            FROM (SELECT DISTINCT trade_date, ts_code FROM stock_limit_list_ths WHERE limit_type = '涨停池') l \
             JOIN cal ON l.trade_date = cal.trade_date \
             JOIN stock_stk_factor_pro p ON p.trade_date = cal.next_date AND p.ts_code = l.ts_code \
-            WHERE l.limit_type = '涨停池' AND p.pct_chg IS NOT NULL AND cal.next_date IS NOT NULL \
+            WHERE p.pct_chg IS NOT NULL AND isfinite(p.pct_chg) AND cal.next_date IS NOT NULL \
             GROUP BY cal.next_date";
         for row in conn.query_rows(
             sql,
@@ -338,10 +418,11 @@ pub fn assess_market_regime_series_from_duckdb(
         let mut csi300_series: Vec<(NaiveDate, f64)> = Vec::new();
         let mut cn2000_series: Vec<(NaiveDate, f64)> = Vec::new();
         for row in conn.query_rows(
-            "SELECT ts_code, trade_date, CAST(close AS DOUBLE) AS close \
+            "SELECT ts_code, trade_date, CAST(MAX(close) AS DOUBLE) AS close \
              FROM index_idx_factor_pro \
-             WHERE ts_code IN ('000300.SH', '399303.SZ') AND trade_date >= $1 AND trade_date <= $2 AND close IS NOT NULL \
-             ORDER BY trade_date",
+             WHERE ts_code IN ('000300.SH', '399303.SZ') AND trade_date >= $1 AND trade_date <= $2 AND close IS NOT NULL AND isfinite(close) \
+             GROUP BY ts_code, trade_date \
+             ORDER BY trade_date, ts_code",
             &[
                 DuckDbParameter::Date(index_lookback_start),
                 DuckDbParameter::Date(end_date),
@@ -401,8 +482,20 @@ pub fn assess_market_regime_series_from_duckdb(
         let b = breadth_map.get(&day);
         let today_codes = limit_codes_by_date.get(&day);
         let limit_up_count = today_codes.map_or(0, BTreeSet::len);
-        let broken_limit_count = b.map_or(0, |row| row.broken_limit_count);
-        let seal_rate = if limit_up_count + broken_limit_count > 0 {
+        let limit_data_available = has_limit_list && today_codes.is_some();
+        let broken_from_limit = broken_limit_codes_by_date.get(&day);
+        let (broken_limit_count, broken_limit_data_available) =
+            if let Some(codes) = broken_from_limit {
+                (codes.len(), true)
+            } else if let Some(row) = b.filter(|row| row.broken_limit_data_available) {
+                (row.broken_limit_count, true)
+            } else {
+                (b.map_or(0, |row| row.broken_limit_count), false)
+            };
+        let seal_rate = if limit_data_available
+            && broken_limit_data_available
+            && limit_up_count + broken_limit_count > 0
+        {
             Some(limit_up_count as f64 / (limit_up_count + broken_limit_count) as f64)
         } else {
             None
@@ -434,15 +527,24 @@ pub fn assess_market_regime_series_from_duckdb(
             csi300_index_score: csi300_scores.get(&day).copied(),
             cn2000_index_score: cn2000_scores.get(&day).copied(),
         };
-        let env_score = compute_market_env_score(&facts);
+        let env_score = compute_market_env_score_with_availability(
+            &facts,
+            limit_data_available,
+            seal_rate.is_some(),
+        );
 
         // Compute 4-phase sentiment cycle using up to 6 trailing limit-up days ending on `day`
         let raw_cycle = limit_stats_all
-            .iter()
-            .position(|item| item.trade_date == day)
+            .as_slice()
+            .binary_search_by_key(&day, |item| item.trade_date)
+            .ok()
             .and_then(|pos| {
                 let start_pos = pos.saturating_sub(5);
-                assess_sentiment_cycle(day, &limit_stats_all[start_pos..=pos], &sentiment_breadth_map)
+                assess_sentiment_cycle(
+                    day,
+                    &limit_stats_all[start_pos..=pos],
+                    &sentiment_breadth_map,
+                )
             });
 
         let (sentiment_cycle, weak_vetoed) = match raw_cycle {
@@ -610,7 +712,9 @@ mod tests {
         }
 
         let target = start + Duration::days(6);
-        let series = assess_market_regime_series_from_duckdb(&conn, start + Duration::days(5), target).unwrap();
+        let series =
+            assess_market_regime_series_from_duckdb(&conn, start + Duration::days(5), target)
+                .unwrap();
         assert_eq!(series.len(), 2);
         let latest = series.last().unwrap();
         assert_eq!(latest.trade_date, target);
@@ -637,5 +741,107 @@ mod tests {
         let scores = score_index_environment_series(&bars_65);
         assert_eq!(scores.len(), 5);
         assert!(scores.values().all(|v| v.is_finite() && *v > 0.0));
+    }
+
+    #[test]
+    fn market_env_state_uses_rounded_total_score_at_threshold() {
+        let facts = DailyMarketFacts {
+            trade_date: NaiveDate::from_ymd_opt(2026, 11, 20).unwrap(),
+            total_count: 5000,
+            up_count: 2004,
+            down_count: 2996,
+            up_ratio: Some(0.4008073577365511),
+            avg_pct_chg: Some(-0.227839),
+            median_pct_chg: Some(0.793598824242493),
+            strong_up_pct: Some(4.052617834158417),
+            strong_down_pct: Some(6.722183490829664),
+            above_ma20_pct: Some(24.719464905931687),
+            limit_up_count: 73,
+            limit_down_count: 5,
+            broken_limit_count: 25,
+            seal_rate: Some(0.5830807642751301),
+            max_board: 5,
+            promo_rate: None,
+            prev_limit_up_premium: None,
+            csi300_index_score: Some(2.9978343745646754),
+            cn2000_index_score: Some(2.9978343745646754),
+        };
+        let score = compute_market_env_score(&facts);
+        assert_eq!(score.total_score, 45.0);
+        assert_eq!(score.state_5, "range");
+        assert_eq!(score.compat_env, "neutral");
+    }
+
+    #[test]
+    fn score_index_environment_series_deduplicates_and_sorts_dates() {
+        let start = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let mut bars: Vec<(NaiveDate, f64)> = (0..65i64)
+            .map(|i| (start + Duration::days(i), 3000.0 + i as f64 * 2.0))
+            .collect();
+        bars.push((start + Duration::days(20), 3040.0));
+        bars.reverse();
+        let scores = score_index_environment_series(&bars);
+        assert_eq!(scores.len(), 5);
+        assert!(scores.contains_key(&(start + Duration::days(64))));
+    }
+
+    #[test]
+    fn market_regime_handles_missing_optional_columns_and_missing_limit_day() {
+        let conn = open_duckdb(":memory:").unwrap();
+        conn.execute_batch(
+            "CREATE TABLE stock_limit_list_ths (trade_date DATE, ts_code VARCHAR, limit_type VARCHAR, tag VARCHAR);
+             CREATE TABLE stock_stk_factor_pro (trade_date DATE, ts_code VARCHAR, pct_chg DOUBLE);",
+        )
+        .unwrap();
+        let start = NaiveDate::from_ymd_opt(2026, 11, 2).unwrap();
+        for offset in 0..7i64 {
+            let day = start + Duration::days(offset);
+            for index in 0..60usize {
+                let pct = if offset == 5 && index >= 24 {
+                    -1.0
+                } else {
+                    0.5
+                };
+                conn.execute(&format!(
+                    "INSERT INTO stock_stk_factor_pro VALUES (DATE '{day}', '{index:06}.SZ', {pct})"
+                ))
+                .unwrap();
+            }
+            if offset < 5 {
+                for index in 0..10usize {
+                    conn.execute(&format!(
+                        "INSERT INTO stock_limit_list_ths VALUES (DATE '{day}', '{index:06}.SZ', '涨停池', '首板')"
+                    ))
+                    .unwrap();
+                }
+            } else if offset == 5 {
+                for index in 0..2usize {
+                    conn.execute(&format!(
+                        "INSERT INTO stock_limit_list_ths VALUES (DATE '{day}', '{index:06}.SZ', '炸板池', '首板')"
+                    ))
+                    .unwrap();
+                }
+            }
+        }
+
+        let series =
+            assess_market_regime_series_from_duckdb(&conn, start, start + Duration::days(6))
+                .unwrap();
+        let crash_day = series
+            .iter()
+            .find(|item| item.trade_date == start + Duration::days(5))
+            .unwrap();
+        assert_eq!(crash_day.facts.limit_up_count, 0);
+        assert_eq!(crash_day.facts.max_board, 0);
+        assert_eq!(crash_day.facts.broken_limit_count, 2);
+        assert_eq!(crash_day.sentiment_phase, Some(SentimentPhase::Ebb));
+        assert_eq!(crash_day.facts.seal_rate, Some(0.0));
+
+        let missing_limit_day = series.last().unwrap();
+        assert_eq!(missing_limit_day.trade_date, start + Duration::days(6));
+        assert_eq!(missing_limit_day.facts.limit_up_count, 0);
+        assert_eq!(missing_limit_day.facts.max_board, 0);
+        assert_eq!(missing_limit_day.facts.seal_rate, None);
+        assert_eq!(missing_limit_day.env_score.speculation_score, 50.0);
     }
 }

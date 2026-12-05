@@ -18,6 +18,8 @@ def run_rule_backtest(
     entry_policy: EntryPolicy | None = None, environments: Mapping[str, str] | None = None,
     end_date: str | None = None,
     score_gate: ScoreEntryGate | None = None,
+    sentiment_phases: Mapping[str, str] | None = None,
+    market_scores: Mapping[str, float] | None = None,
 ) -> Any:
     import akquant as aq
     import pandas as pd
@@ -34,7 +36,13 @@ def run_rule_backtest(
     if score_gate is not None:
         if score_gate.top_n != config.top_n:
             raise ValueError("score gate top_n must match backtest top_n")
-        signals = filter_score_signals(signals, score_gate, environments or {})
+        signals = filter_score_signals(
+            signals,
+            score_gate,
+            environments or {},
+            sentiment_phases=sentiment_phases,
+            market_scores=market_scores,
+        )
     end = end_date or prepared.sessions[-1]
     first = signals.dates[0]
     if end not in prepared.indices or prepared.indices[end] <= prepared.indices[signals.dates[-1]]:

@@ -3,23 +3,23 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use chrono::NaiveDate;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use crate::cache::{
     history_payload_for_code, load_prepared_dataset_for_mode, prepared_cache_start_date,
 };
 use crate::engine::artifacts::{
-    ArtifactProvenance, ArtifactStore, SelectionRunPaths, artifact_key_for_run, sha256_file_hex,
+    artifact_key_for_run, sha256_file_hex, ArtifactProvenance, ArtifactStore, SelectionRunPaths,
 };
 use crate::engine::candidates::{
-    CandidateFactorProvider, CandidatePayloadFactorProvider, candidate_from_json,
+    candidate_from_json, CandidateFactorProvider, CandidatePayloadFactorProvider,
 };
 use crate::engine::entry::{
-    EntryContext, assess_ranked_entries_with_context, load_score_entry_policy,
+    assess_ranked_entries_with_context, load_score_entry_policy, EntryContext,
 };
 use crate::engine::inference::{
-    ModelRegistry, ModelRoutingManifest, RankingModel, read_model_routing_manifest,
-    resolve_method_model_artifacts_for_mode_with_overrides, select_routed_model_key,
+    read_model_routing_manifest, resolve_method_model_artifacts_for_mode_with_overrides,
+    select_routed_model_key, ModelRegistry, ModelRoutingManifest, RankingModel,
 };
 use crate::engine::types::{
     DisplayRow, FactorRow, FactorValue, RankedCandidate, SelectionCandidate,
@@ -28,7 +28,7 @@ use crate::environment::ResolvedEnvironment;
 use crate::factors::registry::{
     build_candidate_factor_rows_from_refs, write_factor_artifact_with_db_data_gaps,
 };
-use crate::methods::{EnrichContext, enrichers_for_required_features, method_spec};
+use crate::methods::{enrichers_for_required_features, method_spec, EnrichContext};
 use crate::model::{Candidate, Method, PreparedDataset, PreparedRow};
 use crate::screening::load_db_native_prepared_window;
 
@@ -161,17 +161,25 @@ pub fn run_selection(request: SelectionRunRequest) -> anyhow::Result<SelectionRu
         request.intraday,
     )?;
     let market_regime = if !request.intraday && !request.duckdb_path.trim().is_empty() {
-        crate::db::open_duckdb(&request.duckdb_path)
-            .ok()
-            .and_then(|conn| {
-                crate::environment::market_regime::assess_market_regime_series_from_duckdb(
+        match crate::db::open_duckdb(&request.duckdb_path) {
+            Ok(conn) => {
+                match crate::environment::market_regime::assess_market_regime_series_from_duckdb(
                     &conn,
                     request.pick_date,
                     request.pick_date,
-                )
-                .ok()
-                .and_then(|mut items| items.pop())
-            })
+                ) {
+                    Ok(mut items) => items.pop(),
+                    Err(err) => {
+                        eprintln!("[selection] market_regime unavailable: {err:#}");
+                        None
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!("[selection] market_regime unavailable: {err:#}");
+                None
+            }
+        }
     } else {
         None
     };
@@ -629,9 +637,18 @@ fn rank_candidates(
     let mut normalized_scores = vec![0.0; scored.len()];
     let mut raw_order = (0..scored.len()).collect::<Vec<_>>();
     raw_order.sort_by(|left, right| {
-        scored[*right]
-            .1
-            .total_cmp(&scored[*left].1)
+        let right_score = if scored[*right].1.is_finite() {
+            scored[*right].1
+        } else {
+            f64::NEG_INFINITY
+        };
+        let left_score = if scored[*left].1.is_finite() {
+            scored[*left].1
+        } else {
+            f64::NEG_INFINITY
+        };
+        right_score
+            .total_cmp(&left_score)
             .then_with(|| scored[*left].0.cmp(&scored[*right].0))
     });
     let denominator = scored.len().saturating_sub(1).max(1) as f64;
@@ -654,10 +671,29 @@ fn rank_candidates(
         .collect::<Vec<_>>();
 
     scored.sort_by(|left, right| {
-        right
-            .1
-            .total_cmp(&left.1)
-            .then_with(|| right.2.total_cmp(&left.2))
+        let right_model_score = if right.1.is_finite() {
+            right.1
+        } else {
+            f64::NEG_INFINITY
+        };
+        let left_model_score = if left.1.is_finite() {
+            left.1
+        } else {
+            f64::NEG_INFINITY
+        };
+        let right_raw_score = if right.2.is_finite() {
+            right.2
+        } else {
+            f64::NEG_INFINITY
+        };
+        let left_raw_score = if left.2.is_finite() {
+            left.2
+        } else {
+            f64::NEG_INFINITY
+        };
+        right_model_score
+            .total_cmp(&left_model_score)
+            .then_with(|| right_raw_score.total_cmp(&left_raw_score))
             .then_with(|| left.0.cmp(&right.0))
     });
 
@@ -687,7 +723,7 @@ fn score_candidates_batch(
         let scores = rows
             .iter()
             .map(|row| match row.factors.get("model_score") {
-                Some(FactorValue::Number(score)) => *score,
+                Some(FactorValue::Number(score)) if score.is_finite() => *score,
                 _ => 0.0,
             })
             .collect();
@@ -932,5 +968,18 @@ mod tests {
         assert!(feature_vectors.is_empty());
         assert_eq!(ranked[0].code, "000001.SZ");
         assert_eq!(ranked[1].code, "000002.SZ");
+    }
+
+    #[test]
+    fn rank_candidates_places_non_finite_scores_after_finite_scores() {
+        let candidates = vec![candidate("000001.SZ"), candidate("000002.SZ")];
+        let factors = vec![
+            factor_row("000001.SZ", "neutral", f64::NAN),
+            factor_row("000002.SZ", "neutral", 0.1),
+        ];
+
+        let (ranked, _) = rank_candidates(&candidates, &factors, None, Method::B2, false).unwrap();
+        assert_eq!(ranked[0].code, "000002.SZ");
+        assert_eq!(ranked[1].code, "000001.SZ");
     }
 }

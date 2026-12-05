@@ -4,8 +4,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-use crate::environment::sentiment_cycle::SentimentPhase;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EntryAction {
@@ -110,7 +108,7 @@ impl ScoreEntryGate {
         if self
             .blocked_sentiment_phases
             .iter()
-            .any(|phase| SentimentPhase::parse(phase).is_none())
+            .any(|phase| !matches!(phase.as_str(), "launch" | "diffuse" | "climax" | "ebb"))
         {
             anyhow::bail!("unknown blocked sentiment phase");
         }
@@ -142,7 +140,9 @@ impl ScoreEntryGate {
     ) -> EntryAssessment {
         let valid_score = raw_score.filter(|score| score.is_finite());
         let valid_market_score = ctx.market_score.filter(|score| score.is_finite());
-        let (action, reason) = if self.score_threshold_enabled && valid_score.is_none() {
+        let (action, reason) = if raw_score.is_some_and(|score| !score.is_finite()) {
+            (EntryAction::Observe, "原始分数非有限")
+        } else if self.score_threshold_enabled && valid_score.is_none() {
             (EntryAction::Observe, "缺少原始分数")
         } else if self.score_threshold_enabled
             && valid_score.is_some_and(|score| score < self.discard_below_score)
@@ -158,13 +158,19 @@ impl ScoreEntryGate {
             (EntryAction::Observe, "当前环境暂停开仓")
         } else if self.min_market_score.is_some() && valid_market_score.is_none() {
             (EntryAction::Observe, "缺少市场水位评分")
-        } else if let Some(min_score) = self.min_market_score.filter(|&min_s| {
-            valid_market_score.is_some_and(|actual| actual < min_s)
-        }) {
+        } else if let Some(min_score) = self
+            .min_market_score
+            .filter(|&min_s| valid_market_score.is_some_and(|actual| actual < min_s))
+        {
             let _ = min_score;
             (EntryAction::Observe, "市场水位分不足")
-        } else if !self.blocked_sentiment_phases.is_empty() && ctx.sentiment_phase.is_none() {
-            (EntryAction::Observe, "缺少情绪周期判断")
+        } else if !self.blocked_sentiment_phases.is_empty()
+            && !matches!(
+                ctx.sentiment_phase,
+                Some("launch" | "diffuse" | "climax" | "ebb")
+            )
+        {
+            (EntryAction::Observe, "缺少或无效情绪周期判断")
         } else if !self.blocked_sentiment_phases.is_empty()
             && self
                 .blocked_sentiment_phases

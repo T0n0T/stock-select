@@ -68,8 +68,9 @@ def filter_causal_train_rows(
 ) -> list[dict[str, Any]]:
     """严格因果过滤训练行：剔除缺失标签、非训练日、以及实际退出日未严格早于 ``val_start_date`` 的样本。"""
     allowed = set(train_dates)
-    has_exit_col = any(exit_date_column in row for row in rows)
+    has_exit_col = any(str(row.get(exit_date_column) or "").strip() for row in rows)
     result: list[dict[str, Any]] = []
+    exit_filter_dropped_rows = False
     for row in rows:
         day = str(row.get("date") or "")
         if day not in allowed:
@@ -78,9 +79,27 @@ def filter_causal_train_rows(
             target = as_float(row.get(label_column))
             if target is None or not math.isfinite(target):
                 continue
+        if val_start_date is not None and day >= val_start_date:
+            continue
         if has_exit_col and val_start_date is not None:
             exit_day = str(row.get(exit_date_column) or "").strip()
             if not exit_day or exit_day >= val_start_date:
+                exit_filter_dropped_rows = True
                 continue
         result.append(dict(row))
+    if label_column == "rank_label_exit" and exit_filter_dropped_rows:
+        from .policy_labels import exit_quartile_labels
+
+        by_day: dict[str, list[dict[str, Any]]] = {}
+        for row in result:
+            by_day.setdefault(str(row.get("date") or ""), []).append(row)
+        for day_rows in by_day.values():
+            values = {
+                str(row.get("code") or ""): value
+                for row in day_rows
+                if (value := as_float(row.get("exit_net_return"))) is not None
+            }
+            rebuilt = exit_quartile_labels(values)
+            for row in day_rows:
+                row["rank_label_exit"] = rebuilt.get(str(row.get("code") or ""), "")
     return result

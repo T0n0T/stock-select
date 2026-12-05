@@ -25,7 +25,7 @@ def as_float(value: Any) -> float | None:
         parsed = float(value)
     except (TypeError, ValueError):
         return None
-    return None if math.isnan(parsed) else parsed
+    return parsed if math.isfinite(parsed) else None
 
 
 def pct(numerator: int, denominator: int) -> float | None:

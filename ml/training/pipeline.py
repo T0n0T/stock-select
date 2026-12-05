@@ -15,7 +15,14 @@ from ml.backtest.signal_bundle import SignalBundle, SignalRow
 from ml.methods import SUPPORTED_METHODS
 from ml.training.artifacts import build_model_metadata, write_adapter_artifacts
 from ml.training.base import _correlation
-from ml.training.features import DEFAULT_CATEGORICAL_ENCODING, DEFAULT_METHOD, select_feature_columns
+from ml.training.features import (
+    DEFAULT_CATEGORICAL_ENCODING,
+    DEFAULT_METHOD,
+    IDENTITY_COLUMNS,
+    LABEL_COLUMNS,
+    NON_FEATURE_COLUMNS,
+    select_feature_columns,
+)
 from ml.training.labels import as_float
 from ml.training.matrices import build_feature_matrix_with_mask, category_levels, safe_feature_names
 from ml.training.models.registry import create_model_adapter
@@ -54,6 +61,27 @@ class TrainingRecipe:
     purge_gap: int = 4
     categorical_encoding: str = DEFAULT_CATEGORICAL_ENCODING
     expanding: bool = False
+    objective: str = "auto"
+
+    def __post_init__(self) -> None:
+        if self.objective not in {"auto", "regression", "lambdarank"}:
+            raise ValueError(f"unsupported objective: {self.objective}")
+        objective = self.objective
+        if objective == "auto":
+            objective = self.adapter_params.get("objective", "regression")
+        if self.adapter_name in {"lgbm", "lgbm_shallow"} and objective == "lambdarank":
+            if self.target_transform != "identity":
+                raise ValueError("lambdarank requires target_transform='identity'")
+            if not self.label_column.startswith("rank_label_"):
+                raise ValueError("lambdarank requires an integer rank label column")
+
+    def effective_adapter_params(self) -> dict[str, Any]:
+        params = dict(self.adapter_params)
+        if self.adapter_name in {"lgbm", "lgbm_shallow"}:
+            params["objective"] = (
+                params.get("objective", "regression") if self.objective == "auto" else self.objective
+            )
+        return params
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -134,11 +162,14 @@ class FoldRunner:
                 # Use trailing 3 training days mean as smooth strictly-causal anchor.
                 unique_days = sorted(set(dates))
                 anchor_days = set(unique_days[-3:])
-                anchor_indices = [i for i, d in enumerate(dates) if d in anchor_days]
-                if anchor_indices:
-                    anchor_slice = regime_vectors[anchor_indices]
+                daily_vectors = []
+                for day in sorted(anchor_days):
+                    day_indices = [i for i, value in enumerate(dates) if value == day]
                     with np.errstate(all="ignore"):
-                        anchor_vector = np.nanmean(anchor_slice, axis=0)
+                        daily_vectors.append(np.nanmean(regime_vectors[day_indices], axis=0))
+                if daily_vectors:
+                    with np.errstate(all="ignore"):
+                        anchor_vector = np.nanmean(np.asarray(daily_vectors), axis=0)
             weighter = RegimeSimilarityWeighter(
                 half_life_days=self.recipe.half_life_days,
                 similarity_scale=self.recipe.similarity_scale,
@@ -174,6 +205,14 @@ class FoldRunner:
     ) -> FittedFoldModel:
         if not train_rows:
             raise ValueError("train_rows cannot be empty")
+        if (
+            self.recipe.categorical_encoding == "native"
+            and categorical_columns
+            and self.recipe.adapter_name not in {"lgbm", "lgbm_shallow"}
+        ):
+            raise ValueError(
+                "linear adapters do not support native categorical encoding; use one_hot or numeric-only features"
+            )
         ordered_train = sorted(
             (dict(row) for row in train_rows),
             key=lambda row: (str(row["date"]), str(row["code"])),
@@ -232,11 +271,12 @@ class FoldRunner:
         w_sq_sum = float(np.sum(sample_weight * sample_weight))
         ess = float((np.sum(sample_weight) ** 2) / w_sq_sum) if w_sq_sum > 1e-12 else 0.0
 
-        adapter_kwargs = dict(self.recipe.adapter_params)
+        adapter_kwargs = self.recipe.effective_adapter_params()
         adapter_kwargs["feature_names"] = feature_names
         if self.recipe.categorical_encoding == "native" and categorical_columns:
-            lgb_names = safe_feature_names(feature_names)
-            adapter_kwargs["categorical_feature"] = lgb_names[len(selected_numeric) :]
+            if self.recipe.adapter_name in {"lgbm", "lgbm_shallow"}:
+                lgb_names = safe_feature_names(feature_names)
+                adapter_kwargs["categorical_feature"] = lgb_names[len(selected_numeric) :]
         adapter = create_model_adapter(self.recipe.adapter_name, **adapter_kwargs)
 
         fit_kwargs: dict[str, Any] = {"sample_weight": sample_weight}
@@ -317,9 +357,10 @@ def _group_breakdown(
         for _day, day_rows in sorted(days_map.items()):
             row_count += len(day_rows)
             ordered = sorted(day_rows, key=lambda r: (-float(r["candidate_score"]), str(r["code"])))
+            top_rows = ordered[:top_k]
             day_targets = [val for r in ordered if (val := as_float(r.get(label_column))) is not None]
             pool_vals.extend(day_targets)
-            top_vals.extend(day_targets[:top_k])
+            top_vals.extend(val for row in top_rows if (val := as_float(row.get(label_column))) is not None)
         pool_mean = float(np.mean(pool_vals)) if pool_vals else None
         top_mean = float(np.mean(top_vals)) if top_vals else None
         summary[bucket] = {
@@ -451,6 +492,8 @@ class RollingTrainingPipeline:
             )
 
         daily_ics = list(_daily_rank_ic(oof_rows, self.recipe.label_column).values())
+        if not fold_summaries or not oof_rows:
+            raise ValueError("rolling training produced no eligible folds or OOF rows")
         overall_ic = float(np.mean(daily_ics)) if daily_ics else 0.0
         return RollingReplayResult(
             oof_rows=oof_rows,
@@ -473,7 +516,15 @@ class RollingTrainingPipeline:
         as_of_date: str | None = None,
     ) -> dict[str, str]:
         all_dates = sorted({str(row["date"]) for row in rows})
-        window_dates = set(all_dates[-self.recipe.train_window_dates :])
+        eligible_dates = all_dates
+        if as_of_date is not None:
+            eligible_dates = [day for day in all_dates if day < as_of_date]
+            has_populated_exit_date = any(str(row.get(exit_date_column) or "").strip() for row in rows)
+            if not has_populated_exit_date and self.recipe.purge_gap > 0:
+                eligible_dates = eligible_dates[:-self.recipe.purge_gap]
+        if not self.recipe.expanding:
+            eligible_dates = eligible_dates[-self.recipe.train_window_dates :]
+        window_dates = set(eligible_dates)
         train_rows = filter_causal_train_rows(
             rows,
             window_dates,
@@ -499,7 +550,11 @@ class RollingTrainingPipeline:
             feature_names=fitted.feature_names,
             lightgbm_feature_names=fitted.lightgbm_feature_names,
             label_column=self.recipe.label_column,
-            model_params=dict(self.recipe.adapter_params),
+            model_params=(
+                fitted.adapter.params_dict()
+                if callable(getattr(fitted.adapter, "params_dict", None))
+                else self.recipe.effective_adapter_params()
+            ),
             categorical_encoding=self.recipe.categorical_encoding,
             categorical_code_maps=fitted.categorical_code_maps,
             model_format=fitted.adapter.model_format,
@@ -523,6 +578,7 @@ def add_parser(subparsers: argparse._SubParsersAction) -> argparse.ArgumentParse
         choices=["lgbm", "lgbm_shallow", "ridge", "huber", "icir"],
         default="ridge",
     )
+    parser.add_argument("--objective", choices=["auto", "regression", "lambdarank"], default="auto")
     parser.add_argument("--label-column", default="exit_net_return")
     parser.add_argument("--preprocess", choices=["none", "day_rank", "day_zscore"], default="day_zscore")
     parser.add_argument("--selector", choices=["all", "ortho_icir"], default="ortho_icir")
@@ -553,6 +609,15 @@ def main_from_args(args: argparse.Namespace) -> int:
 
     if args.numeric_columns.strip():
         numeric_columns = [c.strip() for c in args.numeric_columns.split(",") if c.strip()]
+        headers = set(rows[0])
+        missing_columns = sorted(set(numeric_columns) - headers)
+        if missing_columns:
+            raise ValueError(f"numeric columns missing from dataset: {', '.join(missing_columns)}")
+        excluded_columns = sorted(
+            set(numeric_columns) & (IDENTITY_COLUMNS | LABEL_COLUMNS | NON_FEATURE_COLUMNS | {"env"})
+        )
+        if excluded_columns:
+            raise ValueError(f"numeric columns include non-feature columns: {', '.join(excluded_columns)}")
         categorical_columns: list[str] = []
     else:
         numeric_columns, categorical_columns = select_feature_columns(
@@ -569,6 +634,7 @@ def main_from_args(args: argparse.Namespace) -> int:
     recipe = TrainingRecipe(
         adapter_name=args.adapter,
         adapter_params=adapter_params,
+        objective=getattr(args, "objective", "auto"),
         label_column=args.label_column,
         preprocess=args.preprocess,
         selector=args.selector,

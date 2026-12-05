@@ -46,10 +46,34 @@ def parity_factor_rows(rows: Sequence[dict[str, Any]], metadata: dict[str, Any])
     return result
 
 
-def select_sample_rows(rows: Sequence[dict[str, Any]], sample_size: int) -> list[dict[str, Any]]:
+def select_sample_rows(
+    rows: Sequence[dict[str, Any]], sample_size: int, *, preprocess: str = "none"
+) -> list[dict[str, Any]]:
     if sample_size <= 0:
         raise ValueError("sample_size must be positive")
     ordered = sorted(rows, key=lambda row: (str(row.get("date") or ""), str(row.get("code") or "")))
+    if preprocess != "none":
+        by_day: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for row in ordered:
+            by_day[str(row.get("date") or "1970-01-01")].append(row)
+        days = sorted(by_day)
+        if len(ordered) <= sample_size:
+            return list(ordered)
+        target_day_count = max(1, min(len(days), sample_size // max(1, round(len(ordered) / len(days)))))
+        if target_day_count == 1:
+            selected_days = [days[-1]]
+        else:
+            step = (len(days) - 1) / (target_day_count - 1)
+            selected_days = [days[index] for index in sorted({round(i * step) for i in range(target_day_count)})]
+        selected: list[dict[str, Any]] = []
+        for day in selected_days:
+            day_rows = by_day[day]
+            if not selected and len(day_rows) > sample_size:
+                return day_rows[:sample_size]
+            if selected and len(selected) + len(day_rows) > sample_size:
+                continue
+            selected.extend(day_rows)
+        return selected or by_day[selected_days[0]]
     if len(ordered) <= sample_size:
         return list(ordered)
     if sample_size == 1:
@@ -167,7 +191,8 @@ def generate_model_parity_report(
     model_path = candidate_dir / resolve_model_file(metadata)
     if require_native_categorical and metadata.get("categorical_encoding") != "native":
         raise ValueError("native parity only applies to native categorical models")
-    rows = select_sample_rows(read_dataset_rows(dataset), sample_size)
+    preprocess_mode = str(metadata.get("preprocess") or DEFAULT_MODEL_PREPROCESS)
+    rows = select_sample_rows(read_dataset_rows(dataset), sample_size, preprocess=preprocess_mode)
     if not rows:
         raise ValueError("dataset has no rows for parity")
     py_scores = python_predictions(model_path, rows, metadata)
@@ -210,6 +235,7 @@ def generate_native_parity_report(
     output: Path | None = None,
     sample_size: int = 128,
     tolerance: float = 1e-9,
+    require_native_categorical: bool = True,
 ) -> dict[str, Any]:
     return generate_model_parity_report(
         candidate_dir=candidate_dir,
@@ -218,7 +244,7 @@ def generate_native_parity_report(
         output=output,
         sample_size=sample_size,
         tolerance=tolerance,
-        require_native_categorical=True,
+        require_native_categorical=require_native_categorical,
     )
 
 
@@ -230,6 +256,7 @@ def add_native_parity_parser(subparsers: argparse._SubParsersAction) -> argparse
     parser.add_argument("--output", type=Path)
     parser.add_argument("--sample-size", type=int, default=128)
     parser.add_argument("--tolerance", type=float, default=1e-9)
+    parser.add_argument("--allow-non-native", action="store_true")
     parser.set_defaults(handler=main_from_args)
     return parser
 
@@ -242,6 +269,7 @@ def main_from_args(args: argparse.Namespace) -> int:
         output=args.output,
         sample_size=args.sample_size,
         tolerance=args.tolerance,
+        require_native_categorical=not getattr(args, "allow_non_native", False),
     )
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0

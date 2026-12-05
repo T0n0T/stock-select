@@ -86,8 +86,11 @@ class ScoreEntryGate:
                 return ScoreEntryDecision("observe", "missing_sentiment_phase")
             if sentiment_phase in self.blocked_sentiment_phases:
                 return ScoreEntryDecision("observe", "blocked_sentiment_phase")
-        if self.min_candidates is not None and candidate_count is not None and candidate_count < self.min_candidates:
-            return ScoreEntryDecision("observe", "insufficient_breadth")
+        if self.min_candidates is not None:
+            if candidate_count is None:
+                return ScoreEntryDecision("observe", "missing_candidate_count")
+            if candidate_count < self.min_candidates:
+                return ScoreEntryDecision("observe", "insufficient_breadth")
         if rank is None or rank <= 0:
             return ScoreEntryDecision("observe", "missing_rank")
         if rank > self.top_n:

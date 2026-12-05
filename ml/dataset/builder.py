@@ -94,7 +94,12 @@ def load_market_regime_by_date(
     ]
     if duckdb_path:
         cmd.extend(["--duckdb-path", str(duckdb_path)])
-    completed = subprocess.run(cmd, check=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        completed = subprocess.run(cmd, check=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except subprocess.CalledProcessError as exc:
+        stderr = (exc.stderr or "").strip()
+        detail = f": {stderr}" if stderr else ""
+        raise RuntimeError(f"market-regime command failed with exit code {exc.returncode}{detail}") from exc
     records = json.loads(completed.stdout)
     return {
         str(item["trade_date"]): flatten_market_regime_record(item)
@@ -160,7 +165,7 @@ class RankDatasetBuilder:
             if "listing_board" in dataset_column_set and format_csv_value(row.get("listing_board")) == "":
                 row["listing_board"] = infer_listing_board(row.get("code"))
             merge_external_feature_values(row, external_features_by_key, method=method)
-            if regime_map:
+            if market_regime_by_date is not None:
                 day_regime = regime_map.get(str(row.get("date")), {})
                 for col in MARKET_REGIME_CONTEXT_COLUMNS:
                     row[col] = day_regime.get(col, "")

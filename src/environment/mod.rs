@@ -446,11 +446,13 @@ pub(crate) fn score_index_environment_series(
     closes_by_date: &[(NaiveDate, f64)],
 ) -> std::collections::BTreeMap<NaiveDate, f64> {
     let mut result = std::collections::BTreeMap::new();
-    let valid: Vec<(NaiveDate, f64)> = closes_by_date
+    let mut valid: Vec<(NaiveDate, f64)> = closes_by_date
         .iter()
         .copied()
         .filter(|(_, close)| close.is_finite())
         .collect();
+    valid.sort_by_key(|(date, _)| *date);
+    valid.dedup_by_key(|(date, _)| *date);
     if valid.len() < 61 {
         return result;
     }
@@ -468,18 +470,18 @@ pub(crate) fn score_index_environment_series(
         let latest_dea = dea[idx];
         let prev_dea = dea[idx - 1];
 
-        let trend_score = if latest >= ma25 && ma25 >= ma60 && ma25 >= ma25_prev && ma60 >= ma60_prev
-        {
-            4.0
-        } else if latest >= ma25 && ma25 >= ma25_prev {
-            2.0
-        } else if latest < ma60 && ma25 < ma25_prev && ma60 < ma60_prev {
-            -5.0
-        } else if latest < ma25 && ma25 < ma25_prev {
-            -3.0
-        } else {
-            0.0
-        };
+        let trend_score =
+            if latest >= ma25 && ma25 >= ma60 && ma25 >= ma25_prev && ma60 >= ma60_prev {
+                4.0
+            } else if latest >= ma25 && ma25 >= ma25_prev {
+                2.0
+            } else if latest < ma60 && ma25 < ma25_prev && ma60 < ma60_prev {
+                -5.0
+            } else if latest < ma25 && ma25 < ma25_prev {
+                -3.0
+            } else {
+                0.0
+            };
         let macd_score = if latest_dea < 0.0 && latest_dea > prev_dea && latest_hist > 0.0 {
             4.0
         } else if latest_dea > 0.0 && latest_dea > prev_dea && latest_hist > 0.0 {

@@ -43,6 +43,93 @@ def _synthetic_dataset(n_days: int = 30, per_day: int = 8) -> list[dict[str, obj
 
 
 class RollingTrainingPipelineTest(unittest.TestCase):
+    def test_causal_filter_without_exit_date_stops_at_validation_start(self):
+        from ml.training.splits import filter_causal_train_rows
+
+        rows = [
+            {"date": "2026-08-01", "code": "A", "y": 1},
+            {"date": "2026-08-02", "code": "B", "y": 2},
+        ]
+        safe = filter_causal_train_rows(
+            rows,
+            {"2026-08-01", "2026-08-02"},
+            val_start_date="2026-08-02",
+            label_column="y",
+        )
+        self.assertEqual([row["code"] for row in safe], ["A"])
+
+    def test_causal_filter_rebuilds_exit_quartiles_after_exit_date_drops_rows(self):
+        from ml.training.splits import filter_causal_train_rows
+
+        rows = [
+            {"date": "2026-08-01", "code": "A", "exit_date": "2026-08-05", "exit_net_return": 10, "rank_label_exit": 3},
+            {"date": "2026-08-01", "code": "B", "exit_date": "2026-08-06", "exit_net_return": 20, "rank_label_exit": 3},
+            {"date": "2026-08-01", "code": "C", "exit_date": "2026-08-07", "exit_net_return": 30, "rank_label_exit": 3},
+            {"date": "2026-08-01", "code": "D", "exit_date": "2026-08-10", "exit_net_return": 100, "rank_label_exit": 3},
+        ]
+        safe = filter_causal_train_rows(
+            rows, {"2026-08-01"}, val_start_date="2026-08-08", label_column="rank_label_exit",
+        )
+        self.assertEqual([row["rank_label_exit"] for row in safe], [0, 1, 2])
+        self.assertEqual(rows[0]["rank_label_exit"], 3)
+
+    def test_production_as_of_date_truncates_before_window_and_purge(self):
+        from ml.training.pipeline import RollingTrainingPipeline, TrainingRecipe
+
+        rows = [
+            {"date": f"2026-08-{day:02d}", "code": "A", "f": str(day), "y": str(day / 10)}
+            for day in range(1, 11)
+        ]
+        recipe = TrainingRecipe(
+            adapter_name="ridge", adapter_params={}, label_column="y", target_transform="identity",
+            preprocess="none", train_window_dates=4, purge_gap=2, expanding=False,
+        )
+        pipeline = RollingTrainingPipeline(recipe)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pipeline.fit_production_model(
+                rows, numeric_columns=["f"], categorical_columns=[], output_dir=Path(temp_dir),
+                as_of_date="2026-08-09",
+            )
+            metadata = json.loads((Path(temp_dir) / "model_metadata.json").read_text())
+            self.assertEqual(metadata["train_start"], "2026-08-03")
+            self.assertEqual(metadata["train_end"], "2026-08-06")
+
+    def test_group_breakdown_does_not_backfill_missing_top_label(self):
+        from ml.training.pipeline import _group_breakdown
+
+        result = _group_breakdown(
+            {"bucket": {"2026-08-01": [
+                {"code": "A", "candidate_score": 3.0, "y": ""},
+                {"code": "B", "candidate_score": 2.0, "y": "1"},
+                {"code": "C", "candidate_score": 1.0, "y": "2"},
+                {"code": "D", "candidate_score": 0.0, "y": "3"},
+            ]}},
+            {"2026-08-01": 0.5}, "y", top_k=3,
+        )
+        self.assertEqual(result["bucket"]["top3_mean"], 1.5)
+
+    def test_adapter_auto_objective_and_lambdarank_validation(self):
+        from ml.training.pipeline import TrainingRecipe
+
+        recipe = TrainingRecipe(adapter_name="lgbm", target_transform="day_demean_winsor")
+        self.assertEqual(recipe.effective_adapter_params()["objective"], "regression")
+        with self.assertRaises(ValueError):
+            TrainingRecipe(
+                adapter_name="lgbm", target_transform="day_demean_winsor",
+                objective="lambdarank", label_column="rank_label_exit",
+            )
+
+    def test_lgbm_auto_objective_uses_regression_for_transformed_target(self):
+        from ml.training.pipeline import TrainingRecipe
+
+        recipe = TrainingRecipe(adapter_name="lgbm", target_transform="day_demean_winsor")
+        self.assertEqual(recipe.effective_adapter_params()["objective"], "regression")
+        with self.assertRaises(ValueError):
+            TrainingRecipe(
+                adapter_name="lgbm", target_transform="day_demean_winsor",
+                adapter_params={"objective": "lambdarank"},
+            )
+
     def test_rolling_window_splitter_and_causal_exit_date_isolation(self):
         from ml.training.splits import RollingWindowSplitter, filter_causal_train_rows
 
@@ -141,6 +228,8 @@ class RollingTrainingPipelineTest(unittest.TestCase):
             self.assertEqual(metadata["model_format"], "linear_json")
             self.assertEqual(metadata["preprocess"], "day_zscore")
             self.assertEqual(metadata["training_recipe"]["adapter_name"], "ridge")
+            self.assertTrue(metadata["model_params"])
+            self.assertEqual(metadata["model_params"]["solver"], "ridge")
 
     def test_python_score_entry_gate_supports_breadth_sentiment_and_debeta_mode(self):
         gate = ScoreEntryGate(
@@ -313,6 +402,45 @@ class RollingTrainingPipelineTest(unittest.TestCase):
         for col in MARKET_REGIME_CONTEXT_COLUMNS:
             self.assertNotIn(col, num_cols)
             self.assertNotIn(col, cat_cols)
+
+    def test_empty_market_regime_map_initializes_all_context_columns(self):
+        from ml.dataset.builder import build_dataset_rows
+        from ml.dataset.schema import MARKET_REGIME_CONTEXT_COLUMNS
+
+        rows = build_dataset_rows(
+            [{"date": "2026-11-20", "code": "000001.SZ", "env": "neutral"}],
+            {}, method="pbm", market_regime_by_date={},
+        )
+        self.assertTrue(all(column in rows[0] for column in MARKET_REGIME_CONTEXT_COLUMNS))
+
+    def test_market_regime_loader_error_includes_stderr(self):
+        from unittest.mock import patch
+        import subprocess
+        from ml.dataset.builder import load_market_regime_by_date
+
+        error = subprocess.CalledProcessError(2, ["stock-select-rs"], stderr="bad database")
+        with patch("ml.dataset.builder.resolve_stock_select_binary", return_value=Path("stock-select-rs")):
+            with patch("subprocess.run", side_effect=error):
+                with self.assertRaisesRegex(RuntimeError, "bad database"):
+                    load_market_regime_by_date("2026-11-20", "2026-11-20")
+
+    def test_cli_rejects_numeric_columns_that_are_not_features(self):
+        from ml.training.pipeline import main_from_args, add_parser
+        import argparse
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            dataset = root / "dataset.csv"
+            dataset.write_text("date,code,rank_label_3d,f\n2026-08-01,A,1,2\n", encoding="utf-8")
+            parser = argparse.ArgumentParser()
+            subparsers = parser.add_subparsers()
+            add_parser(subparsers)
+            args = parser.parse_args([
+                "rolling", "--dataset", str(dataset), "--output-dir", str(root / "out"),
+                "--numeric-columns", "rank_label_3d",
+            ])
+            with self.assertRaisesRegex(ValueError, "non-feature"):
+                main_from_args(args)
 
     def test_icir_solver_respects_sample_weight_across_dates_and_min_market_score_gate(self):
         from ml.training.models.linear import LinearRankAdapter
