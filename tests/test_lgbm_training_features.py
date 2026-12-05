@@ -124,6 +124,10 @@ class LgbmTrainingFeaturesTest(unittest.TestCase):
         self.assertEqual(numeric, ["macd_state_daily_wave_index"])
         self.assertEqual(categorical, ["macd_state_daily_phase_type", "macd_state_daily_wave_stage"])
 
+        raw_numeric, raw_categorical = select_feature_columns(columns, feature_set="raw_numeric", method="scm")
+        self.assertEqual(raw_numeric, ["macd_state_daily_wave_index"])
+        self.assertEqual(raw_categorical, [])
+
     def test_select_feature_columns_excludes_artifact_scores_and_labels(self):
         columns = [
             "date",

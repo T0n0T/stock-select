@@ -104,7 +104,7 @@ def raw_numeric_columns_for_method(method: str = DEFAULT_METHOD) -> set[str]:
         set(rank_dataset_schema.raw_factor_columns_for_method(method))
         | set(rank_dataset_schema.context_numeric_columns_for_method(method))
         | set(rank_dataset_schema.training_macd_numeric_columns_for_method(method))
-    )
+    ) - categorical_columns_for_method(method)
 
 
 def select_feature_columns(
