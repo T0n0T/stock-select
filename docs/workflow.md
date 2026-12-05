@@ -41,7 +41,11 @@ stock-select-rs review-list \
 
 SCM 的 `review-list` 第五列简写为 `开仓 | +0.123456`、`观察 | +0.228483` 或 `丢弃 | -0.300000`，原始分数保留正负号和六位小数。详细原因、门槛和试验状态保存在 `display.json` 的 `entry_assessment` 中。第六列仍为 LLM 的 ↑/→/↓，与开仓判断独立。门槛使用模型原始分数；原有按当日名次归一化的 `model_score` 不作为开仓门槛。
 
-`review-list` 默认在终端显示带中文表头的对齐表格，按中文实际显示宽度排列股票名称和行业。管道或重定向输出自动保持六列 TSV，便于脚本读取；可用 `--format table` 或 `--format tsv` 显式指定。表格的第五列表头为“开仓 / 原分”（无开仓分档时为“评分”），第六列为“LLM”。
+`review-list` 默认在终端显示带中文表头的对齐表格，按中文实际显示宽度排列股票名称和行业（`run` 写出 `display.json` 时自动补全名称/行业，命中旧缓存时也会 best-effort 查库补全）。当同目录存在 `run.json` 的市场状态摘要时，表格顶部自动显示 `市场状态`（环境分/5 档状态、情绪周期与涨跌停统计、候选数及门控汇总）和 `情绪说明`；管道或重定向输出（及 `--format tsv`）始终保持纯六列无表头 TSV，便于脚本读取。表格第五列表头按场景自动切换：
+- 绑定 `score_entry_policy`（或 `scm` 未校准）：`开仓 / 原分`（如 `开仓 | +1.283854`、`观察 | +1.526726`）；
+- 无开仓分档但有原始分：`原分 / 归一`（如 `+1.2839 (1.000)`）；
+- 老缓存仅有名次归一化分：`评分`（如 `0.700000`）。
+第六列固定为 LLM 复核符号（`↑/→/↓/-`），与开仓判断独立。
 
 策略随候选模型的 `model_metadata.json` 保存并绑定模型文件。旧 SCM 模型或旧缓存没有校准门槛且缺少原分时显示 `观察 | 缺失`，有原分时显示原分。历史日期不晚于校准结束日、盘中模式或模型不匹配时也只观察，具体原因保存在 `entry_assessment.reason`。更新二进制即可看到简写格式，无需重补因子或重跑排序；实际启用新候选门槛仍需发布对应模型并重新运行排序。研究候选的试验标记保存在 JSON 中。
 
@@ -281,9 +285,10 @@ uv run --locked --extra backtest stock-select-ml backtest run \
 ```text
 --top-n N                 每次信号选取的排名数量，默认 3
 --holding-days N          持有交易日数量，默认 3
+--max-positions N         规则退出固定等权槽位上限（如 6 或 9），满槽不开新仓、避免蚂蚁仓；默认不限
 --entry-policy FILE       独立开仓许可/每日权益预算 JSON，默认每天允许开仓
 --daily-context FILE      信号日环境 CSV（date/env 列），可直接读取 rank_dataset.csv
---capital-allocation F   用于计算批次预算的权益比例，默认 0.99
+--capital-allocation F   用于计算批次预算的权益比例，默认 0.99（规则退出实盘回测建议 0.80 留足高开缓冲）
 --initial-cash F          初始资金，默认 1000000
 --commission-rate F       佣金费率，默认 0.0003
 --stamp-tax-rate F        卖出印花税率，默认 0.0005
@@ -322,12 +327,46 @@ uv run --locked --extra backtest stock-select-ml backtest run \
 ```bash
 uv run --extra backtest stock-select-ml backtest run \
   --signals <已保存的样本外排名.csv> --market-data <日线.parquet> \
-  --exit-policy <退出规则.json> --backtest-end-date 2026-11-19 \
-  --top-n 3 --holding-days 3 --capital-allocation 0.9 \
+  --exit-policy <退出规则.json> --backtest-end-date 2026-11-30 \
+  --top-n 3 --holding-days 3 --max-positions 6 --capital-allocation 0.80 \
   --output <回测报告.json>
 ```
 
-规则模式下 `holding_days=3` 只保留默认每日预算分母的作用，默认新批次目标为权益的 30%，实际投入还受现金约束；需要自定义每日金额时用独立 `EntryPolicy` 覆盖。退出为当日收盘近似成交，要求 T+1，停牌日不下退出单；T+3 停牌时在首个复牌收盘补检。行情须包含信号日之前至少 25 根同基准日线作为 MA25 历史，并覆盖最后信号的次日开盘。`--backtest-end-date` 是最后估值日，省略时使用行情末日；规则尚未触发的持仓保留市值。报告新增 `exit_events`（逐批日期、价格及所有触发原因）和 `open_batches`（尚未退出的批次）。
+规则模式下：
+- 未设 `--max-positions` 时，按现行现金滚动模式运行（`holding_days=3` 作为每日预算分母，受剩余现金封顶，连续强趋势时可能出现多批次重叠与尾部蚂蚁仓）；
+- 设置 `--max-positions N`（如 `6` 或 `9`）时，启用固定等权槽位制：每个槽位目标预算为 `总权益 × capital_allocation / N`，每日最多按 Top 排名顺延填补空槽，满仓时不开新仓且不产生碎仓。
+
+## 场景八：新版短窗滚动重训与市场状态查询（推荐主轨）
+
+```bash
+# 1. 查询历史/当日市场环境分与情绪周期
+stock-select-rs market-regime --start-date 2026-12-01 --end-date 2026-12-03
+
+# 2. 流式低内存补齐历史候选与因子（--recompute 触发流式路径，15GiB 机器建议 --workers 2）
+uv run stock-select-ml backfill candidates \
+  --method pbm --start-date 2024-01-01 --end-date 2026-11-30 \
+  --recompute --export-factors --workers 2
+
+# 3. 构建含 18 列市场状态上下文的样本集
+uv run stock-select-ml dataset build \
+  --method pbm --source candidates --include-market-regime \
+  --start-date 2024-01-01 --end-date 2026-11-30
+
+# 4. 短窗滚动重训（Ridge + day_zscore + ortho_icir + RegimeSim）并导出生产模型
+uv run stock-select-ml train rolling \
+  --method pbm --dataset <aligned_dataset.csv> \
+  --output-dir <model_out_dir> \
+  --adapter ridge --alpha 10.0 --preprocess day_zscore \
+  --selector ortho_icir --max-features 24 --max-corr 0.75 \
+  --target-transform day_demean_winsor --weighter regime_similarity \
+  --half-life-days 40 --similarity-scale 1.5 \
+  --train-window-dates 60 --step-dates 20 --purge-gap 4
+
+# 5. 双端数值一致性校验与发布预演
+uv run stock-select-ml model native-parity --allow-non-native \
+  --dataset <aligned_dataset.csv> --sample-size 120 <model_out_dir>
+uv run stock-select-ml model dry-run-promote --method pbm --require-report <model_out_dir>
+```
 
 ## 环境评分
 

@@ -2,26 +2,22 @@
 
 ## 总览
 
-当前生产主路径是 LightGBM 排序：模型输出候选股顺序，`model_rank` 和 `model_score` 决定最终展示顺序。LLM/人工复盘只做 annotation（风险标记、备注），不改 rank。
+当前生产推理统一由 Rust 执行，支持 **`linear_json`（短窗滚动线性排序 `Ridge` / `ICIR`，推荐主轨）** 与 **`lightgbm_text`（LightGBM 排序）** 两种模型格式：模型输出候选股顺序，`model_rank` 和 `model_score`（或结合 `score_entry_policy` 的 `开仓 / 原分`）决定最终展示顺序；LLM/人工复盘只做 annotation（风险标记、备注），不改 rank。
 
-训练、导出、发布和回滚统一通过 `stock-select-ml` Python CLI 按 `--method` 维护产物，仅支持 `b2`、`scm`、`pbm`。三种方法分别构建数据集、训练和发布，模型目录互相独立；生产 `run/review` 由 Rust 执行推理。
+训练、导出、双端一致性校验、发布和回滚统一通过 `stock-select-ml` Python CLI 按 `--method` 维护产物，仅支持 `b2`、`scm`、`pbm`。三种方法分别构建数据集、训练和发布，模型目录互相独立；方法论原则与 3 年实验基准见 [模型训练方法论与实验基准手册](modeling-playbook-and-benchmarks.md)。
 
-截至 2026-11-24，SCM 的 EOD 模型已发布，版本 `20261123T114344Z`，训练窗为 2023-02-01 至 2026-09-23，评分窗为 2026-10-08 至 2026-10-21，使用 `rank_label_exit` 和 14 折滚动验证。该模型有 2,523 个特征。绑定其模型 SHA256 的开仓策略阈值为原分 `-0.17610267956906622`、Top3，校准结束日为 2026-11-20；策略状态仍是 `research`，只对校准结束日之后的 EOD 运行适用。SCM 盘中模型尚未发布。当前状态应以 `stock-select-ml model status --method scm` 和模型 metadata 为准。
+截至 2026-12-06：
+- 线上 `main` 分支的 SCM EOD 基准模型为 `20261123T114344Z`（旧 LightGBM 轨）；
+- 当前开发分支已验证新版短窗滚动流水线（`stock-select-ml train rolling`，因子库 `rust-factor-library-v13`）：PBM 推荐候选 `P2_Ridge_zscore_W60_RegimeSim` 绑定 `G7_LaunchClimaxOnly` 门控与固定 6 槽位（3 年 OOF `+67.44%`、回撤 `19.14%`、Sharpe `1.107`）；SCM 推荐 `C1_Ridge_zscore_W60_HL40 + G3b_MinScore65`（3 年 OOF `+82.46%`、回撤 `18.71%`、Sharpe `1.20`）。当前激活状态始终以 `stock-select-ml model status --method <method>` 和模型 `model_metadata.json` 为准。
 
 ```mermaid
 flowchart LR
-    BC["stock-select-ml backfill candidates<br/>补齐历史候选"] --> BD["stock-select-ml dataset build<br/>构建样本集 + label"]
-    BD --> TR["stock-select-ml train lgbm-rank<br/>LightGBM 训练 + 评估"]
-    BD -. "按需启用" .-> RF["随机森林因子诊断"]
-
-    BC -.-> C["candidates/"]
-    BD -.-> D["diagnostics/ml/&lt;method&gt;/"]
-    RF -.-> M["diagnostics/ml/&lt;method&gt;/model/"]
-    TR -.-> M
-
-    M --> EXP["stock-select-ml score export-lgbm"]
-    EXP --> PROM["stock-select-ml model promote"]
-    PROM --> R["runtime/models/&lt;method&gt;/<br/>model.txt + model_metadata.json"]
+    BC["stock-select-ml backfill candidates<br/>补齐历史候选/因子 (--recompute 流式)"] --> BD["stock-select-ml dataset build<br/>构建样本集 + 市场状态上下文"]
+    BD --> TR["stock-select-ml train rolling<br/>短窗滚动重训 (Ridge / ICIR / LGBM)"]
+    TR --> M["diagnostics/ml/&lt;method&gt;/<br/>weights.json 或 model.txt + model_metadata.json"]
+    M --> PAR["stock-select-ml model native-parity<br/>Rust ↔ Python 数值一致性校验"]
+    PAR --> PROM["stock-select-ml model promote<br/>归档发布 + 校验 rolling_report.json"]
+    PROM --> R["runtime/models/&lt;method&gt;/"]
 ```
 
 ## 训练流程
@@ -427,26 +423,23 @@ pub struct BuiltFeatureVector {
 }
 ```
 
-### 模型加载
+### 模型加载与批量预处理
 
-```rust
-pub struct LightGbmRuntimeModel {
-    booster: lightgbm3::Booster,
-}
-```
+Rust 推理通过 `ModelRegistry` 按 `model_metadata.json` 中的 `model_format` 和 `preprocess` 自动分发：
 
-- 从 `model.txt` 文件加载 LightGBM booster
-- 推理时调用 `predict(&[f64])` 返回原始预测分
-- 强制单线程推理（`num_threads=1`）
+- **批量横截面预处理（`BatchPreprocessor`）**：支持 `none`、`day_zscore`（按日 `ddof=0` 标准化并截断至 `[-3, +3]`，缺失/零方差填 `0`）和 `day_rank`（按日百分位秩映射到 `[-1, +1]`），与 Python `ml/training/preprocessing.py` 逐位一致。
+- **`linear_json`（`LinearRankModel`）**：读取 `weights.json`（`intercept` + `feature_names` + `weights`），零外部依赖线性点积打分。
+- **`lightgbm_text`（`LightGbmRuntimeModel`）**：从 `model.txt` 加载 LightGBM booster，强制单线程推理（`num_threads=1`）。
 
-### 打分排序
+### 打分排序与开仓门控
 
 ```rust
 fn rank_candidates(...) -> Vec<RankedCandidate> {
-    // 1. 为每个候选计算特征向量
+    // 1. 为每个候选构建特征向量，并按 preprocess 执行批量横截面预处理
     // 2. 模型 predict 得到 raw_model_score
-    // 3. 按原分排序，生成当日名次归一化 model_score（B2 另有专属修正）
-    // 4. 分配 model_rank（从 1 开始）
+    // 3. 按原分排序，生成当日名次归一化 model_score 与 model_rank（从 1 开始）
+    // 4. 若 model_metadata.json 绑定了 score_entry_policy，则结合当日
+    //    market_env_score、sentiment_cycle 和候选广度输出 entry_assessment（开仓/观察/丢弃）
 }
 ```
 
@@ -458,7 +451,8 @@ fn rank_candidates(...) -> Vec<RankedCandidate> {
 |------|------|
 | `status --method <method>` | 查看当前激活模型 |
 | `archives --method <method>` | 列出当前 method 的归档版本 |
-| `dry-run-promote <dir> --method <method>` | 预览发布 |
+| `native-parity <dir> --dataset <csv> --allow-non-native` | 校验 Rust 与 Python 打分数值一致性并写出 `native_parity_report.json` |
+| `dry-run-promote <dir> --method <method>` | 预览发布（兼容 `rolling_report.json` 与 `lgbm_rank_report*.json`） |
 | `promote <dir> --method <method>` | 正式发布 |
 | `rollback <version> --method <method>` | 回滚到指定版本 |
 
@@ -502,30 +496,6 @@ pub enum FactorValue {
 }
 ```
 
-## 评分规则
+## B2 语义派生因子说明（历史规则评分清理后）
 
-b2 评分系统（`src/reviewers/b2_scoring.rs`）在模型排序之外提供规则化评分，用于 PASS/WATCH/FAIL 判定：
-
-| 评分维度 | 函数 | 范围 | 说明 |
-|----------|------|------|------|
-| trend_structure | `score_b2_trend_structure()` | 1-5 | 趋势结构（多周期均线排列、顶背离） |
-| price_position | `score_b2_price_position()` | 1-5 | 价格在 120 日箱体中的位置 |
-| volume_behavior | `score_b2_volume_behavior()` | 1-5 | 量价配合（放量突破、缩量调整） |
-| previous_abnormal_move | `score_b2_previous_abnormal_move()` | 1-5 | 前 90 日异常放量后的回调深度 |
-| macd_phase | (环境传入) | 1-5 | MACD 相位（金叉、强多头、顶背离等） |
-
-`infer_b2_verdict()` 综合上述评分判断：
-
-| verdict | 含义 |
-|---------|------|
-| PASS | 强信号，综合评分和结构满足买入条件 |
-| WATCH | 中等信号，可关注（细分为 A/B/C 三级） |
-| FAIL | 不满足条件 |
-
-WATCH 分级（`infer_b2_watch_tier()`）：
-
-| 级别 | 条件 |
-|------|------|
-| WATCH-A | 弹性观察 + score ≥ 65 |
-| WATCH-B | score ≥ 50 |
-| WATCH-C | 其他 |
+旧版 B2 评审体系的 `PASS/WATCH/FAIL`、`WATCH-A/B/C` 判定及死计算 `score_b2_volume_behavior` 已在阶段一清理中移除。当前 `src/factors/b2_scoring.rs` 仅保留 `src/factors/semantic.rs` 推导训练特征 `signal_type` 与 `macd_phase`（底部修复微调）所需的 3 个中间维度（`score_b2_trend_structure` / `score_b2_price_position` / `score_b2_previous_abnormal_move`）；这些原始 1–5 规则分本身被 `REVIEW_ONLY_FACTOR_KEYS` 过滤，不直接入模。是否彻底移除 `b2_scoring.rs` 留待下次 B2 重训消融评估。
