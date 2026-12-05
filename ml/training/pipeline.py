@@ -12,6 +12,7 @@ from typing import Any, Sequence
 import numpy as np
 
 from ml.backtest.signal_bundle import SignalBundle, SignalRow
+from ml.dataset.schema import is_index_context_factor_column
 from ml.methods import SUPPORTED_METHODS
 from ml.training.artifacts import build_model_metadata, write_adapter_artifacts
 from ml.training.base import _correlation
@@ -565,6 +566,17 @@ class RollingTrainingPipeline:
         return write_adapter_artifacts(fitted.adapter, metadata, output_dir)
 
 
+def filter_cross_sectional_numeric_columns(
+    numeric_columns: Sequence[str],
+    *,
+    preprocess: str,
+) -> list[str]:
+    """在横截面预处理（day_rank/day_zscore）下剔除同日零方差的指数上下文列以提速并避免无效候选。"""
+    if preprocess == "none":
+        return list(numeric_columns)
+    return [col for col in numeric_columns if not is_index_context_factor_column(col)]
+
+
 def add_parser(subparsers: argparse._SubParsersAction) -> argparse.ArgumentParser:
     parser = subparsers.add_parser(
         "rolling",
@@ -624,6 +636,10 @@ def main_from_args(args: argparse.Namespace) -> int:
             list(rows[0].keys()),
             feature_set="raw_numeric",
             method=args.method,
+        )
+        numeric_columns = filter_cross_sectional_numeric_columns(
+            numeric_columns,
+            preprocess=args.preprocess,
         )
 
     adapter_params: dict[str, Any] = {}

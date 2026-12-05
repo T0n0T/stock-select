@@ -628,6 +628,24 @@ class RollingTrainingPipelineTest(unittest.TestCase):
         )
         self.assertEqual(factor_rows[0]["method"], "pbm")
 
+    def test_train_rolling_auto_skips_zero_variance_index_context_columns_for_cross_sectional_preprocess(self):
+        from ml.training.pipeline import filter_cross_sectional_numeric_columns
+
+        cols = [
+            "close_to_ktn_upper_qfq_pct",
+            "market_index_000300_sh_idx_pct_chg",
+            "sw_l2_main_pct_change",
+            "market_index_399303_sz_idx_close",
+        ]
+        # Under day_zscore / day_rank, market_index_* columns have zero same-day cross-sectional variance
+        filtered_z = filter_cross_sectional_numeric_columns(cols, preprocess="day_zscore")
+        self.assertEqual(filtered_z, ["close_to_ktn_upper_qfq_pct", "sw_l2_main_pct_change"])
+        filtered_r = filter_cross_sectional_numeric_columns(cols, preprocess="day_rank")
+        self.assertEqual(filtered_r, ["close_to_ktn_upper_qfq_pct", "sw_l2_main_pct_change"])
+        # Under preprocess="none", keep all columns unchanged
+        kept = filter_cross_sectional_numeric_columns(cols, preprocess="none")
+        self.assertEqual(kept, cols)
+
 
 if __name__ == "__main__":
     unittest.main()
