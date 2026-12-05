@@ -24,7 +24,7 @@ from ml.training.features import (
     NON_FEATURE_COLUMNS,
     select_feature_columns,
 )
-from ml.training.labels import as_float
+from ml.training.target_utils import as_float
 from ml.training.matrices import build_feature_matrix_with_mask, category_levels, safe_feature_names
 from ml.training.models.registry import create_model_adapter
 from ml.training.preprocessing import (

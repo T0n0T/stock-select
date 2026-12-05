@@ -17,7 +17,7 @@ from typing import Any, Sequence
 from ml.core.paths import PROJECT_ROOT
 from ml.training.evaluation import average_metric_dicts, evaluate_model, partition_diagnostics
 from ml.training.features import load_feature_manifest_with_levels
-from ml.training.labels import as_float, label_purge_gap, rows_for_dates
+from ml.training.target_utils import as_float, label_purge_gap, rows_for_dates
 from ml.training.train_lgbm_rank import read_dataset, rolling_walk_forward_splits, train_model
 from ml.training.trial_params import trial_config_from_report
 

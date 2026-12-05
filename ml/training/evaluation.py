@@ -4,7 +4,7 @@ import math
 from collections import defaultdict
 from typing import Any, Sequence
 
-from .labels import as_float, pct
+from .target_utils import as_float, pct
 
 SELECTION_SUCCESS_RETURN_COLUMN = "ret_t1_open_to_t3_close"
 SELECTION_BENCHMARK_RETURN_COLUMN = "benchmark_csi300_ret_t1_open_to_t3_close"

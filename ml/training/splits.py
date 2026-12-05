@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import math
 from typing import Any, Collection, Sequence
 
-from .labels import as_float
+from .target_utils import as_float
 
 
 @dataclass(frozen=True)

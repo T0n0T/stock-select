@@ -7,7 +7,7 @@ from typing import Any, Sequence
 
 from ml.dataset import schema as rank_dataset_schema
 
-from .labels import as_float
+from .target_utils import as_float
 
 
 DEFAULT_METHOD = "b2"

@@ -5,7 +5,7 @@ from collections import defaultdict
 from typing import Any, Sequence
 
 from ml.policy.rule_exit import ExitMarket
-from .labels import as_float
+from .target_utils import as_float
 
 
 def exit_quartile_labels(values: dict[str, float]) -> dict[str, int]:

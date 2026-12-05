@@ -13,7 +13,7 @@ from typing import Any, Sequence
 from ml.policy.signal_bundle import SignalBundle, SignalRow
 from ml.backtest.akquant_gateway import BacktestConfig, load_market_data, run_akquant_backtest
 from ml.backtest.report import write_report
-from ml.training.labels import as_float, rows_for_dates
+from ml.training.target_utils import as_float, rows_for_dates
 from ml.training import train_lgbm_rank
 from ml.training.lgbm_ranker import train_model_result
 from ml.training.evaluation import average_metric_dicts, evaluate_model, partition_diagnostics

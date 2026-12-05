@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from .evaluation import assign_scores, evaluate_model
-from .labels import as_float, labels
+from .target_utils import as_float, labels
 from .matrices import build_feature_matrix, category_levels
 
 

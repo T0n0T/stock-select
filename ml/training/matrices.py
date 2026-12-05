@@ -5,7 +5,7 @@ from collections import Counter, defaultdict
 from typing import Any, Sequence
 
 from .features import CATEGORICAL_ENCODINGS, DEFAULT_CATEGORICAL_ENCODING
-from .labels import as_float
+from .target_utils import as_float
 
 
 def category_levels(

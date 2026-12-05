@@ -24,7 +24,7 @@ from ml.training.features import (
     load_feature_manifest_encoding,
     load_feature_manifest_with_levels,
 )
-from ml.training.labels import as_float, label_purge_gap, rows_for_dates
+from ml.training.target_utils import as_float, label_purge_gap, rows_for_dates
 from ml.training.lgbm_ranker import train_model_result
 from ml.training.train_lgbm_rank import read_dataset, rolling_walk_forward_splits
 from ml.training.trial_params import lightgbm_ranking_params_with_defaults, trial_config_from_report

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-from ml.training.labels import as_float
+from ml.training.target_utils import as_float
 
 
 def score_trial_report(report: dict[str, Any], *, primary_top_k: int = 3) -> float:

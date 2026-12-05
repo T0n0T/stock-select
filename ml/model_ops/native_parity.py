@@ -12,7 +12,7 @@ from typing import Any, Sequence
 
 from ml.model_ops.promote import file_hash, read_json, resolve_model_file
 from ml.training.base import DEFAULT_MODEL_FORMAT, DEFAULT_MODEL_PREPROCESS
-from ml.training.labels import as_float
+from ml.training.target_utils import as_float
 from ml.training.matrices import build_feature_matrix_from_metadata_with_mask
 from ml.training.models.registry import load_model_adapter
 from ml.training.preprocessing import make_feature_preprocessor
