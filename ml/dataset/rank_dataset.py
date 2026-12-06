@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import re
 from datetime import date, timedelta
@@ -89,7 +90,9 @@ from ml.dataset.labels import (
     LABEL_SCHEMES,
     ForwardLabelBuilder,
     add_day_relative_labels,
+    align_exit_labels,
     as_float,
+    build_exit_market,
     compute_forward_labels,
     compute_t1_open_to_t3_close_return,
     median,
@@ -97,6 +100,7 @@ from ml.dataset.labels import (
     quartile_labels,
     round4,
 )
+from ml.policy.rule_exit import ExitPolicyConfig, load_exit_policy
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -233,6 +237,13 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--label-scheme", choices=LABEL_SCHEMES, default=LABEL_SCHEME_LEGACY)
     parser.add_argument("--min-history-days", type=int, default=120)
     parser.add_argument("--forward-days", type=int, default=15)
+    parser.add_argument("--include-exit-labels", action="store_true")
+    parser.add_argument("--exit-policy", type=Path, default=None)
+    parser.add_argument("--exit-lookahead-days", type=int, default=120)
+    parser.add_argument("--commission-rate", type=float, default=0.0003)
+    parser.add_argument("--stamp-tax-rate", type=float, default=0.0005)
+    parser.add_argument("--transfer-fee-rate", type=float, default=0.00001)
+    parser.add_argument("--export-market-parquet", type=Path, default=None)
     parser.add_argument(
         "--external-feature-csv",
         type=Path,
@@ -256,7 +267,44 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Build rank dataset for offline review ranking.")
     add_arguments(parser)
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    args.include_exit_labels = bool(args.include_exit_labels or args.exit_policy is not None)
+    return args
+
+
+def export_market_parquet(
+    price_rows_by_symbol: dict[str, list[dict[str, Any]]],
+    path: Path,
+) -> Path:
+    """Write fetched qfq daily bars in the format consumed by the backtest CLI."""
+    import pandas as pd
+
+    records: list[dict[str, Any]] = []
+    for symbol, rows in price_rows_by_symbol.items():
+        for raw in rows:
+            values = {
+                "symbol": str(symbol),
+                "datetime": raw.get("trade_date"),
+                "open": as_float(raw.get("open")),
+                "high": as_float(raw.get("high")),
+                "low": as_float(raw.get("low")),
+                "close": as_float(raw.get("close")),
+                "volume": as_float(raw.get("vol", raw.get("volume"))),
+            }
+            if not values["datetime"] or any(
+                values[column] is None or not math.isfinite(values[column])
+                for column in ("open", "high", "low", "close", "volume")
+            ):
+                continue
+            parsed = pd.to_datetime(values["datetime"], errors="coerce")
+            if pd.isna(parsed):
+                continue
+            values["datetime"] = parsed
+            records.append(values)
+    output = pd.DataFrame(records, columns=["symbol", "datetime", "open", "high", "low", "close", "volume"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    output.to_parquet(path, index=False)
+    return path
 
 
 def main_from_args(args: argparse.Namespace) -> int:
@@ -267,6 +315,11 @@ def main_from_args(args: argparse.Namespace) -> int:
     duckdb_path = resolve_duckdb_path(args.duckdb_path)
     intraday = bool(getattr(args, "intraday", False))
     label_scheme = getattr(args, "label_scheme", LABEL_SCHEME_LEGACY)
+    exit_policy_path = getattr(args, "exit_policy", None)
+    include_exit_labels = bool(getattr(args, "include_exit_labels", False) or exit_policy_path is not None)
+    exit_policy = load_exit_policy(exit_policy_path) if exit_policy_path is not None else (
+        ExitPolicyConfig() if include_exit_labels else None
+    )
     db_data_gaps: dict[str, Any] = {}
     if args.source == "select":
         training_input_rows, warnings = load_selection_rows(
@@ -294,10 +347,16 @@ def main_from_args(args: argparse.Namespace) -> int:
     )
     training_input_rows, identity_audit = canonicalize_security_rows(training_input_rows, aliases)
     symbols = sorted({str(row.get("code")) for row in training_input_rows if row.get("code")})
-    query_start = (date.fromisoformat(args.start_date) - timedelta(days=args.min_history_days)).isoformat()
-    query_end = (date.fromisoformat(args.end_date) + timedelta(days=args.forward_days)).isoformat()
+    history_days = max(args.min_history_days, 120) if include_exit_labels else args.min_history_days
+    forward_days = max(args.forward_days, getattr(args, "exit_lookahead_days", 120)) if include_exit_labels else args.forward_days
+    query_start = (date.fromisoformat(args.start_date) - timedelta(days=history_days)).isoformat()
+    query_end = (date.fromisoformat(args.end_date) + timedelta(days=forward_days)).isoformat()
     prices = fetch_price_rows(duckdb_path, symbols, query_start, query_end)
     benchmark_prices = fetch_benchmark_price_rows(duckdb_path, query_start, query_end)
+    exported_market_parquet = None
+    export_path = getattr(args, "export_market_parquet", None)
+    if export_path is not None:
+        exported_market_parquet = export_market_parquet(prices, export_path)
     external_features, external_warnings = load_external_feature_rows(args.external_feature_csv, method=args.method)
     warnings.extend(external_warnings)
     market_regime_by_date: dict[str, dict[str, Any]] | None = None
@@ -326,6 +385,15 @@ def main_from_args(args: argparse.Namespace) -> int:
         label_scheme=label_scheme,
         market_regime_by_date=market_regime_by_date,
     )
+    if include_exit_labels:
+        exit_market = build_exit_market(prices, exit_policy)
+        rows, _ = align_exit_labels(
+            rows,
+            exit_market,
+            commission_rate=getattr(args, "commission_rate", 0.0003),
+            stamp_tax_rate=getattr(args, "stamp_tax_rate", 0.0005),
+            transfer_fee_rate=getattr(args, "transfer_fee_rate", 0.00001),
+        )
     write_dataset(
         rows,
         output_dir,
@@ -338,6 +406,8 @@ def main_from_args(args: argparse.Namespace) -> int:
         db_data_gaps=db_data_gaps,
         security_identity_audit=identity_audit,
         label_scheme=label_scheme,
+        exit_policy=exit_policy,
+        exported_market_parquet=exported_market_parquet,
     )
     print(f"wrote {len(rows)} rows to {output_dir / 'rank_dataset.csv'}")
     return 0

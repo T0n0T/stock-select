@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import json
+from dataclasses import asdict, is_dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Sequence
@@ -193,6 +194,8 @@ class RankDatasetBuilder:
         source: str,
         db_data_gaps: dict[str, Any] | None = None,
         label_scheme: str = LABEL_SCHEME_LEGACY,
+        exit_policy: Any | None = None,
+        exported_market_parquet: Path | None = None,
     ) -> dict[str, Any]:
         _validate_label_scheme(label_scheme)
         env_counts = {env: 0 for env in ["weak", "neutral", "strong", "unknown"]}
@@ -213,7 +216,7 @@ class RankDatasetBuilder:
                 "rank_label_10d",
             ]
         }
-        return {
+        summary = {
             "method": method,
             "source": source,
             "label_scheme": label_scheme,
@@ -232,6 +235,20 @@ class RankDatasetBuilder:
             "warnings": list(warnings),
             "db_data_gaps": db_data_gaps or {},
         }
+        status_counts: dict[str, int] = {}
+        for row in rows:
+            status = format_csv_value(row.get("exit_label_status"))
+            if status:
+                status_counts[status] = status_counts.get(status, 0) + 1
+        if status_counts or exit_policy is not None:
+            summary["exit_label_status_counts"] = status_counts
+        if exit_policy is not None:
+            summary["exit_policy"] = (
+                asdict(exit_policy) if is_dataclass(exit_policy) else dict(exit_policy)
+            )
+        if exported_market_parquet is not None:
+            summary["exported_market_parquet"] = str(exported_market_parquet)
+        return summary
 
     def write_dataset(
         self,
@@ -247,6 +264,8 @@ class RankDatasetBuilder:
         db_data_gaps: dict[str, Any] | None = None,
         security_identity_audit: dict[str, Any] | None = None,
         label_scheme: str = LABEL_SCHEME_LEGACY,
+        exit_policy: Any | None = None,
+        exported_market_parquet: Path | None = None,
     ) -> None:
         summary = self.dataset_summary(
             rows,
@@ -258,6 +277,8 @@ class RankDatasetBuilder:
             source=source,
             db_data_gaps=db_data_gaps,
             label_scheme=label_scheme,
+            exit_policy=exit_policy,
+            exported_market_parquet=exported_market_parquet,
         )
         summary["security_identity"] = security_identity_audit or {}
         dataset_columns = dataset_columns_for_rows(rows, method=method)

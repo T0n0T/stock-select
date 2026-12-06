@@ -36,6 +36,7 @@ from ml.dataset.rank_dataset import (
 )
 from ml.dataset import schema as rank_dataset_schema
 from ml.dataset import rank_dataset
+from ml.policy.rule_exit import ExitPolicyConfig
 
 TEST_FACTOR_ARTIFACT_VERSION = 2
 TEST_FACTOR_LIBRARY_VERSION = "rust-factor-library-v13"
@@ -1604,6 +1605,103 @@ class RankDatasetTest(unittest.TestCase):
         self.assertEqual(by_code["000001.SZ"]["rank_label_3d"], 3)
         self.assertEqual(by_code["000002.SZ"]["rank_label_3d"], 1)
         self.assertEqual(by_code["000003.SZ"]["rank_label_3d"], 0)
+
+    def test_parse_args_supports_exit_label_options_and_policy_implies_labels(self):
+        args = parse_args([
+            "--start-date", "2026-05-25",
+            "--end-date", "2026-05-25",
+            "--include-exit-labels",
+            "--exit-policy", "policy.json",
+            "--exit-lookahead-days", "180",
+            "--commission-rate", "0.001",
+            "--stamp-tax-rate", "0.002",
+            "--transfer-fee-rate", "0.00002",
+            "--export-market-parquet", "market.parquet",
+        ])
+
+        self.assertTrue(args.include_exit_labels)
+        self.assertEqual(args.exit_policy, Path("policy.json"))
+        self.assertEqual(args.exit_lookahead_days, 180)
+        self.assertEqual(args.commission_rate, 0.001)
+        self.assertEqual(args.stamp_tax_rate, 0.002)
+        self.assertEqual(args.transfer_fee_rate, 0.00002)
+        self.assertEqual(args.export_market_parquet, Path("market.parquet"))
+
+    def test_exit_columns_are_dataset_labels_and_never_features(self):
+        exit_columns = {
+            "exit_label_status", "exit_return", "exit_net_return", "rank_label_exit",
+            "exit_date", "exit_reason", "exit_entry_date", "exit_holding_sessions",
+        }
+        self.assertTrue(exit_columns <= set(rank_dataset_schema.LABEL_COLUMNS))
+        self.assertTrue(exit_columns <= rank_dataset_schema.NON_FEATURE_COLUMNS)
+
+        from ml.training.features import select_feature_columns
+
+        numeric, categorical = select_feature_columns(
+            list(rank_dataset_schema.dataset_columns_for_method("b2")),
+            method="b2",
+        )
+        self.assertTrue(exit_columns.isdisjoint(numeric + categorical))
+
+    def test_align_exit_labels_matches_policy_net_return_and_tied_quartiles(self):
+        from ml.dataset.labels import align_exit_labels
+
+        class StubMarket:
+            def outcome(self, code, signal_date):
+                return {
+                    "status": "closed",
+                    "entry_date": "2026-05-26",
+                    "entry_price": 10.0,
+                    "exit_date": "2026-05-29",
+                    "exit_price": 11.0 if code == "A" else 12.0,
+                    "exit_reason": "below_ma25",
+                    "holding_sessions": 4,
+                    "return_pct": 10.0 if code == "A" else 20.0,
+                }
+
+        rows, ends = align_exit_labels(
+            [
+                {"date": "2026-05-25", "code": "A"},
+                {"date": "2026-05-25", "code": "B"},
+            ],
+            StubMarket(),
+            commission_rate=0.0003,
+            stamp_tax_rate=0.0005,
+            transfer_fee_rate=0.00001,
+        )
+        by_code = {row["code"]: row for row in rows}
+        expected_a = (11.0 * (1 - 0.0003 - 0.0005 - 0.00001) / (10.0 * (1 + 0.0003 + 0.00001)) - 1) * 100
+        self.assertAlmostEqual(by_code["A"]["exit_net_return"], expected_a)
+        self.assertEqual(by_code["A"]["rank_label_exit"], 0)
+        self.assertEqual(by_code["B"]["rank_label_exit"], 2)
+        self.assertEqual(ends[("2026-05-25", "A")], "2026-05-29")
+
+    def test_write_dataset_records_exit_summary_and_exports_qfq_market_parquet(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_dir = Path(temp_dir) / "out"
+            market_path = Path(temp_dir) / "market.parquet"
+            rows = [{
+                "date": "2026-05-25", "code": "A", "exit_label_status": "closed",
+                "exit_net_return": 1.25, "exit_return": 2.0, "rank_label_exit": 3,
+                "exit_date": "2026-05-29", "exit_reason": "below_ma25",
+                "exit_entry_date": "2026-05-26", "exit_holding_sessions": 4,
+            }]
+            write_dataset(
+                rows,
+                output_dir,
+                runtime_root=Path(temp_dir),
+                method="b2",
+                start_date="2026-05-25",
+                end_date="2026-05-25",
+                warnings=[],
+                source="candidates",
+                exit_policy=ExitPolicyConfig(),
+                exported_market_parquet=market_path,
+            )
+            summary = json.loads((output_dir / "rank_dataset_summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["exit_label_status_counts"], {"closed": 1})
+            self.assertEqual(summary["exit_policy"]["timeout_days"], 3)
+            self.assertEqual(summary["exported_market_parquet"], str(market_path))
 
 
 if __name__ == "__main__":

@@ -4,10 +4,22 @@ import math
 from collections import defaultdict
 from typing import Any, Sequence
 
+from ml.policy.rule_exit import ExitMarket, ExitPolicyConfig
+
 
 LABEL_SCHEME_LEGACY = "legacy_35_65_95"
 LABEL_SCHEME_EQUAL_QUARTILE = "equal_quartile_v1"
 LABEL_SCHEMES = (LABEL_SCHEME_LEGACY, LABEL_SCHEME_EQUAL_QUARTILE)
+EXIT_LABEL_COLUMNS = (
+    "exit_label_status",
+    "exit_return",
+    "exit_net_return",
+    "rank_label_exit",
+    "exit_date",
+    "exit_reason",
+    "exit_entry_date",
+    "exit_holding_sessions",
+)
 
 
 def _validate_label_scheme(label_scheme: str) -> None:
@@ -45,6 +57,103 @@ def median(values: Sequence[float]) -> float | None:
     if len(ordered) % 2:
         return ordered[mid]
     return (ordered[mid - 1] + ordered[mid]) / 2.0
+
+
+def exit_quartile_labels(values: dict[str, float]) -> dict[str, int]:
+    """Assign four return buckets while keeping equal returns together."""
+    ordered = sorted(values.items(), key=lambda item: (item[1], item[0]))
+    output: dict[str, int] = {}
+    index, count = 0, len(ordered)
+    while index < count:
+        end = index + 1
+        while end < count and ordered[end][1] == ordered[index][1]:
+            end += 1
+        bucket = min(3, int(((index + end - 1) / 2) * 4 / count))
+        for code, _ in ordered[index:end]:
+            output[code] = bucket
+        index = end
+    return output
+
+
+def build_exit_market(
+    price_rows_by_symbol: dict[str, list[dict[str, Any]]],
+    config: ExitPolicyConfig | None = None,
+) -> ExitMarket:
+    """Convert qfq loader rows into the shared rule-exit market state machine."""
+    import pandas as pd
+
+    market: dict[str, Any] = {}
+    for symbol, rows in price_rows_by_symbol.items():
+        valid_rows: list[dict[str, Any]] = []
+        for raw in rows:
+            values = {
+                "datetime": raw.get("trade_date"),
+                "open": as_float(raw.get("open")),
+                "high": as_float(raw.get("high")),
+                "low": as_float(raw.get("low")),
+                "close": as_float(raw.get("close")),
+                "volume": as_float(raw.get("vol", raw.get("volume"))),
+            }
+            numeric_values = [values[column] for column in ("open", "high", "low", "close", "volume")]
+            if not values["datetime"] or any(value is None or not math.isfinite(value) for value in numeric_values):
+                continue
+            parsed = pd.to_datetime(values["datetime"], errors="coerce")
+            if pd.isna(parsed):
+                continue
+            values["datetime"] = parsed
+            valid_rows.append(values)
+        if valid_rows:
+            market[str(symbol)] = pd.DataFrame(valid_rows)
+    return ExitMarket(market, config or ExitPolicyConfig())
+
+
+def align_exit_labels(
+    rows: Sequence[dict[str, Any]],
+    market: ExitMarket,
+    *,
+    commission_rate: float = 0.0003,
+    stamp_tax_rate: float = 0.0005,
+    transfer_fee_rate: float = 0.00001,
+) -> tuple[list[dict[str, Any]], dict[tuple[str, str], str]]:
+    """Attach shared rule-exit outcomes and rebuild per-day exit return ranks."""
+    output: list[dict[str, Any]] = []
+    ends: dict[tuple[str, str], str] = {}
+    for original in rows:
+        row = dict(original)
+        for column in EXIT_LABEL_COLUMNS:
+            row[column] = ""
+        day, code = str(row["date"]), str(row["code"])
+        outcome = market.outcome(code, day)
+        row["exit_label_status"] = outcome["status"]
+        if outcome["status"] == "closed":
+            row.update(
+                exit_return=outcome["return_pct"],
+                exit_date=outcome["exit_date"],
+                exit_reason=outcome["exit_reason"],
+                exit_entry_date=outcome["entry_date"],
+                exit_holding_sessions=outcome["holding_sessions"],
+            )
+            row["exit_net_return"] = (
+                outcome["exit_price"] * (1 - commission_rate - stamp_tax_rate - transfer_fee_rate)
+                / (outcome["entry_price"] * (1 + commission_rate + transfer_fee_rate))
+                - 1
+            ) * 100
+            ends[(day, code)] = outcome["exit_date"]
+        output.append(row)
+
+    groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in output:
+        groups[str(row["date"])].append(row)
+    for group in groups.values():
+        values = {
+            str(row["code"]): value
+            for row in group
+            if (value := as_float(row.get("exit_net_return"))) is not None
+        }
+        labels = exit_quartile_labels(values)
+        for row in group:
+            row["rank_label_exit"] = labels.get(str(row["code"]), "")
+    return output, ends
 
 
 class ForwardLabelBuilder:

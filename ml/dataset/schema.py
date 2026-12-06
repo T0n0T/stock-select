@@ -12,7 +12,7 @@ from typing import Any, Sequence
 from ml.contracts.factor_manifest import load_factor_manifest
 from ml.core.methods import SUPPORTED_METHODS, validate_method
 
-from .labels import as_float
+from .labels import EXIT_LABEL_COLUMNS, as_float
 
 
 DEFAULT_METHOD = "b2"
@@ -77,7 +77,9 @@ LABEL_COLUMNS = [
     "rank_label_3d",
     "rank_label_5d",
     "rank_label_10d",
+    *EXIT_LABEL_COLUMNS,
 ]
+NON_FEATURE_COLUMNS = set(REVIEW_METADATA_COLUMNS) | set(MARKET_REGIME_CONTEXT_COLUMNS) | set(EXIT_LABEL_COLUMNS)
 # Mutable per-method overrides shared by the dataset, loader, and training
 # feature selection so callers can patch a method's registered raw factors.
 METHOD_RAW_FACTOR_COLUMNS = {
