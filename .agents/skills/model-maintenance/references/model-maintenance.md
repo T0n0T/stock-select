@@ -1,4 +1,40 @@
-# LightGBM Model Maintenance Reference
+# Model Maintenance Reference
+
+> 本 reference 中的 LightGBM 命令属于兼容/旧版 LightGBM 对照轨道（非默认）。默认工作流为短窗滚动线性排序，使用 `train rolling`、`linear_json` 的 `weights.json`、`day_zscore`/`day_rank`、`exit_net_return`、绑定 `score_entry_policy`、固定槽位和 Python/Rust parity。不要对 `linear_json` 模型运行 `score export-lgbm`。
+
+## 默认短窗滚动线性主轨
+
+先读 `docs/modeling-playbook-and-benchmarks.md` 的 v13 基准与七条防退化铁律。常规滚动配置为 60 个训练候选日、20 日步长和 4 日 purge，使用 `ortho_icir` 至多 24 个特征、`day_demean_winsor` 目标变换和 40 日半衰期样本权重。目标必须为 `exit_net_return`，状态上下文用于样本加权和开仓门控，不直接作为线性横截面特征。
+
+- PBM 默认基准为 `P2 + G7 + Slot6`，即 Ridge、`blocked_sentiment_phases=diffuse,ebb`、`--max-positions 6`。
+- SCM 默认基准为 `S1 + G3b + Slot9`，即 Ridge、`min_market_score=65`、`--max-positions 9`。
+- 固定槽位避免无上限现金滚动形成蚂蚁仓。新模型和门控必须保留校准截止日之后的独立前推期，只验不调。
+- 小样本优先强正则线性模型；逐日横截面标准化并过滤日内恒定指数列；训练目标与真实退出规则一致；极端 `ebb` 空仓；parity 通过后再 dry-run promote。不得把旧长窗 LightGBM 或现金滚动当作默认流程。
+
+构建市场状态与规则退出标签：
+
+```bash
+uv run stock-select-ml dataset build --method "$METHOD" --runtime-root "$STOCK_SELECT_RUNTIME_ROOT" \
+  --source candidates --start-date "$TRAIN_START_DATE" --end-date "$TRAIN_END_DATE" \
+  --include-market-regime --include-exit-labels \
+  --export-market-parquet "diagnostics/ml/$METHOD/market_qfq.parquet"
+```
+
+可选 `--exit-policy <JSON>` 与 `--exit-lookahead-days 120`。训练使用 `stock-select-ml train rolling --method "$METHOD" --dataset diagnostics/ml/$METHOD/rank_dataset.csv --output-dir diagnostics/ml/$METHOD/model --adapter ridge --label-column exit_net_return --preprocess day_zscore --selector ortho_icir --max-features 24 --target-transform day_demean_winsor --weighter regime_similarity --half-life-days 40 --similarity-scale 1.5 --regime-columns market_env_score,sentiment_seal_rate,sentiment_limit_up_ratio --train-window-dates 60 --step-dates 20 --purge-gap 4`（SCM `S1` 改用 `--weighter exp_decay --half-life-days 40`）。适配器可选 `ridge|icir|huber|lgbm_shallow`，预处理可选 `day_zscore|day_rank`，权重可选 `exp_decay|regime_similarity`。
+
+绑定策略、验算并检查发布结构：
+
+```bash
+uv run stock-select-ml model bind-policy "diagnostics/ml/$METHOD/model" \
+  --method "$METHOD" --calibration-end-date "$CALIBRATION_END_DATE" \
+  --status validated --top-n 3 --blocked-sentiment-phases diffuse,ebb
+uv run stock-select-ml model parity --allow-non-native --dataset "diagnostics/ml/$METHOD/rank_dataset.csv" \
+  --binary target/release/stock-select-rs --sample-size 120 \
+  --output "diagnostics/ml/$METHOD/model/native_parity_report.json" "diagnostics/ml/$METHOD/model"
+uv run stock-select-ml model dry-run-promote --method "$METHOD" --require-report "diagnostics/ml/$METHOD/model"
+```
+
+SCM G3b 绑定时用 `--min-market-score 65` 替代情绪阶段参数。研究回测运行 `stock-select-ml backtest run`，指定 `--signals`、`--market-data`、`--daily-context`、`--exit-policy`、`--score-policy`、`--output`，并按基准固定 `--max-positions 6` 或 `9`。门控参数可直接传 `--blocked-sentiment-phases diffuse,ebb` 或 `--min-market-score 65`。
 
 ## 当前目录约定
 
@@ -8,20 +44,25 @@
 <runtime>/candidates/<date>.<method>.json
 diagnostics/ml/<method>/rank_dataset.csv
 diagnostics/ml/<method>/rank_dataset_summary.json
-diagnostics/ml/<method>/model/lgbm_rank_report*.json
-diagnostics/ml/<method>/model/lgbm_rank_report*.md
+diagnostics/ml/<method>/market_qfq.parquet           # --export-market-parquet 产出
+diagnostics/ml/<method>/model/weights.json           # 默认 linear_json 模型
+diagnostics/ml/<method>/model/model_metadata.json
+diagnostics/ml/<method>/model/rolling_report.json    # train rolling 产出
+diagnostics/ml/<method>/model/oof_signals.csv        # train rolling 产出
+diagnostics/ml/<method>/model/native_parity_report.json
+diagnostics/ml/<method>/model/model.txt              # 仅旧版 LightGBM 对照轨道
+diagnostics/ml/<method>/model/lgbm_rank_report*.json # 仅旧版 LightGBM 对照轨道
+diagnostics/ml/<method>/model/lgbm_rank_report*.md   # 仅旧版 LightGBM 对照轨道
 diagnostics/ml/<method>/model/rf_feature_diagnostics.json  # 仅用户要求 RF 诊断时
 diagnostics/ml/<method>/model/rf_feature_diagnostics.md    # 仅用户要求 RF 诊断时
-diagnostics/ml/<method>/model/model.txt
-diagnostics/ml/<method>/model/model_metadata.json
-diagnostics/ml/<method>/lgbm_scores.csv
-diagnostics/ml/<method>/lgbm_scores_summary.json
+diagnostics/ml/<method>/lgbm_scores.csv              # 仅旧版 LightGBM 对照轨道
+diagnostics/ml/<method>/lgbm_scores_summary.json     # 仅旧版 LightGBM 对照轨道
 ```
 
 发布产物：
 
 ```text
-<runtime>/models/<method>/model.txt
+<runtime>/models/<method>/weights.json               # 或旧版 model.txt
 <runtime>/models/<method>/model_metadata.json
 <runtime>/models/<method>/model_card.json
 <runtime>/models/archive/<method>/<version>/
@@ -125,7 +166,7 @@ uv run stock-select-ml dataset build \
 
 ## 训练调参与发布判断
 
-默认规则：用户要求训练、重训或调参时，若没有明确说“只跑一次”，就执行受限 Optuna 自动调参。不要做无上限搜索，不要自动发布。
+旧版 LightGBM 对照轨道规则：用户要求调参时，若没有明确说“只跑一次”，就执行受限 Optuna 搜索。不要做无上限搜索，不要自动发布。
 
 RF/随机森林诊断是 opt-in：除非用户明确要求“RF 诊断/随机森林诊断/RF 因子选择/RF 阈值门禁”，训练和调参命令必须传 `--skip-rf-diagnostics`。不要因为 `stock-select-ml train lgbm-rank` 的 CLI 默认会跑 RF 就保留它。RF 诊断只用于额外解释或门禁，不进入生产推理，也不替代 promote dry-run。
 

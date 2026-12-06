@@ -19,7 +19,7 @@ git status --short --branch
 
 不要打印凭据值。缺少 runtime 时优先使用 `.env` 的 `STOCK_SELECT_RUNTIME_ROOT`；仍缺省时 CLI 默认 `~/.agents/skills/stock-select/runtime`。
 
-`DUCKDB_PATH` 可设为本地 DuckDB 文件路径或 `quack://host:port`。prepared 中间缓存使用 Parquet（schema 21）；旧二进制缓存不会加载。screen 方法为 `b2`、`scm`、`pbm`。
+`DUCKDB_PATH` 可设为本地 DuckDB 文件路径或 `quack://host:port`。prepared 中间缓存使用 Parquet（schema 21）；旧二进制缓存不会加载。screen 方法为 `b2`、`scm`、`pbm`，可按 method 分别运行和比较。检查市场状态与情绪周期时运行 `stock-select-rs market-regime --start-date <YYYY-MM-DD> --end-date <YYYY-MM-DD>`。
 
 ## 盘后筛选排序
 
@@ -39,7 +39,7 @@ stock-select-rs review-list \
   --limit 20
 ```
 
-输出位于 `select/<YYYY-MM-DD>.b2/`，包含 `display.json`、`factors.json`、`ranked.json`、`llm_tasks.json`。`review-list` 显示模型排序和 LLM 短线符号：`KEEP` => `↑`，`CAUTION` => `→`，`REJECT` => `↓`，未复盘 => `-`。
+输出位于 `select/<YYYY-MM-DD>.b2/`，包含 `display.json`、`factors.json`、`ranked.json`、`llm_tasks.json`。`review-list` 显示模型排序和 LLM 短线符号：`KEEP` => `↑`，`CAUTION` => `→`，`REJECT` => `↓`，未复盘 => `-`。`--format table` 还会在顶部显示市场环境、情绪周期和开仓门控摘要，列 5 为 `开仓 / 原分` 或 `原分 / 归一`；脚本消费 `--format tsv` 时保持严格 6 列。
 
 ## 盘中筛选排序
 

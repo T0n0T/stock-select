@@ -5,7 +5,7 @@ description: Use when retraining, validating, exporting, promoting, rolling back
 
 # Model Maintenance
 
-本 skill 用于新 Rust CLI 仓库的模型维护。LightGBM 训练维护通过 `stock-select-ml` Python CLI 按 `--method` 组织，仅维护 b2/scm/pbm 的候选模型产物；生产 `run/review` 仍只走 Rust capability，不接入 Python predict。
+本 skill 用于新 Rust CLI 仓库的模型维护。默认采用短窗滚动线性排序主轨，覆盖 b2/scm/pbm；生产 `run/review` 仍只走 Rust capability，不接入 Python predict。方法论、v13 三年基准和七条防退化铁律见 `docs/modeling-playbook-and-benchmarks.md`。
 
 ## 边界
 
@@ -16,6 +16,44 @@ description: Use when retraining, validating, exporting, promoting, rolling back
 - 不打印 `.env`、数据库路径、token 的具体值。
 
 ## 快速流程
+
+默认主轨是 `train rolling` + `linear_json` (`weights.json`) + `day_zscore`/`day_rank` + `exit_net_return`。使用 `selector=ortho_icir`、`max_features=24`、`target_transform=day_demean_winsor`，可选 `weighter=exp_decay|regime_similarity` 并显式给 `--half-life-days 40`；滚动窗口通常为 60 个交易日、步长 20 日、purge 4 日。绑定已验证门控后做 Python/Rust parity 和 promote dry-run，回测使用固定槽位 `--max-positions 6` 或 `9`。
+
+基准配方：PBM 使用 P2 Ridge + G7（阻止 `diffuse,ebb`）+ Slot6；SCM 使用 S1 Ridge + G3b（`min_market_score=65`）+ Slot9。PBM 不放行退潮或扩散阶段，SCM 保持 65 分水位门槛。七条铁律包括小样本优先强正则线性模型、按日横截面标准化并过滤恒定指数列、市场状态用于样本加权和开仓门控、训练目标与真实退出对齐、极端退潮空仓、固定等权槽位、独立留出期只验不调。不得退回长窗 LightGBM 默认训练或无上限现金滚动蚂蚁仓。
+
+Dataset 与滚动训练示例（PBM `P2` 用 `regime_similarity`；SCM `S1` 用 `--weighter exp_decay`）：
+
+```bash
+uv run stock-select-ml dataset build --method "$METHOD" --runtime-root "$STOCK_SELECT_RUNTIME_ROOT" \
+  --source candidates --start-date "$TRAIN_START_DATE" --end-date "$TRAIN_END_DATE" \
+  --include-market-regime --include-exit-labels \
+  --export-market-parquet "diagnostics/ml/$METHOD/market_qfq.parquet"
+
+uv run stock-select-ml train rolling --method "$METHOD" \
+  --dataset "diagnostics/ml/$METHOD/rank_dataset.csv" \
+  --output-dir "diagnostics/ml/$METHOD/model" --adapter ridge \
+  --label-column exit_net_return --preprocess day_zscore \
+  --selector ortho_icir --max-features 24 --target-transform day_demean_winsor \
+  --weighter regime_similarity --half-life-days 40 --similarity-scale 1.5 \
+  --regime-columns market_env_score,sentiment_seal_rate,sentiment_limit_up_ratio \
+  --train-window-dates 60 --step-dates 20 --purge-gap 4
+```
+
+`dataset build` 也支持 `--exit-policy <JSON>` 和 `--exit-lookahead-days 120`。按策略实验需使用同口径回测，例如 `backtest run --signals <OOF_CSV> --market-data diagnostics/ml/$METHOD/market_qfq.parquet --daily-context diagnostics/ml/$METHOD/rank_dataset.csv --exit-policy <JSON> --max-positions 6 --blocked-sentiment-phases diffuse,ebb --output <JSON>`；SCM G3b 使用 `--min-market-score 65 --max-positions 9`。回测也可直接通过 `--score-policy diagnostics/ml/$METHOD/model/model_metadata.json` 加载绑定后的开仓策略。
+
+模型校验与绑定：
+
+```bash
+uv run stock-select-ml model bind-policy "diagnostics/ml/$METHOD/model" \
+  --method "$METHOD" --calibration-end-date "$CALIBRATION_END_DATE" \
+  --status validated --top-n 3 --blocked-sentiment-phases diffuse,ebb
+uv run stock-select-ml model parity --allow-non-native --dataset "diagnostics/ml/$METHOD/rank_dataset.csv" \
+  --binary target/release/stock-select-rs --sample-size 120 \
+  --output "diagnostics/ml/$METHOD/model/native_parity_report.json" "diagnostics/ml/$METHOD/model"
+uv run stock-select-ml model dry-run-promote --method "$METHOD" --require-report "diagnostics/ml/$METHOD/model"
+```
+
+SCM G3b 的绑定参数将情绪参数替换为 `--min-market-score 65`。独立留出样本从校准截止日之后开始，并始终将状态标为只验不调。
 
 先检查工作区：
 
@@ -57,18 +95,11 @@ uv run stock-select-ml backfill candidates \
   --dry-run
 ```
 
-构建 dataset：
+### 兼容/旧版 LightGBM 对照轨道（非默认）
 
-```bash
-uv run stock-select-ml dataset build \
-  --method "$METHOD" \
-  --runtime-root "$STOCK_SELECT_RUNTIME_ROOT" \
-  --source candidates \
-  --start-date "$TRAIN_START_DATE" \
-  --end-date "$TRAIN_END_DATE"
-```
+仅在用户要求 LightGBM 对照或维护旧模型时使用以下 `tune lgbm-rank` / `train lgbm-rank` / `score export-lgbm` 流程。`score export-lgbm` 不可用于 `linear_json` 模型。默认训练主轨仍是前述 `train rolling`。
 
-默认使用 Optuna 自动调参并输出 trial report。除非用户明确要求 RF/随机森林诊断、RF 阈值门禁或 RF 因子选择，训练命令必须传 `--skip-rf-diagnostics`；不要因为 CLI 默认会跑 RF 就保留它：
+旧轨道使用 Optuna 自动调参并输出 trial report。除非用户明确要求 RF/随机森林诊断、RF 阈值门禁或 RF 因子选择，训练命令必须传 `--skip-rf-diagnostics`：
 
 ```bash
 uv run stock-select-ml tune lgbm-rank \
@@ -86,7 +117,7 @@ uv run stock-select-ml tune lgbm-rank \
 
 默认先跑一轮不带因子裁剪的 Optuna baseline。随后由 agent 根据 method、schema、特征覆盖、领域含义和 baseline 指标自行决定是否做领域知识裁剪；用户未指定裁剪口径时，不要停下来问。裁剪不使用 RF feature selection 作为默认手段，且必须记录保留/剔除的因子组和理由。若当前 CLI 不支持自定义裁剪后的 Optuna 搜索，只使用已有 `feature_set`/config 能力做粗粒度裁剪，并在汇报中说明限制。
 
-用户要求训练、重训或调参且没有明确要求“只跑一次”时，默认执行受限 Optuna 调参：最多 12 组 trial，逐个读取 report 比较 rolling 指标。样本不足、label 覆盖不足、关键指标明显劣化或连续多组没有改善时停止；选择候选后只做 export 和 promote dry-run，不自动发布。
+在旧版 LightGBM 对照轨道中，用户要求调参且没有明确要求“只跑一次”时，执行受限 Optuna 搜索：最多 12 组 trial，逐个读取 report 比较 rolling 指标。样本不足、label 覆盖不足、关键指标明显劣化或连续多组没有改善时停止；选择候选后只做 export 和 promote dry-run，不自动发布。
 
 训练结束必须向用户汇报模型效果，不只说“训练成功”。汇报至少包含 dataset 覆盖质量、每个 trial 的 rolling 指标、最佳 trial 参数、是否跳过 RF 诊断、因子裁剪决策、top features、是否建议发布、promote dry-run 结果和剩余风险；字段清单见 reference。
 
@@ -144,7 +175,7 @@ uv run stock-select-ml model archives --method "$METHOD"
 具体标签映射、阈值搜索、校准产物字段和 open-only 回测要求见 `references/model-maintenance.md` 的“收益校准与 open-only 研究回测”。
 
 ```bash
-python -m unittest tests/test_candidate_backfill.py tests/test_rank_dataset.py tests/test_rank_lgbm.py tests/test_lgbm_score_export.py tests/test_lgbm_model_promotion.py
+python -m unittest tests/test_candidate_backfill.py tests/test_rank_dataset.py tests/test_rolling_training_pipeline.py tests/test_bind_policy.py tests/test_rule_backtest.py tests/test_lgbm_model_promotion.py tests/test_ml_architecture.py
 python -m py_compile $(find ml -name '*.py' -print)
 cargo fmt --check
 cargo test --quiet
