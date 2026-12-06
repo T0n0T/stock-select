@@ -110,3 +110,47 @@ def load_daily_environments(path: Path) -> dict[str, str]:
                 raise ValueError(f"conflicting environments for {day}")
             environments[day] = environment
     return environments
+
+
+@dataclass(frozen=True)
+class DailyContext:
+    environments: Mapping[str, str]
+    sentiment_phases: Mapping[str, str]
+    market_scores: Mapping[str, float]
+
+
+def load_daily_context(path: Path) -> DailyContext:
+    environments: dict[str, str] = {}
+    sentiment_phases: dict[str, str] = {}
+    market_scores: dict[str, float] = {}
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        rows = csv.DictReader(stream)
+        fields = set(rows.fieldnames or ())
+        if not {"date", "env"}.issubset(fields):
+            raise ValueError("daily context requires date and env columns")
+        score_column = "market_env_score" if "market_env_score" in fields else "market_score"
+        for row in rows:
+            day = normalize_date(row["date"])
+            environment = (row["env"] or "").strip()
+            if not environment:
+                raise ValueError(f"{day}: missing environment")
+            _set_daily_value(environments, day, environment, "environment")
+            phase = (row.get("sentiment_phase") or "").strip()
+            if phase:
+                _set_daily_value(sentiment_phases, day, phase, "sentiment phase")
+            raw_score = (row.get(score_column) or "").strip()
+            if raw_score:
+                try:
+                    score = float(raw_score)
+                except ValueError as exc:
+                    raise ValueError(f"{day}: invalid market score {raw_score!r}") from exc
+                if not isfinite(score):
+                    raise ValueError(f"{day}: invalid market score {raw_score!r}")
+                _set_daily_value(market_scores, day, score, "market score")
+    return DailyContext(environments, sentiment_phases, market_scores)
+
+
+def _set_daily_value(values: dict[str, object], day: str, value: object, label: str) -> None:
+    if day in values and values[day] != value:
+        raise ValueError(f"conflicting {label}s for {day}")
+    values[day] = value

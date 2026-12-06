@@ -245,6 +245,8 @@ def run_akquant_backtest(
     exit_market: "ExitMarket | None" = None,
     end_date: str | None = None,
     score_gate: ScoreEntryGate | None = None,
+    sentiment_phases: Mapping[str, str] | None = None,
+    market_scores: Mapping[str, float] | None = None,
 ) -> Any:
     """Run a ranked signal bundle through AKQuant's public backtest API."""
     import akquant as aq
@@ -254,7 +256,8 @@ def run_akquant_backtest(
         from .rule_gateway import run_rule_backtest
         return run_rule_backtest(market_data, signals, resolved, exit_policy=exit_policy,
                                  exit_market=exit_market, entry_policy=entry_policy,
-                                 environments=environments, end_date=end_date, score_gate=score_gate)
+                                 environments=environments, end_date=end_date, score_gate=score_gate,
+                                 sentiment_phases=sentiment_phases, market_scores=market_scores)
     if score_gate is not None:
         raise ValueError("score entry gate requires a shared exit policy")
     data, actions = _prepare_run(market_data, signals, resolved, entry_policy, environments)

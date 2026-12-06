@@ -12,6 +12,122 @@ from tests.test_policy_labels import market_fixture
 
 @unittest.skipUnless(importlib.util.find_spec("akquant") and importlib.util.find_spec("pandas"), "install backtest extra")
 class RuleBacktestTest(unittest.TestCase):
+    def test_backtest_cli_builds_score_gate_and_checks_policy_top_n(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from ml.backtest.cli import _resolve_score_gate, add_parser
+        from ml.policy.score_gate import ScoreEntryGate
+
+        parser = __import__("argparse").ArgumentParser()
+        subparsers = parser.add_subparsers()
+        add_parser(subparsers)
+        args = parser.parse_args([
+            "run", "--signals", "signals.csv", "--market-data", "market.parquet",
+            "--output", "report.json", "--min-market-score", "55",
+            "--blocked-sentiment-phases", "diffuse, ebb", "--min-candidates", "4",
+        ])
+        gate = _resolve_score_gate(args)
+        self.assertEqual(gate, ScoreEntryGate(
+            -999., -999., 3, min_market_score=55.,
+            blocked_sentiment_phases=("diffuse", "ebb"), min_candidates=4,
+            score_threshold_enabled=False,
+        ))
+        args = parser.parse_args([
+            "run", "--signals", "signals.csv", "--market-data", "market.parquet",
+            "--output", "report.json", "--top-n", "4", "--score-policy", "gate.json",
+            "--blocked-environments", "weak", "--open-min-score", "0.7",
+        ])
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "gate.json"
+            path.write_text('{"gate":{"top_n":4,"open_min_score":0.5,"discard_below_score":0.2}}')
+            args.score_policy = path
+            gate = _resolve_score_gate(args)
+            args.top_n = 3
+            with self.assertRaisesRegex(ValueError, "top_n"):
+                _resolve_score_gate(args)
+            args.top_n = 4
+            gate = _resolve_score_gate(args)
+            self.assertEqual(gate.top_n, 4)
+            self.assertEqual(gate.blocked_environments, ("weak",))
+            self.assertEqual(gate.open_min_score, 0.7)
+            self.assertEqual(gate.discard_below_score, 0.2)
+
+    def test_akquant_gateway_forwards_full_daily_context_to_rule_backtest(self):
+        from unittest.mock import patch
+
+        from ml.backtest import rule_gateway
+
+        day = "2026-02-09"
+        signals = SignalBundle({day: (SignalRow(day, "A", 1., 1),)})
+        with patch.object(rule_gateway, "run_rule_backtest", return_value=object()) as run_rule:
+            run_akquant_backtest(
+                {}, signals, BacktestConfig(), exit_policy=ExitPolicyConfig(),
+                sentiment_phases={day: "launch"}, market_scores={day: 72.},
+            )
+        self.assertEqual(run_rule.call_args.kwargs["sentiment_phases"], {day: "launch"})
+        self.assertEqual(run_rule.call_args.kwargs["market_scores"], {day: 72.})
+
+    def test_daily_context_loads_optional_sentiment_and_numeric_market_score(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from ml.backtest.entry_policy import load_daily_context
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "context.csv"
+            path.write_text(
+                "date,env,sentiment_phase,market_env_score\n"
+                "2026-02-09,strong,launch,72.5\n"
+                "2026-02-09,strong,launch,72.5\n",
+                encoding="utf-8",
+            )
+            context = load_daily_context(path)
+        self.assertEqual(context.environments, {"2026-02-09": "strong"})
+        self.assertEqual(context.sentiment_phases, {"2026-02-09": "launch"})
+        self.assertEqual(context.market_scores, {"2026-02-09": 72.5})
+
+    def test_calendar_anchors_preserve_full_market_execution_with_unused_symbols(self):
+        from unittest.mock import patch
+
+        import akquant as aq
+        import pandas as pd
+
+        dates, market = market_fixture()
+        frame = market["A"]
+        market["A"] = frame.drop(index=[27, 28, 29])
+        market["B"] = frame.loc[[27, 28]]
+        market["C"] = frame.loc[[29]]
+        market.update({f"decoy{i:02}": market["A"].copy() for i in range(40)})
+        day, end = str(dates[24].date()), str(dates[32].date())
+        signals = SignalBundle({day: (SignalRow(day, "A", 1., 1),)})
+        config = BacktestConfig(top_n=1)
+        policy = ExitPolicyConfig()
+        prepared = ExitMarket(market, policy)
+        run_backtest = aq.run_backtest
+
+        def run_with_full_market(**kwargs):
+            kwargs["data"] = {code: bars.loc[bars["datetime"].between(day, end)].copy()
+                              for code, bars in market.items()}
+            kwargs["symbols"] = sorted(kwargs["data"])
+            return run_backtest(**kwargs)
+
+        with patch.object(aq, "run_backtest", side_effect=run_with_full_market):
+            full = run_akquant_backtest(market, signals, config, exit_policy=policy,
+                                        exit_market=prepared, end_date=end)
+        with patch.object(aq, "run_backtest", wraps=run_backtest) as engine:
+            reduced = run_akquant_backtest(market, signals, config, exit_policy=policy,
+                                           exit_market=prepared, end_date=end)
+        self.assertEqual(engine.call_args.kwargs["symbols"], ["A", "B", "C"])
+        self.assertEqual(set(engine.call_args.kwargs["data"]), {"A", "B", "C"})
+        pd.testing.assert_series_equal(reduced.equity_curve, full.equity_curve)
+        pd.testing.assert_frame_equal(reduced.orders_df.drop(columns="id"), full.orders_df.drop(columns="id"))
+        self.assertEqual(reduced.strategy.action_history, full.strategy.action_history)
+        self.assertEqual(reduced.strategy.daily_budgets, full.strategy.daily_budgets)
+        self.assertEqual(reduced.strategy.exit_events, full.strategy.exit_events)
+        self.assertEqual([date for date, _ in reduced.strategy.action_history], prepared.sessions[24:33])
+        self.assertEqual(reduced.orders_df["side"].tolist(), ["buy", "sell"])
+
     def test_expected_untradable_order_does_not_hide_other_rejection_reasons(self):
         from types import SimpleNamespace
         import pandas as pd

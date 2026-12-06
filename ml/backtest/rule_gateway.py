@@ -12,6 +12,46 @@ from .signal_bundle import SignalBundle, normalize_date
 from .score_gate import ScoreEntryGate, filter_score_signals
 
 
+def _execution_data(
+    market_data: Mapping[str, Any],
+    selections: Mapping[str, tuple[str, ...]],
+    sessions: list[str],
+) -> dict[str, Any]:
+    import pandas as pd
+
+    first, end = sessions[0], sessions[-1]
+    missing = set(sessions)
+    data = {}
+    selected = {code for codes in selections.values() for code in codes}
+    for code in sorted(selected):
+        frame = market_data[code]
+        days = pd.to_datetime(frame["datetime"]).dt.strftime("%Y-%m-%d")
+        data[code] = frame.loc[days.between(first, end)].copy()
+        missing.difference_update(days)
+    if not missing:
+        return data
+
+    # 仅用执行行情补齐交易日，预计算的退出行情可能包含更大的范围。
+    candidates = {}
+    for code in sorted(set(market_data) - selected):
+        days = pd.to_datetime(market_data[code]["datetime"]).dt.strftime("%Y-%m-%d")
+        coverage = missing.intersection(days)
+        if coverage:
+            candidates[code] = coverage
+        if coverage == missing:
+            break
+
+    while missing:
+        anchor = max(candidates, key=lambda code: len(candidates[code] & missing), default=None)
+        if anchor is None or not candidates[anchor] & missing:
+            raise ValueError(f"execution market data lacks trading sessions: {', '.join(sorted(missing))}")
+        frame = market_data[anchor]
+        days = pd.to_datetime(frame["datetime"]).dt.strftime("%Y-%m-%d")
+        data[anchor] = frame.loc[days.between(first, end)].copy()
+        missing.difference_update(candidates.pop(anchor))
+    return data
+
+
 def run_rule_backtest(
     market_data: Mapping[str, Any], signals: SignalBundle, config: Any, *,
     exit_policy: ExitPolicyConfig, exit_market: ExitMarket | None = None,
@@ -22,7 +62,6 @@ def run_rule_backtest(
     market_scores: Mapping[str, float] | None = None,
 ) -> Any:
     import akquant as aq
-    import pandas as pd
     from .akquant_gateway import _raise_on_rejected_orders
 
     if not config.t_plus_one:
@@ -163,12 +202,7 @@ def run_rule_backtest(
                                    reason="rule_exit" if exited else ("enter" if entered_codes else "holding"), entry_decision=decision)
             self.action_history.append((day, action))
 
-    data = {}
-    for code, frame in market_data.items():
-        days = pd.to_datetime(frame["datetime"]).dt.strftime("%Y-%m-%d")
-        window = frame.loc[days.between(first, end)].copy()
-        if not window.empty:
-            data[code] = window
+    data = _execution_data(market_data, selections, prepared.sessions[prepared.indices[first]:prepared.indices[end] + 1])
     result = aq.run_backtest(data=data, strategy=RuleExitStrategy, symbols=sorted(data),
                              initial_cash=config.initial_cash, commission_rate=config.commission_rate,
                              stamp_tax_rate=config.stamp_tax_rate, transfer_fee_rate=config.transfer_fee_rate,
