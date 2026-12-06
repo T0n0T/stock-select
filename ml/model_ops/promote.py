@@ -307,7 +307,9 @@ def rollback_model(
 def print_chinese_summary(summary: dict[str, Any]) -> None:
     validation = summary.get("validation") or {}
     report = validation.get("report") or {}
-    print("LightGBM 模型维护摘要")
+    model_format = validation.get("model_format") or DEFAULT_MODEL_FORMAT
+    header = "模型维护摘要" if model_format == "linear_json" else "LightGBM 模型维护摘要"
+    print(header)
     print(f"模式: {summary.get('mode')}")
     print(f"来源: {summary.get('source')}")
     print(f"目标: {summary.get('target')}")
@@ -319,9 +321,26 @@ def print_chinese_summary(summary: dict[str, Any]) -> None:
     print(f"label: {validation.get('label_column')}")
     print(f"训练窗口: {validation.get('train_window')}")
     print(f"打分窗口: {validation.get('score_window')}")
-    print(f"model_format: {validation.get('model_format')}")
+    print(f"model_format: {model_format}")
     print(f"model_file: {validation.get('model_file')}")
     print(f"preprocess: {validation.get('preprocess')}")
+    candidate_dir = validation.get("candidate_dir")
+    if isinstance(candidate_dir, str):
+        metadata_path = Path(candidate_dir) / "model_metadata.json"
+        if metadata_path.is_file():
+            policy = read_json(metadata_path).get("score_entry_policy")
+            if isinstance(policy, dict):
+                gate = policy.get("gate") if isinstance(policy.get("gate"), dict) else {}
+                phases = gate.get("blocked_sentiment_phases") or []
+                phase_summary = ",".join(str(phase) for phase in phases) if isinstance(phases, list) else str(phases)
+                print(
+                    "score_entry_policy: "
+                    f"status={policy.get('status') or '未记录'} "
+                    f"calibration_end_date={policy.get('calibration_end_date') or '未记录'} "
+                    f"top_n={gate.get('top_n', '未记录')} "
+                    f"min_market_score={gate.get('min_market_score', '未设置')} "
+                    f"blocked_sentiment_phases={phase_summary or '无'}"
+                )
     print(f"model_sha256: {validation.get('model_sha256')}")
     print(f"metadata_sha256: {validation.get('metadata_sha256')}")
     native_parity = validation.get("native_parity")

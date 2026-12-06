@@ -224,6 +224,44 @@ def print_metric_line(metrics: dict[str, Any], days: int) -> None:
     )
 
 
+def rolling_oof_summary(report: dict[str, Any], card: dict[str, Any]) -> str:
+    summary = card.get("rolling_summary") if isinstance(card.get("rolling_summary"), dict) else {}
+    row_count = coalesce(report.get("oof_row_count"), summary.get("oof_row_count"))
+    rank_ic = coalesce(report.get("overall_mean_rank_ic"), summary.get("overall_mean_rank_ic"))
+    stats = report.get("oof_stats") or summary.get("oof_stats") or {}
+    values = []
+    if row_count is not None:
+        values.append(f"oof_row_count={row_count}")
+    if rank_ic is not None:
+        try:
+            rank_ic = f"{float(rank_ic):.4f}"
+        except (TypeError, ValueError):
+            rank_ic = str(rank_ic)
+        values.append(f"overall_mean_rank_ic={rank_ic}")
+    if isinstance(stats, dict):
+        for key in ("top3_mean", "top3_win_pct"):
+            if stats.get(key) is not None:
+                values.append(f"{key}={stats[key]}")
+    return " | ".join(values) if values else "未记录"
+
+
+def score_entry_policy_summary(metadata: dict[str, Any]) -> str | None:
+    policy = metadata.get("score_entry_policy")
+    if not isinstance(policy, dict):
+        return None
+    gate = policy.get("gate") if isinstance(policy.get("gate"), dict) else {}
+    phases = gate.get("blocked_sentiment_phases") or []
+    phase_summary = ",".join(str(phase) for phase in phases) if isinstance(phases, list) else str(phases)
+    return (
+        "  score_entry_policy: "
+        f"status={policy.get('status') or '未记录'} "
+        f"calibration_end_date={policy.get('calibration_end_date') or '未记录'} "
+        f"top_n={gate.get('top_n', '未记录')} "
+        f"min_market_score={gate.get('min_market_score', '未设置')} "
+        f"blocked_sentiment_phases={phase_summary or '无'}"
+    )
+
+
 def print_route(root: Path, method: str, mode: str, item: dict[str, Any]) -> None:
     status = str(item.get("status") or "ready")
     model_dir_text = str(item.get("model_dir") or f"models/{method}")
@@ -252,7 +290,19 @@ def print_route(root: Path, method: str, mode: str, item: dict[str, Any]) -> Non
     print(f"  打分窗口: {coalesce(card.get('score_window'), '未记录')}")
     print(f"  特征/标签: {feature_summary(model_dir, card)}")
     section_name, metrics = metric_section(card)
-    if section_name and metrics:
+    report = read_json((default_dir or model_dir) / "rolling_report.json")
+    has_legacy_metrics = bool(metrics) and any(
+        key.startswith(("top3_ret3_", "top3_ret5_", "rank_ic_ret3", "rank_ic_ret5"))
+        for key in metrics
+    )
+    linear_summary = metadata.get("model_format") == "linear_json" and (bool(report) or not has_legacy_metrics)
+    if linear_summary:
+        print("  指标口径: rolling_report (OOF)")
+        print(f"  滚动 OOF: {rolling_oof_summary(report, card)}")
+        policy_summary = score_entry_policy_summary(metadata)
+        if policy_summary:
+            print(policy_summary)
+    elif section_name and metrics:
         print(f"  指标口径: {metric_source_label(section_name, card)}")
         print_metric_line(metrics, 3)
         print_metric_line(metrics, 5)

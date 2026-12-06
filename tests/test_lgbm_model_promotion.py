@@ -1,4 +1,6 @@
 import json
+import contextlib
+import io
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,6 +10,7 @@ from ml.model_ops.promote import (
     file_hash,
     list_archived_models,
     main,
+    print_chinese_summary,
     promote_model,
     resolve_default_target_dir,
     rollback_model,
@@ -98,6 +101,70 @@ def write_native_parity_report(candidate: Path, *, status: str = "passed", max_a
 
 
 class LgbmModelPromotionTest(unittest.TestCase):
+    def test_lightgbm_model_summary_keeps_legacy_header(self):
+        summary = {"validation": {"model_format": "lightgbm_text"}}
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            print_chinese_summary(summary)
+
+        self.assertTrue(output.getvalue().startswith("LightGBM 模型维护摘要\n"))
+
+    def test_linear_rolling_model_summary_shows_policy_without_lgbm_header(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            candidate = Path(temporary)
+            write_candidate_model(candidate)
+            (candidate / "weights.json").write_text('{"weights": [1.0]}', encoding="utf-8")
+            model_sha256 = file_hash(candidate / "weights.json")
+            policy = {
+                "schema_version": 1,
+                "method": "b2",
+                "model_sha256": model_sha256,
+                "status": "validated",
+                "calibration_end_date": "2026-11-30",
+                "gate": {
+                    "open_min_score": -0.1,
+                    "discard_below_score": -0.1,
+                    "top_n": 3,
+                    "min_market_score": 65,
+                    "blocked_sentiment_phases": ["diffuse", "ebb"],
+                },
+            }
+            metadata_path = candidate / "model_metadata.json"
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            metadata.update({"model_format": "linear_json", "model_file": "weights.json", "score_entry_policy": policy})
+            metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+            (candidate / "rolling_report.json").write_text(
+                json.dumps(
+                    {
+                        "method": "b2",
+                        "folds": [{"fold": 1}],
+                        "overall_mean_rank_ic": 0.1234,
+                        "oof_row_count": 50,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            validation = validate_model_artifacts(candidate, expected_method="b2")
+            summary = {
+                "mode": "dry-run",
+                "source": str(candidate),
+                "target": str(candidate / "target"),
+                "validation": validation,
+            }
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                print_chinese_summary(summary)
+
+        self.assertIn("模型维护摘要", output.getvalue())
+        self.assertNotIn("LightGBM 模型维护摘要", output.getvalue())
+        self.assertIn("rolling: overall_mean_rank_ic=0.1234", output.getvalue())
+        self.assertIn("score_entry_policy", output.getvalue())
+        self.assertIn("status=validated", output.getvalue())
+        self.assertIn("calibration_end_date=2026-11-30", output.getvalue())
+        self.assertIn("top_n=3", output.getvalue())
+        self.assertIn("min_market_score=65", output.getvalue())
+        self.assertIn("blocked_sentiment_phases=diffuse,ebb", output.getvalue())
+
     def test_score_entry_policy_must_match_model_hash(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
