@@ -1,10 +1,5 @@
 use chrono::{Days, NaiveDate};
 
-use crate::environment::profiles::get_method_environment_profile;
-use crate::factors::b2_scoring::{
-    infer_signal_type, previous_abnormal_move_mode, price_position_mode,
-    score_b2_previous_abnormal_move, score_b2_price_position, score_b2_trend_structure,
-};
 use crate::factors::ma::push_b2_long_trend_factors;
 use crate::factors::macd::{macd_lines, push_b2_period_macd_factors};
 use crate::factors::macd_trend_state::{
@@ -22,12 +17,11 @@ use crate::model::PreparedRow;
 pub fn push_b2_semantic_factors(
     factors: &mut FactorList,
     history: &[FactorInputRow],
-    signal: Option<&str>,
     environment_state: Option<&str>,
     latest_ma60: Option<f64>,
 ) {
     push_b2_rdagent_rank_factors(factors, history, latest_ma60);
-    push_b2_review_factors(factors, history, signal, environment_state);
+    push_b2_review_factors(factors, history, environment_state);
 }
 
 pub fn push_ma25_semantic_factors(factors: &mut FactorList, history: &[FactorInputRow]) {
@@ -346,7 +340,6 @@ fn push_b2_bullish_engulfing_factors(factors: &mut FactorList, history: &[Factor
 fn push_b2_review_factors(
     factors: &mut FactorList,
     history: &[FactorInputRow],
-    signal: Option<&str>,
     environment_state: Option<&str>,
 ) {
     if history.is_empty() {
@@ -355,81 +348,13 @@ fn push_b2_review_factors(
 
     let prepared = prepared_rows(history);
     let profile_state = normalized_environment_state(environment_state);
-    let profile = get_method_environment_profile("b2", profile_state)
-        .expect("normalized b2 environment profile must resolve");
     let weekly_trend = classify_weekly_macd_trend(&prepared);
     let daily_trend = classify_daily_macd_trend(&prepared);
 
-    let close = prepared.iter().map(|row| row.close).collect::<Vec<_>>();
-    let high = prepared.iter().map(|row| row.high).collect::<Vec<_>>();
-    let low = prepared.iter().map(|row| row.low).collect::<Vec<_>>();
-    let open = prepared.iter().map(|row| row.open).collect::<Vec<_>>();
-    let volume = prepared.iter().map(|row| row.volume).collect::<Vec<_>>();
-    let ma25 = prepared.iter().map(|row| row.ma25).collect::<Vec<_>>();
-    let zxdkx = prepared.iter().map(|row| row.zxdkx).collect::<Vec<_>>();
+    let macd_phase =
+        map_b2_macd_phase_score(prepared.len(), &weekly_trend, &daily_trend, profile_state);
 
-    let mut trend_structure = score_b2_trend_structure(
-        &close,
-        &low,
-        &ma25,
-        &zxdkx,
-        Some(&weekly_trend),
-        Some(&daily_trend),
-        Some(&profile),
-    );
-    let mut price_position =
-        score_b2_price_position(&close, &high, &low, price_position_mode(&profile));
-    if profile.state == "neutral" {
-        if (price_position - 3.0).abs() < f64::EPSILON
-            && matches!(close.last().zip(ma25.last()), Some((close, Some(ma25))) if close >= ma25)
-        {
-            price_position = 4.0;
-        }
-        if price_position >= 5.0 {
-            price_position = 4.0;
-        }
-    }
-    if profile.state == "weak" && trend_structure > 4.0 {
-        trend_structure = 4.0;
-    }
-    let previous_abnormal_move = score_b2_previous_abnormal_move(
-        &open,
-        &close,
-        &volume,
-        previous_abnormal_move_mode(&profile),
-    );
-    let signal_type = infer_signal_type(
-        *close.last().unwrap_or(&f64::NAN),
-        *open.last().unwrap_or(&f64::NAN),
-        trend_structure,
-        price_position,
-    );
-    let mut macd_phase = map_b2_macd_phase_score(
-        prepared.len(),
-        &weekly_trend,
-        &daily_trend,
-        profile.state.as_str(),
-    );
-    macd_phase = adjust_b2_bottom_repair_macd_phase(
-        macd_phase,
-        profile.state.as_str(),
-        b2_refined_bottom_repair_profile(&prepared).as_ref(),
-        signal,
-        signal_type,
-        trend_structure,
-        price_position,
-        previous_abnormal_move,
-    );
-
-    push_number(factors, "trend_structure", Some(trend_structure));
-    push_number(factors, "price_position", Some(price_position));
-    push_number(
-        factors,
-        "previous_abnormal_move",
-        Some(previous_abnormal_move),
-    );
     push_number(factors, "macd_phase", Some(macd_phase));
-    push_category(factors, "signal_type", signal_type);
     push_category(factors, "daily_macd_phase_type", daily_trend.phase.clone());
     push_number(
         factors,
@@ -631,12 +556,6 @@ fn pct_change_option(current: Option<f64>, base: Option<f64>) -> Option<f64> {
     ratio_option(current, base).map(|ratio| (ratio - 1.0) * 100.0)
 }
 
-fn round2(value: f64) -> f64 {
-    format!("{value:.2}")
-        .parse::<f64>()
-        .expect("formatted finite f64 should parse")
-}
-
 fn tail_slope_pct(values: &[Option<f64>], periods: usize) -> Option<f64> {
     let filtered = values.iter().copied().flatten().collect::<Vec<_>>();
     if filtered.len() <= periods {
@@ -649,185 +568,6 @@ fn tail_slope_pct(values: &[Option<f64>], periods: usize) -> Option<f64> {
     } else {
         Some((latest / previous - 1.0) * 100.0)
     }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-struct B2BottomRepairProfile {
-    refined: bool,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct B2MacdSegment {
-    sign: i8,
-    end: usize,
-    high: f64,
-    low: f64,
-}
-
-fn adjust_b2_bottom_repair_macd_phase(
-    macd_phase: f64,
-    environment_state: &str,
-    profile: Option<&B2BottomRepairProfile>,
-    signal: Option<&str>,
-    signal_type: &str,
-    trend_structure: f64,
-    price_position: f64,
-    previous_abnormal_move: f64,
-) -> f64 {
-    let Some(profile) = profile else {
-        return macd_phase;
-    };
-    let adjustment = if profile.refined {
-        match environment_state {
-            "weak" => 0.20,
-            "neutral" => 0.10,
-            _ => 0.0,
-        }
-    } else if b2_bottom_repair_sensitive_slice(
-        environment_state,
-        signal,
-        signal_type,
-        trend_structure,
-        price_position,
-        previous_abnormal_move,
-    ) {
-        match environment_state {
-            "weak" => -0.20,
-            "neutral" => -0.10,
-            _ => 0.0,
-        }
-    } else {
-        0.0
-    };
-    round2((macd_phase + adjustment).clamp(1.0, 5.0))
-}
-
-fn b2_bottom_repair_sensitive_slice(
-    environment_state: &str,
-    signal: Option<&str>,
-    signal_type: &str,
-    trend_structure: f64,
-    price_position: f64,
-    previous_abnormal_move: f64,
-) -> bool {
-    matches!(environment_state, "weak" | "neutral")
-        && signal == Some("B2")
-        && signal_type == "rebound"
-        && (trend_structure - 3.0).abs() < f64::EPSILON
-        && (price_position - 4.0).abs() < f64::EPSILON
-        && (previous_abnormal_move - 5.0).abs() < f64::EPSILON
-}
-
-fn b2_refined_bottom_repair_profile(history: &[PreparedRow]) -> Option<B2BottomRepairProfile> {
-    const TOLERANCE: f64 = 0.05;
-    const LEFT_BOTTOM_BUFFER: f64 = 0.15;
-    const MAX_VOLUME_RATIO_5D: f64 = 2.0;
-
-    let segments = b2_macd_hist_segments(history);
-    let latest_idx = segments.len().checked_sub(1)?;
-    let current_green_idx = if segments[latest_idx].sign < 0 {
-        latest_idx
-    } else {
-        latest_idx.checked_sub(1)?
-    };
-    if current_green_idx < 3 || segments[current_green_idx].sign >= 0 {
-        return None;
-    }
-    let previous_red = segments[current_green_idx - 3];
-    let previous_green = segments[current_green_idx - 2];
-    let current_red = segments[current_green_idx - 1];
-    let current_green = segments[current_green_idx];
-    if previous_red.sign <= 0
-        || previous_green.sign >= 0
-        || current_red.sign <= 0
-        || current_green.sign >= 0
-    {
-        return None;
-    }
-
-    let latest_close = history.last()?.close;
-    let current_top = current_red.high;
-    let left_top = previous_red.high;
-    let left_bottom = previous_green.low;
-    let pullback_low = current_green.low;
-    if !latest_close.is_finite()
-        || !current_top.is_finite()
-        || !left_top.is_finite()
-        || !left_bottom.is_finite()
-        || !pullback_low.is_finite()
-        || left_top <= 0.0
-        || left_bottom <= 0.0
-    {
-        return None;
-    }
-
-    let breaks_top = current_top >= left_top * (1.0 + TOLERANCE);
-    let close_holds_top = latest_close >= left_top * (1.0 - TOLERANCE);
-    let bottom_buffer = pullback_low >= left_bottom * (1.0 + LEFT_BOTTOM_BUFFER);
-    let volume_ratio = latest_volume_ratio(history, 5)?;
-    let refined =
-        breaks_top && close_holds_top && bottom_buffer && volume_ratio <= MAX_VOLUME_RATIO_5D;
-
-    Some(B2BottomRepairProfile { refined })
-}
-
-fn latest_volume_ratio(history: &[PreparedRow], window: usize) -> Option<f64> {
-    if history.len() < 2 {
-        return None;
-    }
-    let latest = history.last()?.volume;
-    if !latest.is_finite() {
-        return None;
-    }
-    let previous = history
-        .iter()
-        .rev()
-        .skip(1)
-        .take(window.saturating_sub(1))
-        .map(|row| row.volume)
-        .filter(|value| value.is_finite())
-        .collect::<Vec<_>>();
-    if previous.is_empty() {
-        return None;
-    }
-    let average = previous.iter().sum::<f64>() / previous.len() as f64;
-    (average > 0.0).then_some(latest / average)
-}
-
-fn b2_macd_hist_segments(history: &[PreparedRow]) -> Vec<B2MacdSegment> {
-    let mut segments = Vec::new();
-    let mut current: Option<B2MacdSegment> = None;
-    for (idx, row) in history.iter().enumerate() {
-        let sign = if row.macd_hist >= 0.0 { 1 } else { -1 };
-        match current.as_mut() {
-            Some(segment) if segment.sign == sign => {
-                segment.end = idx;
-                segment.high = segment.high.max(row.high);
-                segment.low = segment.low.min(row.low);
-            }
-            Some(segment) => {
-                segments.push(*segment);
-                current = Some(B2MacdSegment {
-                    sign,
-                    end: idx,
-                    high: row.high,
-                    low: row.low,
-                });
-            }
-            None => {
-                current = Some(B2MacdSegment {
-                    sign,
-                    end: idx,
-                    high: row.high,
-                    low: row.low,
-                });
-            }
-        }
-    }
-    if let Some(segment) = current {
-        segments.push(segment);
-    }
-    segments
 }
 
 #[cfg(test)]
@@ -924,5 +664,34 @@ mod tests {
             find_value(&factors, "macd_state_daily_wave_stage"),
             Some(&FactorValue::Category(expected.wave_stage.clone()))
         );
+    }
+
+    #[test]
+    fn b2_review_factors_keep_unadjusted_macd_phase_without_legacy_scores() {
+        let history = wave_history(400);
+        let prepared = prepared_rows(&history);
+        let weekly_trend = classify_weekly_macd_trend(&prepared);
+        let daily_trend = classify_daily_macd_trend(&prepared);
+        let expected_macd_phase =
+            map_b2_macd_phase_score(prepared.len(), &weekly_trend, &daily_trend, "weak");
+        let mut factors = FactorList::new();
+
+        push_b2_review_factors(&mut factors, &history, Some("weak"));
+
+        assert_eq!(
+            find_value(&factors, "macd_phase"),
+            Some(&FactorValue::Number(expected_macd_phase))
+        );
+        for removed in [
+            "trend_structure",
+            "price_position",
+            "previous_abnormal_move",
+            "signal_type",
+        ] {
+            assert!(
+                find_value(&factors, removed).is_none(),
+                "unexpected {removed}"
+            );
+        }
     }
 }

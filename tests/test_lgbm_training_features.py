@@ -148,7 +148,7 @@ class LgbmTrainingFeaturesTest(unittest.TestCase):
         numeric, categorical = select_feature_columns(columns, feature_set="all")
 
         self.assertEqual(numeric, ["close_to_zxdkx_pct", "price_up_1d_flag"])
-        self.assertEqual(categorical, ["env", "daily_macd_phase_type", "signal_type"])
+        self.assertEqual(categorical, ["env", "daily_macd_phase_type"])
 
     def test_future_selection_outcome_labels_are_explicitly_excluded(self):
         self.assertTrue({
@@ -175,7 +175,7 @@ class LgbmTrainingFeaturesTest(unittest.TestCase):
         self.assertEqual(categorical, [])
 
         _numeric, categorical = select_feature_columns(columns, feature_set="raw_plus_signal")
-        self.assertEqual(categorical, ["env", "signal", "signal_type"])
+        self.assertEqual(categorical, ["env", "signal"])
 
         _numeric, categorical = select_feature_columns(columns, feature_set="raw_plus_signal_macd")
         self.assertEqual(
@@ -183,7 +183,6 @@ class LgbmTrainingFeaturesTest(unittest.TestCase):
             [
                 "env",
                 "signal",
-                "signal_type",
                 "daily_macd_phase_type",
                 "weekly_daily_combo_type",
                 "czsc_status",
@@ -420,7 +419,7 @@ class LgbmTrainingFeaturesTest(unittest.TestCase):
             )
 
         self.assertEqual(numeric, ["close_to_zxdkx_pct"])
-        self.assertEqual(categorical, ["env", "signal_type"])
+        self.assertEqual(categorical, ["env"])
 
     def test_load_feature_manifest_preserves_index_and_sw_l2_context_columns(self):
         with tempfile.TemporaryDirectory() as temp_dir:

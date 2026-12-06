@@ -8,7 +8,6 @@
 from __future__ import annotations
 
 import argparse
-import math
 import os
 import re
 from datetime import date, timedelta
@@ -277,31 +276,32 @@ def export_market_parquet(
     path: Path,
 ) -> Path:
     """Write fetched qfq daily bars in the format consumed by the backtest CLI."""
+    import numpy as np
     import pandas as pd
 
     records: list[dict[str, Any]] = []
     for symbol, rows in price_rows_by_symbol.items():
         for raw in rows:
-            values = {
+            records.append({
                 "symbol": str(symbol),
                 "datetime": raw.get("trade_date"),
-                "open": as_float(raw.get("open")),
-                "high": as_float(raw.get("high")),
-                "low": as_float(raw.get("low")),
-                "close": as_float(raw.get("close")),
-                "volume": as_float(raw.get("vol", raw.get("volume"))),
-            }
-            if not values["datetime"] or any(
-                values[column] is None or not math.isfinite(values[column])
-                for column in ("open", "high", "low", "close", "volume")
-            ):
-                continue
-            parsed = pd.to_datetime(values["datetime"], errors="coerce")
-            if pd.isna(parsed):
-                continue
-            values["datetime"] = parsed
-            records.append(values)
-    output = pd.DataFrame(records, columns=["symbol", "datetime", "open", "high", "low", "close", "volume"])
+                "open": raw.get("open"),
+                "high": raw.get("high"),
+                "low": raw.get("low"),
+                "close": raw.get("close"),
+                "volume": raw.get("vol", raw.get("volume")),
+            })
+    columns = ["symbol", "datetime", "open", "high", "low", "close", "volume"]
+    numeric_columns = ["open", "high", "low", "close", "volume"]
+    output = pd.DataFrame.from_records(records, columns=columns)
+    output["datetime"] = pd.to_datetime(output["datetime"], errors="coerce", format="mixed")
+    output[numeric_columns] = output[numeric_columns].apply(pd.to_numeric, errors="coerce").astype("float64")
+    valid_rows = (
+        output["datetime"].notna()
+        & output[numeric_columns].notna().all(axis=1)
+        & np.isfinite(output[numeric_columns].to_numpy()).all(axis=1)
+    )
+    output = output.loc[valid_rows].sort_values(["symbol", "datetime"], kind="stable").reset_index(drop=True)
     path.parent.mkdir(parents=True, exist_ok=True)
     output.to_parquet(path, index=False)
     return path

@@ -1,6 +1,5 @@
 pub mod abnormal_volume;
 pub mod artifact;
-pub mod b2_scoring;
 pub mod candlestick;
 pub mod cyq;
 pub mod cyq_chips;

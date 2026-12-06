@@ -133,7 +133,7 @@ class RankLgbmTest(unittest.TestCase):
         numeric, categorical = select_feature_columns(columns, feature_set="all")
 
         self.assertEqual(numeric, ["close_to_zxdkx_pct", "price_up_1d_flag"])
-        self.assertEqual(categorical, ["env", "daily_macd_phase_type", "signal_type"])
+        self.assertEqual(categorical, ["env", "daily_macd_phase_type"])
 
     def test_select_feature_columns_supports_czsc_structure_feature_sets(self):
         columns = [
@@ -153,7 +153,7 @@ class RankLgbmTest(unittest.TestCase):
         self.assertEqual(categorical, [])
 
         _numeric, categorical = select_feature_columns(columns, feature_set="raw_plus_signal")
-        self.assertEqual(categorical, ["env", "signal", "signal_type"])
+        self.assertEqual(categorical, ["env", "signal"])
 
         _numeric, categorical = select_feature_columns(columns, feature_set="raw_plus_signal_macd")
         self.assertEqual(
@@ -161,7 +161,6 @@ class RankLgbmTest(unittest.TestCase):
             [
                 "env",
                 "signal",
-                "signal_type",
                 "daily_macd_phase_type",
                 "weekly_daily_combo_type",
                 "czsc_status",
@@ -220,7 +219,6 @@ class RankLgbmTest(unittest.TestCase):
             [
                 "env",
                 "signal",
-                "signal_type",
                 "daily_macd_phase_type",
                 "daily_macd_wave_stage",
                 "weekly_macd_phase_type",
@@ -728,7 +726,7 @@ class RankLgbmTest(unittest.TestCase):
                 json.dumps(
                     {
                         "numeric_features": ["close_to_zxdkx_pct", "missing_factor", "ret3"],
-                        "categorical_features": ["env", "signal_type", "model_rank"],
+                        "categorical_features": ["env", "signal", "model_rank"],
                         "excluded_features": ["ret3", "model_rank"],
                     }
                 ),
@@ -737,11 +735,11 @@ class RankLgbmTest(unittest.TestCase):
 
             numeric, categorical = load_feature_manifest(
                 path,
-                available_columns={"close_to_zxdkx_pct", "env", "signal_type", "ret3", "model_rank"},
+                available_columns={"close_to_zxdkx_pct", "env", "signal", "ret3", "model_rank"},
             )
 
         self.assertEqual(numeric, ["close_to_zxdkx_pct"])
-        self.assertEqual(categorical, ["env", "signal_type"])
+        self.assertEqual(categorical, ["env", "signal"])
 
     def test_load_feature_manifest_keeps_czsc_context_numeric_columns(self):
         with tempfile.TemporaryDirectory() as temp_dir:

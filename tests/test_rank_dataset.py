@@ -15,6 +15,7 @@ from ml.dataset.rank_dataset import (
     build_dataset_rows,
     compute_forward_labels,
     dataset_columns_for_method,
+    export_market_parquet,
     extract_selection_row,
     fetch_benchmark_price_rows,
     format_csv_value,
@@ -43,6 +44,39 @@ TEST_FACTOR_LIBRARY_VERSION = "rust-factor-library-v13"
 
 
 class RankDatasetTest(unittest.TestCase):
+    def test_export_market_parquet_filters_malformed_rows_and_keeps_schema(self):
+        import pandas as pd
+
+        bar = {"open": "1", "high": "2", "low": "0.5", "close": "1.5"}
+        rows = {
+            "000001.SZ": [
+                dict(bar, trade_date="2026-01-02", vol="100"),
+                dict(bar, trade_date="not-a-date", vol="100"),
+                dict(bar, trade_date="2026-01-03", high=float("inf"), vol="100"),
+                dict(bar, trade_date="2026-01-04", close=float("nan"), vol="100"),
+                dict(bar, trade_date="2026-01-05", vol=None, volume=100),
+            ],
+            "000002.SZ": [dict(bar, trade_date="20260106", volume=200)],
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "market.parquet"
+            with patch.object(pd.DataFrame, "to_parquet", autospec=True) as write_parquet:
+                with patch.object(pd, "to_datetime", wraps=pd.to_datetime) as parse_dates:
+                    export_market_parquet(rows, path)
+            result = write_parquet.call_args.args[0]
+            self.assertEqual(write_parquet.call_args.args[1], path)
+
+        expected = pd.DataFrame(
+            [
+                ("000001.SZ", pd.Timestamp("2026-01-02"), 1.0, 2.0, 0.5, 1.5, 100.0),
+                ("000002.SZ", pd.Timestamp("2026-01-06"), 1.0, 2.0, 0.5, 1.5, 200.0),
+            ],
+            columns=["symbol", "datetime", "open", "high", "low", "close", "volume"],
+        )
+        pd.testing.assert_frame_equal(result, expected)
+        parse_dates.assert_called_once()
+        self.assertIsInstance(parse_dates.call_args.args[0], pd.Series)
+
     def test_ma25_position_and_recent_common_columns_reach_all_methods(self):
         columns = [
             "prev_close_to_ma25_pct",
@@ -198,7 +232,6 @@ class RankDatasetTest(unittest.TestCase):
 
         for training_column in [
             "listing_board",
-            "signal_type",
             "daily_macd_phase_type",
             "daily_macd_wave_stage",
             "weekly_macd_phase_type",
@@ -857,7 +890,7 @@ class RankDatasetTest(unittest.TestCase):
                             "code": "000001.SZ",
                             "factors": {
                                 "env": "neutral",
-                                "signal_type": "trend_start",
+                                "daily_macd_phase_type": "rising",
                                 "close_to_zxdkx_pct": 1.25,
                             },
                         }
@@ -882,7 +915,7 @@ class RankDatasetTest(unittest.TestCase):
         self.assertEqual(row["env"], "neutral")
         self.assertEqual(row["signal"], "B2")
         self.assertEqual(row["close_to_zxdkx_pct"], 1.25)
-        self.assertEqual(row["signal_type"], "trend_start")
+        self.assertEqual(row["daily_macd_phase_type"], "rising")
 
     def test_load_candidate_rows_allows_empty_candidate_artifact_with_empty_factors(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -967,7 +1000,7 @@ class RankDatasetTest(unittest.TestCase):
                         {
                             "code": "000001.SZ",
                             "factors": {
-                                "signal_type": "trend_start",
+                                "daily_macd_phase_type": "rising",
                                 "close_to_zxdkx_pct": 1.25,
                                 "intraday_price_live_qfq": 10.6,
                                 "macd_daily_period_count": 101,
@@ -989,7 +1022,7 @@ class RankDatasetTest(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["code"], "000001.SZ")
         self.assertEqual(rows[0]["env"], "strong")
-        self.assertEqual(rows[0]["signal_type"], "trend_start")
+        self.assertEqual(rows[0]["daily_macd_phase_type"], "rising")
         self.assertEqual(rows[0]["close_to_zxdkx_pct"], 1.25)
 
 
@@ -1322,7 +1355,7 @@ class RankDatasetTest(unittest.TestCase):
                             "code": "000001.SZ",
                             "factors": {
                                 "signal": "B2",
-                                "signal_type": "trend_start",
+                                "daily_macd_phase_type": "rising",
                                 "close_to_zxdkx_pct": 1.25,
                                 "near_ma25_support_flag": True,
                             },
@@ -1352,7 +1385,7 @@ class RankDatasetTest(unittest.TestCase):
         self.assertEqual(row["risk_flags"], "volume")
         self.assertEqual(row["signal"], "B2")
         self.assertEqual(row["close_to_zxdkx_pct"], 1.25)
-        self.assertEqual(row["signal_type"], "trend_start")
+        self.assertEqual(row["daily_macd_phase_type"], "rising")
         self.assertEqual(row["near_ma25_support_flag"], 1)
 
     def test_forward_labels_use_future_trade_bars(self):
@@ -1550,7 +1583,6 @@ class RankDatasetTest(unittest.TestCase):
                 "code": "000001.SZ",
                 "env": "neutral",
                 "method": "b2",
-                "signal_type": "manual_signal",
                 "daily_macd_phase_type": "manual_daily",
                 "weekly_daily_combo_type": "manual_combo",
                 "czsc_zs_region": "inside_upper_half",
@@ -1572,7 +1604,6 @@ class RankDatasetTest(unittest.TestCase):
         prices = {code: [{**row, "price_basis": "qfq"} for row in history] for code, history in prices.items()}
         rows = build_dataset_rows(selection_rows, prices)
 
-        self.assertEqual(rows[0]["signal_type"], "manual_signal")
         self.assertEqual(rows[0]["daily_macd_phase_type"], "manual_daily")
         self.assertEqual(rows[0]["weekly_daily_combo_type"], "manual_combo")
         self.assertEqual(rows[0]["czsc_zs_region"], "inside_upper_half")

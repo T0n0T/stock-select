@@ -486,7 +486,6 @@
       "training_categorical_columns": [
         "listing_board",
         "signal",
-        "signal_type",
         "daily_macd_phase_type",
         "daily_macd_wave_stage",
         "weekly_macd_phase_type",

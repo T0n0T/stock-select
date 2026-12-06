@@ -1,5 +1,4 @@
 pub mod market_regime;
-pub mod profiles;
 pub mod sentiment_cycle;
 
 use std::fs;

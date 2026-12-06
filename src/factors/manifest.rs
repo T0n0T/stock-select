@@ -65,7 +65,6 @@ const CZSC_BASE_CATEGORICAL_COLUMNS: &[&str] = &[
 const B2_EXTRA_CATEGORICAL_COLUMNS: &[&str] = &[
     "listing_board",
     "signal",
-    "signal_type",
     "daily_macd_phase_type",
     "daily_macd_wave_stage",
     "weekly_macd_phase_type",
@@ -693,6 +692,12 @@ mod tests {
             );
         }
 
+        assert!(
+            !manifest.methods["b2"]
+                .training_categorical_columns
+                .contains(&"signal_type".to_string())
+        );
+
         assert_eq!(manifest.methods["b2"].raw_factor_columns.len(), 350);
         assert_eq!(manifest.methods["scm"].raw_factor_columns.len(), 438);
         assert_eq!(manifest.methods["pbm"].raw_factor_columns.len(), 438);
@@ -702,12 +707,16 @@ mod tests {
     fn factor_manifest_exposes_czsc_and_stk_factor_pro_column_groups() {
         let manifest = build_factor_manifest();
         assert_eq!(manifest.czsc_categorical_columns.len(), 11);
-        assert!(manifest
-            .czsc_categorical_columns
-            .contains(&"czsc_weekly_status".to_string()));
+        assert!(
+            manifest
+                .czsc_categorical_columns
+                .contains(&"czsc_weekly_status".to_string())
+        );
         assert_eq!(manifest.stk_factor_pro_columns.len(), 72);
-        assert!(manifest
-            .stk_factor_pro_columns
-            .contains(&"free_to_float_share_pct".to_string()));
+        assert!(
+            manifest
+                .stk_factor_pro_columns
+                .contains(&"free_to_float_share_pct".to_string())
+        );
     }
 }

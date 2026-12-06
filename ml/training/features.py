@@ -29,7 +29,7 @@ NON_FEATURE_COLUMNS = {
     "llm_action",
     "risk_flags",
 } | set(rank_dataset_schema.MARKET_REGIME_CONTEXT_COLUMNS)
-SIGNAL_CATEGORICAL_COLUMNS = {"env", "signal", "signal_type"}
+SIGNAL_CATEGORICAL_COLUMNS = {"env", "signal"}
 MACD_CATEGORICAL_COLUMNS = {
     "daily_macd_phase_type",
     "daily_macd_wave_stage",
