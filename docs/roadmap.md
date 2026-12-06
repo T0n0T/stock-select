@@ -11,14 +11,14 @@
 - [x] 完成 2023-02 至 2026-11-20 的 SCM 候选/因子补齐和可用性检查，基于规则退出标签完成滚动验证并发布 EOD 模型 `20261123T114344Z`。
 - [x] 落地统一 Rust `market-regime`（双指数趋势 + TSP 4 维 0–100 环境分 + 4 阶段情绪周期 `launch/diffuse/climax/ebb`）与 `score_entry_policy` 情绪/水位/广度门控。
 - [x] 落地短窗滚动重训流水线（`stock-select-ml train rolling`）、Rust `BatchPreprocessor` + `LinearRankModel`（`linear_json` 双端误差 `< 1e-15`）、自动跳过横截面零方差指数列及 schema 重复列去重。
-- [x] 完成 PBM 3 年（2024–2026）与 SCM 3 年（2023–2026）滚动 OOF 与 AKQuant 对照实验，落地固定槽位资金管理（`--max-positions`），完成弱市专用模型与路由对照验证，并为 PBM 生产候选 `P2` 绑定 `G7_LaunchClimaxOnly` 门控。
+- [x] 完成 PBM `v13`（2024–2026，10,902 行）与 SCM `v13`（2024–2026，12,952 行）3 年滚动 OOF 与 AKQuant 固定槽位对照实验，完成弱市专用模型与路由对照验证；分别为 PBM 生产候选 `P2` 绑定 `G7_LaunchClimaxOnly`、为 SCM 生产候选 `S1` 绑定 `G3b_MinScore65`，双端误差均 `< 2e-15` 且通过 `dry-run-promote` 与 `12-01..12-03` 实盘前向验证。
 - [x] 升级 `review-list`：终端表格顶部展示市场状态/情绪/门控摘要，第五列显示 `开仓 / 原分` 或 `原分 / 归一`，补齐 `run` 与缓存路径的股票名称/行业；管道 TSV 保持纯六列兼容。
 - [x] 完成 `src/factors/b2_scoring.rs` 阶段一清理（移除零调用 verdict/watch 与死计算 `score_b2_volume_behavior`）、消除 `src/cache.rs` 6 条 `dead_code` 告警，并修复 `scripts/render_charts.py` 缺失 `six` 依赖。
 - [x] 收口 `ml/` 目录分层与命名语义债务：公共基础设施收敛进 `ml/core/`，跨层交易契约（`rule_exit`/`exit_indicators`/`score_gate`/`signal_bundle`）上提到 `ml/policy/` 消除 `training`/`model_ops` 对 `backtest` 的反向依赖，旧版 LightGBM 单轨隔离至 `ml/training/legacy/`，`training/labels.py` 语义重命名为 `training/target_utils.py`，`promote.py` 校验拆分至 `validate.py`，`native_parity.py` 升级为 `parity.py` 并提供 `model parity` CLI 别名；所有旧路径保留 `sys.modules` 兼容别名并新增 `tests/test_ml_architecture.py` 守护分层约束。
 
 ## 近期
 
-- [ ] 用校准结束日（`2026-11-30`）之后的新样本持续前推验证 PBM `P2 + G7 + Slot6` 与 SCM `C1 + G3b`（`v13` 重补数据后）的独立样本外表现。
+- [ ] 用校准结束日（`2026-11-30`）之后的新样本持续前推验证 PBM `P2 + G7 + Slot6` 与 SCM `S1 + G3b + Slot9` 的独立样本外表现。
 - [ ] 为 B2 补齐 `v13` dataset → `train rolling` → AKQuant 固定槽位验证，并评估 `b2_scoring.rs` 阶段二（消融移除 `signal_type` 与 `adjust_b2_bottom_repair_macd_phase` 后彻底删除 `b2_scoring.rs`）。
 - [ ] 构建统一的 `stock-select-ml dataset audit` 四层数据清洗体检 CLI。
 - [ ] 如重新处理单日耗时增长，先按阶段记录数据加载、缓存读写、因子计算和推理的耗时与峰值内存，再决定优化点。
