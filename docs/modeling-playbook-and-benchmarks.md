@@ -97,7 +97,29 @@ flowchart LR
 >
 > **SCM 弱市专用模型证伪（`SWK1`～`SWK4`，同 621 日 OOF）**：尽管 `SWK2_ICIR_rank_W180_ScoreLt65` 在 `score < 65` 内将 RankIC 从 `+0.041` 提升至 `+0.118`，但因顺势底池在弱市整体负贝塔且套牢仓位挤占强市启动槽位，单打弱市（`Slot9`）仅 `+5.23%`（回撤 `30.50%`，`SWK1/SWK3/SWK4` 均为 `-14.2% ~ -33.8%`），最优强弱路由 `Router(S1 + SWK2)_BlockEbb` 在 `Slot9` 仅 `+37.37%`（DD `18.98%`，Sharpe `0.741`；`Slot6` 跌至 `+4.56%`），全面弱于 `S1 + G3b` 弱市空仓（`+88.38%` / DD `13.09%` / Sharpe `1.501`）。至此 PBM 与 SCM 均证实弱市应坚决空仓守槽位。
 
-### 3.3 首次未碰过留出期实盘验收（`2026-12-01..2026-12-03`）
+### 3.3 B2 `v13` 2024–2026（`2024-01-02..2026-11-30`，19,332 行，688 候选日，3,992 只标的，30–32 折）
+
+**底池自然收益归因（无模型）**：
+- 按情绪周期：`climax +0.844%`（胜率 `43.0%`）| `launch +0.827%`（胜率 `42.8%`）| `diffuse -0.840%` | `ebb -0.412%`（`launch/climax` 与 `diffuse/ebb` 存在超过 `1.2%` 断层）
+- 按市场水位分：`score>=65 +0.561%` | `45<=score<65 -1.286%` | `score<45 -0.488%`
+- 按年份：`2024 +0.040%` | `2025 +0.480%` | `2026 -0.317%`
+
+**模型、门控与 `b2_scoring.rs` 阶段二消融对照（37 组 AKQuant 扣税费复利）**：
+
+| 方案 | 门控 | 仓位模式 | 3年收益 | 最大回撤 | Sharpe | 笔数 | 2024 / 2025 / 2026 | 备注 |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :--- | :--- |
+| **`B2_Ridge_zscore_W60_RegimeSim`** | **`G9_MinScore65_LaunchClimax`** | **固定 6 槽位** | **`+72.31%`** | **`26.53%`** | **`1.126`** | **436** | **`+21.7% / +41.4% / +0.0%`** | **综合最优推荐**，蚂蚁仓 `0.0%` |
+| `B2_Ridge_zscore_W60_RegimeSim` | `G3b_MinScore65` | 固定 6 槽位 | `+48.73%` | `22.09%` | `0.760` | 589 | `+3.1% / +32.5% / +8.2%` | 三年全正，回撤更低 |
+| `B2_Ridge_zscore_W60_RegimeSim` | `G7_LaunchClimaxOnly` | 固定 6 槽位 | `+45.33%` | `33.60%` | `0.784` | 466 | `+17.9% / +34.7% / -8.4%` | 需叠加 65 分水位控制 2026 |
+| `B2_Ridge_zscore_W60_RegimeSim` | `G0_NoGate` | 现金滚动(旧) | `-1.40%` | `47.95%` | `0.148` | 1802 | `+6.1% / +6.1% / -15.6%` | 裸跑大回撤无收益 |
+| `B1_Ridge_zscore_W60_HL40` | `G9_MinScore65_LaunchClimax` | 固定 6 槽位 | `+47.42%` | `26.50%` | `0.837` | 438 | `+14.7% / +28.8% / -0.2%` | 纯时间衰减弱于 `RegimeSim` |
+| `B4_ICIR_rank_W60_HL40` | `G9_MinScore65_LaunchClimax` | 固定 6 槽位 | `+6.75%` | `34.42%` | `0.235` | 440 | `+2.7% / +23.6% / -16.3%` | ICIR 在 B2 明显偏弱 |
+| `B5_LGBM_shallow_zscore_W60_HL40` | `G9_MinScore65_LaunchClimax` | 固定 6 槽位 | `-22.47%` | `31.44%` | `-0.429` | 428 | `-8.0% / +5.3% / -20.4%` | 裸跑 `-47.73%`，三策略均垫底 |
+| **`B2_NO_B2_SCORING`（消融组）** | `G3b` / `G7` | Slot9 / Slot6 | `+37.96%` / `+45.33%` | `17.53%` / `33.60%` | `0.771` / `0.784` | `734` / `466` | 与完整 `B2` **0.00% / 0 笔差异** | **彻底清除 `b2_scoring.rs` 铁证** |
+
+> **`b2_scoring.rs` 阶段二清理结论**：全 32 折滚动中，`trend_structure`、`price_position`、`previous_abnormal_move` 与 `signal_type` 被选中 **0/32 折**，`macd_phase` 仅 1/32 折；剔除全部手工评分后 OOF 与 AKQuant 组合表现与原版逐位一致。据此已彻底删除 `src/factors/b2_scoring.rs`、`src/environment/profiles.rs`、`adjust_b2_bottom_repair_macd_phase` 与 `signal_type`（保留 `map_b2_macd_phase_score` 供 `macd_state_phase_score` 兼容），`prod_B2_NO_B2_SCORING`（已绑定 `G9`）通过新二进制 `parity`（`max_abs_diff=1.33e-15`）与 `dry-run-promote --require-report`。
+
+### 3.4 首次未碰过留出期实盘验收（`2026-12-01..2026-12-03`）
 
 **PBM `P2_Ridge_zscore_W60_RegimeSim + G7_LaunchClimaxOnly`**：
 - `2026-12-01`（`ebb` 退潮，环境分 `16.94`）：`G7` 自动空仓拦截；裸跑 Top 5 至 `T+2` 亏损 `-0.95%`。
