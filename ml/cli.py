@@ -12,6 +12,7 @@ from .backtest import cli as backtest_cli
 from .dataset import rank_dataset
 from .diagnostics import controlled_rerank
 from .model_ops import archive as model_archive
+from .model_ops import bind_policy as model_bind_policy
 from .model_ops import parity as model_parity
 from .model_ops import promote as model_promote
 from .model_ops import status as model_status
@@ -63,6 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
     model_subparsers = model.add_subparsers(dest="command")
     model_status.add_parser(model_subparsers)
     model_archive.add_parser(model_subparsers)
+    model_bind_policy.add_bind_policy_parser(model_subparsers)
     model_promote.add_dry_run_promote_parser(model_subparsers)
     model_promote.add_promote_parser(model_subparsers)
     model_promote.add_rollback_parser(model_subparsers)
