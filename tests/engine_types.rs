@@ -80,3 +80,76 @@ fn display_preserves_raw_score_and_entry_assessment_from_ranked_artifact() {
     assert_eq!(value["raw_model_score"], serde_json::json!(-0.3));
     assert_eq!(value["entry_assessment"]["action"], "discard");
 }
+
+#[test]
+fn display_row_deserializes_without_llm_fields_and_round_trips_today_bar() {
+    use stock_select::engine::types::IntradayTodayBar;
+    use stock_select::intraday::{RawRtKRow, normalize_rt_k_rows};
+    use stock_select::model::INTRADAY_TODAY_BAR_PRICE_BASIS;
+
+    let minimal: DisplayRow = serde_json::from_value(json!({
+        "code": "600335.SH",
+        "name": "国机汽车",
+        "industry": "汽车服务",
+        "model_rank": 1,
+        "model_score": 1.0
+    }))
+    .unwrap();
+    assert!(minimal.llm_action.is_none());
+    assert!(minimal.llm_risk_flags.is_empty());
+    assert!(minimal.llm_comment.is_none());
+    assert!(minimal.today_bar.is_none());
+    assert!(
+        serde_json::to_value(&minimal)
+            .unwrap()
+            .get("today_bar")
+            .is_none()
+    );
+
+    let trade_date = NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
+    let snapshots = normalize_rt_k_rows(
+        vec![RawRtKRow::from_value(json!({
+            "ts_code": "600335.SH",
+            "name": "国机汽车",
+            "open": 10.12,
+            "high": 10.68,
+            "low": 10.05,
+            "close": 10.55,
+            "vol": 12845000.0,
+            "amount": 134562800.0,
+            "trade_time": "14:25:00"
+        }))],
+        trade_date,
+        "15:00:00",
+    )
+    .unwrap();
+    let bar = IntradayTodayBar::from_snapshot_row(&snapshots[0], Some(12.3456));
+    assert_eq!(bar.trade_date, trade_date);
+    assert_eq!(bar.quote_time, "2026-12-04T14:25:00+08:00");
+    assert_eq!(bar.price_basis, INTRADAY_TODAY_BAR_PRICE_BASIS);
+    assert_eq!(bar.ref_adj_factor, Some(12.3456));
+    assert!((bar.vol - 128450.0).abs() < 1e-9);
+    assert!((bar.amount - 134562.8).abs() < 1e-9);
+
+    let ranked = RankedCandidate {
+        code: "600335.SH".to_string(),
+        model_score: 1.0,
+        raw_model_score: Some(0.59),
+        entry_assessment: None,
+        model_rank: 1,
+        feature_vector_path: None,
+    };
+    let with_bar =
+        DisplayRow::from_ranked(&ranked, None, Some("国机汽车")).with_today_bar(Some(bar.clone()));
+    let encoded = serde_json::to_value(&with_bar).unwrap();
+    assert_eq!(
+        encoded["today_bar"]["quote_time"],
+        "2026-12-04T14:25:00+08:00"
+    );
+    assert_eq!(
+        encoded["today_bar"]["price_basis"],
+        "raw_live_asof_pick_date"
+    );
+    let decoded: DisplayRow = serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded.today_bar, Some(bar));
+}

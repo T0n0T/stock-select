@@ -1495,6 +1495,7 @@ mod tests {
                 llm_action: None,
                 llm_risk_flags: Vec::new(),
                 llm_comment: None,
+                today_bar: None,
             },
             DisplayRow {
                 code: "000002.SZ".to_string(),
@@ -1507,6 +1508,7 @@ mod tests {
                 llm_action: None,
                 llm_risk_flags: Vec::new(),
                 llm_comment: None,
+                today_bar: None,
             },
             DisplayRow {
                 code: "000004.SZ".to_string(),
@@ -1519,6 +1521,7 @@ mod tests {
                 llm_action: None,
                 llm_risk_flags: Vec::new(),
                 llm_comment: None,
+                today_bar: None,
             },
         ];
 
@@ -1565,6 +1568,7 @@ mod tests {
             llm_action: None,
             llm_risk_flags: Vec::new(),
             llm_comment: None,
+            today_bar: None,
         }];
 
         fill_review_list_names(&mut rows, Some("   "), |_duckdb_path, _codes| {

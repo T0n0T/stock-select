@@ -189,6 +189,7 @@ fn should_extract_top_level_factor(key: &str, value: &Value) -> bool {
             | "history"
             | "history_source"
             | "raw_payload"
+            | "today_bar"
     ) && matches!(
         value,
         Value::Number(_) | Value::String(_) | Value::Bool(_) | Value::Null

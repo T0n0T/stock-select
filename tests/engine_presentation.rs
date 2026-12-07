@@ -13,6 +13,7 @@ fn row(code: &str, rank: usize, score: f64) -> DisplayRow {
         llm_action: None,
         llm_risk_flags: vec![],
         llm_comment: None,
+        today_bar: None,
     }
 }
 

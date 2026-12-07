@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "run_id": "20261204T093512104Z-a1b2c3d4",
+  "method": "pbm",
+  "artifact_key": "2026-12-04.intraday",
+  "provenance": {
+    "factor_library_version": "rust-factor-library-v13",
+    "prepared_schema_version": 21
+  },
+  "rows": [
+    {
+      "code": "600335.SH",
+      "name": null,
+      "industry": null,
+      "model_rank": 1,
+      "model_score": 1.0,
+      "today_bar": {
+        "trade_date": "2026-12-04",
+        "quote_time": "2026-12-04T14:25:00+08:00",
+        "price_basis": "raw_live_asof_pick_date",
+        "ref_adj_factor": 12.3456,
+        "open": 10.12,
+        "high": 10.68,
+        "low": 10.05,
+        "close": 10.55,
+        "vol": 128450.0,
+        "amount": 134562.8
+      }
+    }
+  ]
+}

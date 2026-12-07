@@ -114,6 +114,101 @@ class DatasetLabelsAndLoaderTest(unittest.TestCase):
                         self.assertEqual(rows, [])
                         self.assertEqual(warnings, [f"invalid_selection_json:{select_dir / bad_file}"])
 
+    def test_load_selection_rows_prefers_run_factors_source_and_rejects_run_id_mismatch(self):
+        from ml.dataset.loader import CandidateFactorLoader
+        from ml.dataset.rank_dataset import EXPECTED_FACTOR_ARTIFACT_VERSION, EXPECTED_FACTOR_LIBRARY_VERSION
+
+        loader = CandidateFactorLoader()
+        pick_date = "2026-12-04"
+        code = "600335.SH"
+        run_id = "20261204T093512104Z-a1b2c3d4"
+        factors_source = f"factors/{pick_date}.pbm/runs/{run_id}.factors.json"
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            runtime_root = Path(temp_dir)
+            select_dir = runtime_root / "select" / f"{pick_date}.pbm"
+            runs_factor_dir = runtime_root / "factors" / f"{pick_date}.pbm" / "runs"
+            select_dir.mkdir(parents=True)
+            runs_factor_dir.mkdir(parents=True)
+
+            # Main factors.json overwritten with different value (simulating screen --export-factors)
+            (runtime_root / "factors" / f"{pick_date}.pbm" / "factors.json").write_text(
+                json.dumps({
+                    "artifact_version": EXPECTED_FACTOR_ARTIFACT_VERSION,
+                    "factor_library_version": EXPECTED_FACTOR_LIBRARY_VERSION,
+                    "rows": [{"code": code, "factors": {"close_to_ma25_pct": 99.0}}],
+                }),
+                encoding="utf-8",
+            )
+            # Run-isolated snapshot holds the actual values used during run_selection
+            (runtime_root / factors_source).write_text(
+                json.dumps({
+                    "artifact_version": EXPECTED_FACTOR_ARTIFACT_VERSION,
+                    "factor_library_version": EXPECTED_FACTOR_LIBRARY_VERSION,
+                    "run_id": run_id,
+                    "rows": [{"code": code, "factors": {"close_to_ma25_pct": 1.75}}],
+                }),
+                encoding="utf-8",
+            )
+            run_payload = {
+                "schema_version": 1,
+                "run_id": run_id,
+                "method": "pbm",
+                "artifact_key": pick_date,
+                "factors_source": factors_source,
+                "environment": {"state": "weak"},
+            }
+            display_payload = {
+                "schema_version": 1,
+                "run_id": run_id,
+                "method": "pbm",
+                "artifact_key": pick_date,
+                "rows": [
+                    {
+                        "code": code,
+                        "name": None,
+                        "industry": None,
+                        "model_rank": 1,
+                        "model_score": 1.0,
+                        "today_bar": {
+                            "trade_date": pick_date,
+                            "quote_time": f"{pick_date}T14:25:00+08:00",
+                            "price_basis": "raw_live_asof_pick_date",
+                            "open": 10.0,
+                            "high": 10.5,
+                            "low": 9.9,
+                            "close": 10.4,
+                            "vol": 1000.0,
+                            "amount": 1040.0,
+                        },
+                    }
+                ],
+            }
+            (select_dir / "run.json").write_text(json.dumps(run_payload), encoding="utf-8")
+            (select_dir / "display.json").write_text(json.dumps(display_payload), encoding="utf-8")
+
+            rows, warnings = loader.load_selection_rows(
+                runtime_root, method="pbm", start_date=pick_date, end_date=pick_date
+            )
+            self.assertEqual(warnings, [])
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["code"], code)
+            self.assertEqual(rows[0]["close_to_ma25_pct"], 1.75)
+            self.assertEqual(rows[0]["llm_action"], "")
+            self.assertEqual(rows[0]["risk_flags"], "")
+
+            # Cross-batch run_id mismatch between run.json and display.json must be rejected.
+            mismatched_display = {**display_payload, "run_id": "20261204T100000000Z-ffffffff"}
+            (select_dir / "display.json").write_text(json.dumps(mismatched_display), encoding="utf-8")
+            rows, warnings = loader.load_selection_rows(
+                runtime_root, method="pbm", start_date=pick_date, end_date=pick_date
+            )
+            self.assertEqual(rows, [])
+            self.assertTrue(
+                any(w.startswith("cross_batch_run_id_mismatch:") for w in warnings),
+                f"expected mismatch warning, got {warnings}",
+            )
+
     def test_dataset_summary_records_label_scheme(self):
         from ml.dataset.builder import RankDatasetBuilder
         from ml.dataset.labels import LABEL_SCHEME_EQUAL_QUARTILE, LABEL_SCHEME_LEGACY

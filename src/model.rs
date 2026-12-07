@@ -244,6 +244,70 @@ pub struct Candidate {
     pub signal: Option<String>,
 }
 
+pub const INTRADAY_TODAY_BAR_PRICE_BASIS: &str = "raw_live_asof_pick_date";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IntradayTodayBar {
+    pub trade_date: NaiveDate,
+    pub quote_time: String,
+    pub price_basis: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_adj_factor: Option<f64>,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    pub vol: f64,
+    pub amount: f64,
+}
+
+impl IntradayTodayBar {
+    pub fn from_snapshot_row(
+        row: &crate::intraday::IntradaySnapshotRow,
+        ref_adj_factor: Option<f64>,
+    ) -> Self {
+        Self {
+            trade_date: row.trade_date,
+            quote_time: format_shanghai_quote_time(row.trade_date, &row.trade_time),
+            price_basis: INTRADAY_TODAY_BAR_PRICE_BASIS.to_string(),
+            ref_adj_factor: ref_adj_factor.filter(|value| value.is_finite() && *value > 0.0),
+            open: row.open,
+            high: row.high,
+            low: row.low,
+            close: row.close,
+            vol: row.vol,
+            amount: row.amount,
+        }
+    }
+}
+
+pub fn format_shanghai_quote_time(trade_date: NaiveDate, raw_trade_time: &str) -> String {
+    let trimmed = raw_trade_time.trim();
+    if trimmed.is_empty() {
+        return format!("{trade_date}T15:00:00+08:00");
+    }
+    if trimmed.contains('T') {
+        if trimmed.ends_with('Z') || trimmed.ends_with('z') || has_utc_offset_suffix(trimmed) {
+            return trimmed.to_string();
+        }
+        return format!("{trimmed}+08:00");
+    }
+    if let Some((date_part, time_part)) = trimmed.split_once(' ') {
+        let time_part = time_part.trim();
+        if !date_part.trim().is_empty() && !time_part.is_empty() {
+            return format!("{}T{time_part}+08:00", date_part.trim());
+        }
+    }
+    format!("{trade_date}T{trimmed}+08:00")
+}
+
+fn has_utc_offset_suffix(timestamp: &str) -> bool {
+    let Some((_date, time)) = timestamp.split_once('T') else {
+        return false;
+    };
+    time.contains('+') || time.contains('-')
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScreenResult {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -264,6 +328,8 @@ pub struct ScreenResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub screen_version: Option<u32>,
     pub candidates: Vec<Candidate>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub intraday_bars: BTreeMap<String, IntradayTodayBar>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generated_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

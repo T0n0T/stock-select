@@ -410,6 +410,7 @@ mod tests {
             llm_action: Some("KEEP".into()),
             llm_risk_flags: Vec::new(),
             llm_comment: None,
+            today_bar: None,
         }
     }
 
@@ -425,6 +426,7 @@ mod tests {
             llm_action: None,
             llm_risk_flags: Vec::new(),
             llm_comment: None,
+            today_bar: None,
         }
     }
 

@@ -11,7 +11,8 @@ use crate::cache::{
 };
 use crate::db::fetch_instrument_info;
 use crate::engine::artifacts::{
-    ArtifactProvenance, ArtifactStore, SelectionRunPaths, artifact_key_for_run, sha256_bytes_hex,
+    ArtifactFileRef, ArtifactProvenance, ArtifactStore, SelectionArtifactManifest,
+    SelectionRunPaths, artifact_key_for_run, generate_run_id, sha256_bytes_hex,
 };
 use crate::engine::candidates::{
     CandidateFactorProvider, CandidatePayloadFactorProvider, candidate_from_json,
@@ -28,13 +29,12 @@ use crate::engine::types::{
     DisplayRow, FactorRow, FactorValue, RankedCandidate, SelectionCandidate,
 };
 use crate::environment::ResolvedEnvironment;
+use crate::factors::artifact::FactorArtifactWriter;
 use crate::factors::market_state::MarketStateByDateAccumulator;
-use crate::factors::registry::{
-    build_candidate_factor_rows_with_market_state, write_factor_artifact_with_db_data_gaps,
-};
+use crate::factors::registry::build_candidate_factor_rows_with_market_state;
 use crate::factors::series::FactorList;
 use crate::methods::{EnrichContext, enrichers_for_required_features, method_spec};
-use crate::model::{Candidate, DbDataGap, Method, PreparedDataset, PreparedRow};
+use crate::model::{Candidate, DbDataGap, IntradayTodayBar, Method, PreparedDataset, PreparedRow};
 use crate::review::fill_missing_display_instrument_info;
 use crate::screening::load_db_native_prepared_window;
 
@@ -59,6 +59,7 @@ pub struct SelectionRunRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectionRunResult {
     pub artifact_key: String,
+    pub run_id: String,
     pub run_dir: PathBuf,
     pub rows: usize,
 }
@@ -87,8 +88,11 @@ pub fn run_selection(request: SelectionRunRequest) -> anyhow::Result<SelectionRu
         model_artifacts.metadata_path.as_deref(),
         request.method,
     )?;
-    let mut candidates =
-        read_candidates(&request.candidates_path, request.pick_date, request.method)?;
+    let (mut candidates, intraday_bars) = read_candidates_with_intraday_bars(
+        &request.candidates_path,
+        request.pick_date,
+        request.method,
+    )?;
     inject_environment_factor(&mut candidates, request.environment.as_ref());
     eprintln!(
         "[selection] loaded candidates rows={} source={}",
@@ -154,19 +158,20 @@ pub fn run_selection(request: SelectionRunRequest) -> anyhow::Result<SelectionRu
             );
         }
     }
+    let run_id = generate_run_id();
     let empty_db_data_gaps = BTreeMap::new();
     let db_data_gaps = prepared_context
         .as_ref()
         .map(|context| &context.db_data_gaps)
         .unwrap_or(&empty_db_data_gaps);
-    write_factor_artifact_with_db_data_gaps(
-        &request.runtime_root,
-        request.method,
-        &artifact_key,
+    let factor_writer =
+        FactorArtifactWriter::new(&request.runtime_root, request.method, &artifact_key);
+    factor_writer.write_with_db_data_gaps(
         &factors,
         Some(&request.candidates_path),
         db_data_gaps,
     )?;
+    let factor_snapshot = factor_writer.write_run_snapshot(&run_id, &factors)?;
     let (mut ranked, feature_vectors) = rank_candidates(
         &candidates,
         &factors,
@@ -218,7 +223,11 @@ pub fn run_selection(request: SelectionRunRequest) -> anyhow::Result<SelectionRu
         ranked.len(),
         feature_vectors.len()
     );
-    let mut display = display_rows(&candidates, &ranked);
+    let mut display = display_rows_with_intraday_bars(
+        &candidates,
+        &ranked,
+        request.intraday.then_some(&intraday_bars),
+    );
     fill_display_instrument_info_best_effort(&mut display, &request.duckdb_path);
 
     let provenance = match model.as_ref() {
@@ -226,6 +235,65 @@ pub fn run_selection(request: SelectionRunRequest) -> anyhow::Result<SelectionRu
         None => ArtifactProvenance::current(None),
     };
     let store = ArtifactStore::new(&request.runtime_root);
+    let candidates_ref = store.write_enveloped_with_run_id(
+        &paths.candidates_path(),
+        request.method,
+        &artifact_key,
+        &run_id,
+        provenance.clone(),
+        json!({ "rows": candidates }),
+    )?;
+    let select_factors_ref = store.write_enveloped_with_run_id(
+        &paths.factors_path(),
+        request.method,
+        &artifact_key,
+        &run_id,
+        provenance.clone(),
+        json!({ "rows": factors }),
+    )?;
+    let ranked_ref = store.write_enveloped_with_run_id(
+        &paths.ranked_path(),
+        request.method,
+        &artifact_key,
+        &run_id,
+        provenance.clone(),
+        json!({ "rows": ranked }),
+    )?;
+    let feature_vectors_ref = if !feature_vectors.is_empty() {
+        Some(store.write_enveloped_with_run_id(
+            &paths.feature_vectors_path(),
+            request.method,
+            &artifact_key,
+            &run_id,
+            provenance.clone(),
+            json!({ "rows": feature_vectors }),
+        )?)
+    } else {
+        if paths.feature_vectors_path().exists() {
+            std::fs::remove_file(paths.feature_vectors_path())?;
+        }
+        None
+    };
+    let display_ref = store.write_enveloped_with_run_id(
+        &paths.display_path(),
+        request.method,
+        &artifact_key,
+        &run_id,
+        provenance.clone(),
+        json!({ "rows": display }),
+    )?;
+
+    let artifacts_manifest = SelectionArtifactManifest {
+        display: display_ref,
+        ranked: ranked_ref,
+        candidates: candidates_ref,
+        feature_vectors: feature_vectors_ref,
+        factors: ArtifactFileRef {
+            path: factor_snapshot.relative_path.clone(),
+            sha256: factor_snapshot.sha256.clone(),
+        },
+        select_factors: Some(select_factors_ref),
+    };
     let mut run_payload = json!({
         "intraday": request.intraday,
         "pick_date": request.pick_date,
@@ -233,6 +301,8 @@ pub fn run_selection(request: SelectionRunRequest) -> anyhow::Result<SelectionRu
         "metadata_path": model_artifacts.metadata_path,
         "score_entry_policy": entry_binding.as_ref().map(|(policy, _)| policy),
         "candidate_source": display_candidate_source(&request.runtime_root, &request.candidates_path),
+        "factors_source": factor_snapshot.relative_path,
+        "artifacts": artifacts_manifest,
         "environment": {
             "state": request.environment.as_ref().map(|env| env.state.as_str()),
             "reason": request.environment.as_ref().and_then(|env| env.reason.as_deref()),
@@ -253,57 +323,27 @@ pub fn run_selection(request: SelectionRunRequest) -> anyhow::Result<SelectionRu
     if let (Some(regime), Some(object)) = (&market_regime, run_payload.as_object_mut()) {
         object.insert("market_env_score".to_string(), json!(regime.env_score));
     }
-    store.write_enveloped(
+    // 最终原子发布 run.json 作为整批提交清单。
+    store.write_enveloped_with_run_id(
         &paths.run_path(),
         request.method,
         &artifact_key,
-        provenance.clone(),
+        &run_id,
+        provenance,
         run_payload,
     )?;
-    store.write_enveloped(
-        &paths.candidates_path(),
-        request.method,
-        &artifact_key,
-        provenance.clone(),
-        json!({ "rows": candidates }),
-    )?;
-    store.write_enveloped(
-        &paths.factors_path(),
-        request.method,
-        &artifact_key,
-        provenance.clone(),
-        json!({ "rows": factors }),
-    )?;
-    store.write_enveloped(
-        &paths.ranked_path(),
-        request.method,
-        &artifact_key,
-        provenance.clone(),
-        json!({ "rows": ranked }),
-    )?;
-    if !feature_vectors.is_empty() {
-        store.write_enveloped(
-            &paths.feature_vectors_path(),
-            request.method,
-            &artifact_key,
-            provenance.clone(),
-            json!({ "rows": feature_vectors }),
-        )?;
+    if let Err(err) = factor_writer.prune_superseded_run_snapshots(&run_id) {
+        eprintln!("[selection] warning: failed to prune superseded factor snapshots: {err:#}");
     }
-    store.write_enveloped(
-        &paths.display_path(),
-        request.method,
-        &artifact_key,
-        provenance,
-        json!({ "rows": display }),
-    )?;
     eprintln!(
-        "[selection] wrote artifacts dir={}",
-        paths.run_dir.display()
+        "[selection] wrote artifacts dir={} run_id={}",
+        paths.run_dir.display(),
+        run_id
     );
 
     Ok(SelectionRunResult {
         artifact_key,
+        run_id,
         run_dir: paths.run_dir,
         rows: ranked.len(),
     })
@@ -347,16 +387,27 @@ fn inject_environment_factor(
     }
 }
 
+#[cfg(test)]
 fn read_candidates(
     path: &Path,
     pick_date: NaiveDate,
     method: Method,
 ) -> anyhow::Result<Vec<SelectionCandidate>> {
+    read_candidates_with_intraday_bars(path, pick_date, method).map(|(candidates, _)| candidates)
+}
+
+fn read_candidates_with_intraday_bars(
+    path: &Path,
+    pick_date: NaiveDate,
+    method: Method,
+) -> anyhow::Result<(Vec<SelectionCandidate>, BTreeMap<String, IntradayTodayBar>)> {
     #[derive(serde::Deserialize)]
     struct ScreenCandidates {
         method: Method,
         pick_date: NaiveDate,
         candidates: Vec<Value>,
+        #[serde(default)]
+        intraday_bars: BTreeMap<String, IntradayTodayBar>,
     }
 
     let payload: ScreenCandidates = serde_json::from_slice(&std::fs::read(path)?)?;
@@ -368,11 +419,23 @@ fn read_candidates(
         payload.pick_date == pick_date,
         "candidate pick_date does not match {pick_date}"
     );
-    payload
+    let mut intraday_bars = payload.intraday_bars;
+    let candidates = payload
         .candidates
         .iter()
-        .map(|row| candidate_from_json(row, pick_date, method))
-        .collect()
+        .map(|row| {
+            let candidate = candidate_from_json(row, pick_date, method)?;
+            if !intraday_bars.contains_key(&candidate.code)
+                && let Some(bar_val) = row.get("today_bar")
+                && !bar_val.is_null()
+            {
+                let bar: IntradayTodayBar = serde_json::from_value(bar_val.clone())?;
+                intraday_bars.insert(candidate.code.clone(), bar);
+            }
+            Ok(candidate)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok((candidates, intraday_bars))
 }
 
 fn display_candidate_source(runtime_root: &Path, candidates_path: &Path) -> String {
@@ -945,9 +1008,10 @@ fn route_context(row: &FactorRow, intraday: bool) -> BTreeMap<String, Option<Str
     context
 }
 
-fn display_rows(
+fn display_rows_with_intraday_bars(
     candidates: &[SelectionCandidate],
     ranked_rows: &[RankedCandidate],
+    intraday_bars: Option<&BTreeMap<String, IntradayTodayBar>>,
 ) -> Vec<DisplayRow> {
     let name_by_code = candidates
         .iter()
@@ -957,6 +1021,7 @@ fn display_rows(
     ranked_rows
         .iter()
         .map(|ranked| {
+            let today_bar = intraday_bars.and_then(|bars| bars.get(&ranked.code).cloned());
             DisplayRow::from_ranked(
                 ranked,
                 None,
@@ -964,6 +1029,7 @@ fn display_rows(
                     .get(ranked.code.as_str())
                     .and_then(|name| *name),
             )
+            .with_today_bar(today_bar)
         })
         .collect()
 }

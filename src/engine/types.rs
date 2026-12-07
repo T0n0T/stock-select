@@ -4,6 +4,7 @@ use serde_json::Value;
 
 use crate::engine::entry::EntryAssessment;
 pub use crate::factors::types::{FactorRow, FactorValue};
+pub use crate::model::IntradayTodayBar;
 use crate::model::Method;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -52,10 +53,14 @@ pub struct DisplayRow {
     pub raw_model_score: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_assessment: Option<EntryAssessment>,
+    #[serde(default)]
     pub llm_action: Option<String>,
+    #[serde(default)]
     pub llm_risk_flags: Vec<String>,
     #[serde(default)]
     pub llm_comment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub today_bar: Option<IntradayTodayBar>,
 }
 
 impl DisplayRow {
@@ -77,6 +82,12 @@ impl DisplayRow {
                 .map(|item| item.llm_risk_flags.clone())
                 .unwrap_or_default(),
             llm_comment: annotation.and_then(|item| item.llm_comment.clone()),
+            today_bar: None,
         }
+    }
+
+    pub fn with_today_bar(mut self, today_bar: Option<IntradayTodayBar>) -> Self {
+        self.today_bar = today_bar;
+        self
     }
 }

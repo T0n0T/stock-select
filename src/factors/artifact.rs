@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+#[cfg(test)]
+use crate::engine::artifacts::write_atomic_bytes_with_ops;
+use crate::engine::artifacts::{sha256_bytes_hex, write_atomic_bytes};
 use crate::factors::types::{FactorRow, FactorValue};
 use crate::model::{DbDataGap, Method};
 
@@ -12,10 +13,38 @@ pub const FACTOR_ARTIFACT_VERSION: u32 = 2;
 pub const FACTOR_LIBRARY_VERSION: &str = "rust-factor-library-v13";
 pub(crate) const SW_L2_MEMBERSHIP_SOURCE: &str = "index_sw_member";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FactorRunSnapshot {
+    pub path: PathBuf,
+    pub relative_path: String,
+    pub sha256: String,
+}
+
 pub fn factor_artifact_dir(runtime_root: &Path, method: Method, artifact_key: &str) -> PathBuf {
     runtime_root
         .join("factors")
         .join(format!("{}.{}", artifact_key, method.as_str()))
+}
+
+pub fn factor_run_snapshots_dir(
+    runtime_root: &Path,
+    method: Method,
+    artifact_key: &str,
+) -> PathBuf {
+    factor_artifact_dir(runtime_root, method, artifact_key).join("runs")
+}
+
+pub fn validate_run_id(run_id: &str) -> anyhow::Result<()> {
+    if run_id.is_empty()
+        || run_id.starts_with('.')
+        || run_id.contains("..")
+        || !run_id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+    {
+        anyhow::bail!("invalid run_id: {run_id:?}");
+    }
+    Ok(())
 }
 
 pub struct FactorArtifactWriter<'a> {
@@ -68,6 +97,7 @@ impl<'a> FactorArtifactWriter<'a> {
                 artifact_version: FACTOR_ARTIFACT_VERSION,
                 factor_library_version: FACTOR_LIBRARY_VERSION,
                 method: self.method.as_str(),
+                run_id: None,
                 rows: sorted_rows,
             },
         )?;
@@ -98,6 +128,75 @@ impl<'a> FactorArtifactWriter<'a> {
         )?;
         Ok(dir)
     }
+
+    /// 原子写出绑定到单次 `run_id` 的不可变因子快照，避免被并发 `screen --export-factors` 覆盖。
+    pub fn write_run_snapshot(
+        &self,
+        run_id: &str,
+        rows: &[FactorRow],
+    ) -> anyhow::Result<FactorRunSnapshot> {
+        validate_run_id(run_id)?;
+        let runs_dir = factor_run_snapshots_dir(self.runtime_root, self.method, self.artifact_key);
+        std::fs::create_dir_all(&runs_dir)?;
+        let file_name = format!("{run_id}.factors.json");
+        let path = runs_dir.join(&file_name);
+        let sorted_rows = SortedFactorRows(
+            rows.iter()
+                .map(|row| SortedFactorRow {
+                    code: &row.code,
+                    diagnostics: &row.diagnostics,
+                    factors: &row.factors,
+                    method: row.method,
+                })
+                .collect(),
+        );
+        let sha256 = write_pretty_json_file(
+            &path,
+            &FactorArtifactFile {
+                artifact_key: self.artifact_key,
+                artifact_version: FACTOR_ARTIFACT_VERSION,
+                factor_library_version: FACTOR_LIBRARY_VERSION,
+                method: self.method.as_str(),
+                run_id: Some(run_id),
+                rows: sorted_rows,
+            },
+        )?;
+        let relative_path = format!(
+            "factors/{}.{}/runs/{file_name}",
+            self.artifact_key,
+            self.method.as_str()
+        );
+        Ok(FactorRunSnapshot {
+            path,
+            relative_path,
+            sha256,
+        })
+    }
+
+    /// 在最终批次清单发布后，清理同一日期方法下已被替代的旧 `run_id` 因子快照。
+    pub fn prune_superseded_run_snapshots(&self, active_run_id: &str) -> anyhow::Result<usize> {
+        validate_run_id(active_run_id)?;
+        let runs_dir = factor_run_snapshots_dir(self.runtime_root, self.method, self.artifact_key);
+        if !runs_dir.exists() {
+            return Ok(0);
+        }
+        let active_name = format!("{active_run_id}.factors.json");
+        let mut removed = 0;
+        for entry in std::fs::read_dir(&runs_dir)? {
+            let path = entry?.path();
+            let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+                continue;
+            };
+            if name == active_name || !name.ends_with(".factors.json") {
+                continue;
+            }
+            if path.is_file() {
+                std::fs::remove_file(&path)?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
 }
 
 pub fn write_factor_artifact(
@@ -125,14 +224,13 @@ pub fn write_factor_artifact_with_db_data_gaps(
     )
 }
 
-fn write_pretty_json_file<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<()> {
-    let file = File::create(path)?;
-    let writer = BufWriter::new(file);
+fn write_pretty_json_file<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<String> {
+    let mut bytes = Vec::new();
     let formatter = serde_json::ser::PrettyFormatter::with_indent(b"  ");
-    let mut serializer = serde_json::Serializer::with_formatter(writer, formatter);
+    let mut serializer = serde_json::Serializer::with_formatter(&mut bytes, formatter);
     value.serialize(&mut serializer)?;
-    serializer.into_inner().flush()?;
-    Ok(())
+    write_atomic_bytes(path, &bytes)?;
+    Ok(sha256_bytes_hex(&bytes))
 }
 
 #[derive(Serialize)]
@@ -141,6 +239,8 @@ struct FactorArtifactFile<'a> {
     artifact_version: u32,
     factor_library_version: &'static str,
     method: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run_id: Option<&'a str>,
     rows: SortedFactorRows<'a>,
 }
 
@@ -319,4 +419,119 @@ mod tests {
         "  ]\n",
         "}"
     );
+
+    #[test]
+    fn atomic_factor_write_preserves_existing_file_and_cleans_temp_on_write_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("factors.json");
+        std::fs::write(&target, b"original-factors").unwrap();
+
+        let mut observed_temp = None;
+        let err = write_atomic_bytes_with_ops(
+            &target,
+            b"new-factors",
+            |temp_path, _bytes| {
+                std::fs::write(temp_path, b"partial-corrupt")?;
+                observed_temp = Some(temp_path.to_path_buf());
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "simulated write failure",
+                ))
+            },
+            |_from, _to| panic!("rename must not run after write error"),
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("simulated write failure"));
+        assert!(!observed_temp.unwrap().exists());
+        assert_eq!(std::fs::read(&target).unwrap(), b"original-factors");
+    }
+
+    #[test]
+    fn atomic_factor_write_preserves_existing_file_and_cleans_temp_on_rename_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("factors.json");
+        std::fs::write(&target, b"original-factors").unwrap();
+
+        let mut observed_temp = None;
+        let err = write_atomic_bytes_with_ops(
+            &target,
+            b"new-factors",
+            |temp_path, bytes| {
+                std::fs::write(temp_path, bytes)?;
+                observed_temp = Some(temp_path.to_path_buf());
+                Ok(())
+            },
+            |_from, _to| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated rename failure",
+                ))
+            },
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("simulated rename failure"));
+        assert!(!observed_temp.unwrap().exists());
+        assert_eq!(std::fs::read(&target).unwrap(), b"original-factors");
+    }
+
+    #[test]
+    fn run_snapshot_is_isolated_from_main_factors_overwrite_and_prunes_superseded_runs() {
+        let temp = tempfile::tempdir().unwrap();
+        let writer = FactorArtifactWriter::new(temp.path(), Method::Pbm, "2026-12-04");
+        let rows_run_1 = test_rows();
+        let mut rows_screen_overwrite = test_rows();
+        rows_screen_overwrite[0]
+            .factors
+            .insert("close".to_string(), FactorValue::Number(99.99));
+
+        let snap_1 = writer
+            .write_run_snapshot("20261204T093000000Z-aaaa1111", &rows_run_1)
+            .unwrap();
+        assert_eq!(
+            snap_1.relative_path,
+            "factors/2026-12-04.pbm/runs/20261204T093000000Z-aaaa1111.factors.json"
+        );
+        assert!(snap_1.path.exists());
+        assert_eq!(
+            crate::engine::artifacts::sha256_file_hex(&snap_1.path).unwrap(),
+            snap_1.sha256
+        );
+        let snap_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&snap_1.path).unwrap()).unwrap();
+        assert_eq!(snap_json["run_id"], "20261204T093000000Z-aaaa1111");
+        assert_eq!(snap_json["rows"][0]["factors"]["close"], 12.34);
+
+        // Simulated concurrent `screen --export-factors` overwriting main factors.json
+        writer.write(&rows_screen_overwrite, None).unwrap();
+        let main_json: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(
+                factor_artifact_dir(temp.path(), Method::Pbm, "2026-12-04").join("factors.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(main_json["rows"][0]["factors"]["close"], 99.99);
+        // Run snapshot remains completely intact with original sha256
+        assert_eq!(
+            crate::engine::artifacts::sha256_file_hex(&snap_1.path).unwrap(),
+            snap_1.sha256
+        );
+
+        // Second run snapshot + prune supersedes only snap_1
+        let snap_2 = writer
+            .write_run_snapshot("20261204T093500000Z-bbbb2222", &rows_screen_overwrite)
+            .unwrap();
+        let pruned = writer
+            .prune_superseded_run_snapshots("20261204T093500000Z-bbbb2222")
+            .unwrap();
+        assert_eq!(pruned, 1);
+        assert!(!snap_1.path.exists());
+        assert!(snap_2.path.exists());
+
+        // Reject unsafe run_id containing path separators or traversal
+        assert!(writer.write_run_snapshot("../escape", &rows_run_1).is_err());
+        assert!(writer.write_run_snapshot("", &rows_run_1).is_err());
+    }
 }

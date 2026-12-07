@@ -396,3 +396,108 @@ fn artifact_store_atomic_write_cleans_up_temp_file_on_real_filesystem_failures()
         }
     }
 }
+
+#[test]
+fn artifact_store_writes_run_id_manifest_and_detects_cross_batch_mismatch() {
+    use stock_select::engine::artifacts::{
+        ArtifactFileRef, ArtifactProvenance, ArtifactStore, SelectionArtifactManifest,
+        generate_run_id,
+    };
+    use stock_select::factors::artifact::FactorArtifactWriter;
+    use stock_select::factors::types::{FactorRow, FactorValue};
+
+    let root = tempfile::tempdir().unwrap();
+    let store = ArtifactStore::new(root.path());
+    let paths = store.run_paths(Method::Pbm, "2026-12-04");
+    let run_id_1 = generate_run_id();
+    let run_id_2 = generate_run_id();
+    assert_ne!(run_id_1, run_id_2);
+
+    let provenance = ArtifactProvenance::current(Some("b".repeat(64)));
+    let display_ref = store
+        .write_enveloped_with_run_id(
+            &paths.display_path(),
+            Method::Pbm,
+            "2026-12-04",
+            &run_id_1,
+            provenance.clone(),
+            json!({"rows": [{"code": "600335.SH", "model_rank": 1, "model_score": 1.0}]}),
+        )
+        .unwrap();
+    let ranked_ref = store
+        .write_enveloped_with_run_id(
+            &paths.ranked_path(),
+            Method::Pbm,
+            "2026-12-04",
+            &run_id_1,
+            provenance.clone(),
+            json!({"rows": [{"code": "600335.SH", "model_rank": 1, "model_score": 1.0}]}),
+        )
+        .unwrap();
+    let candidates_ref = store
+        .write_enveloped_with_run_id(
+            &paths.candidates_path(),
+            Method::Pbm,
+            "2026-12-04",
+            &run_id_1,
+            provenance.clone(),
+            json!({"rows": []}),
+        )
+        .unwrap();
+    let mut factor_row = FactorRow::new("600335.SH", Method::Pbm);
+    factor_row
+        .factors
+        .insert("close".to_string(), FactorValue::Number(10.5));
+    let factor_snap = FactorArtifactWriter::new(root.path(), Method::Pbm, "2026-12-04")
+        .write_run_snapshot(&run_id_1, &[factor_row])
+        .unwrap();
+    let factors_ref = ArtifactFileRef {
+        path: factor_snap.relative_path.clone(),
+        sha256: factor_snap.sha256.clone(),
+    };
+    let manifest = SelectionArtifactManifest {
+        display: display_ref,
+        ranked: ranked_ref,
+        candidates: candidates_ref,
+        feature_vectors: None,
+        factors: factors_ref,
+        select_factors: None,
+    };
+    store
+        .write_enveloped_with_run_id(
+            &paths.run_path(),
+            Method::Pbm,
+            "2026-12-04",
+            &run_id_1,
+            provenance.clone(),
+            json!({
+                "pick_date": "2026-12-04",
+                "intraday": false,
+                "rows": 1,
+                "factors_source": factor_snap.relative_path,
+                "artifacts": manifest,
+            }),
+        )
+        .unwrap();
+
+    let verified = store.verify_consistent_batch(&paths).unwrap();
+    assert_eq!(verified.run_id, run_id_1);
+    assert!(verified.artifacts.feature_vectors.is_none());
+
+    // Simulate cross-batch rerun: display.json is replaced with run_id_2 before run.json commits.
+    store
+        .write_enveloped_with_run_id(
+            &paths.display_path(),
+            Method::Pbm,
+            "2026-12-04",
+            &run_id_2,
+            provenance,
+            json!({"rows": [{"code": "000001.SZ", "model_rank": 1, "model_score": 1.0}]}),
+        )
+        .unwrap();
+    let err = store.verify_consistent_batch(&paths).unwrap_err();
+    assert!(
+        err.to_string().contains("sha256 mismatch") || err.to_string().contains("run_id mismatch"),
+        "unexpected error: {err:#}"
+    );
+}

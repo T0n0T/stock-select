@@ -298,6 +298,7 @@ mod tests {
             llm_action: Some("KEEP".into()),
             llm_risk_flags: vec!["量价 & 波动".into()],
             llm_comment: Some("<script>'评价'</script>".into()),
+            today_bar: None,
         };
         let annotation = LlmAnnotation {
             code: code.into(),

@@ -136,6 +136,18 @@ class CandidateFactorLoader:
             artifacts[artifact_label] = dict(gap)
             table_summary["artifact_count"] = len(artifacts)
 
+    @staticmethod
+    def _safe_runtime_relative_path(runtime_root: Path, relative_path: Any) -> Path | None:
+        if not isinstance(relative_path, str):
+            return None
+        cleaned = relative_path.strip()
+        if not cleaned:
+            return None
+        candidate = Path(cleaned)
+        if candidate.is_absolute() or ".." in candidate.parts:
+            return None
+        return runtime_root / candidate
+
     def load_factor_artifact_rows(
         self,
         runtime_root: Path,
@@ -143,13 +155,24 @@ class CandidateFactorLoader:
         method: str,
         artifact_key: str,
         db_data_gaps: dict[str, Any] | None = None,
+        factors_source: str | None = None,
+        expected_run_id: str | None = None,
     ) -> tuple[dict[str, dict[str, Any]], list[str]]:
         path = runtime_root / "factors" / f"{artifact_key}.{method}" / "factors.json"
+        if factors_source is not None:
+            resolved = self._safe_runtime_relative_path(runtime_root, factors_source)
+            if resolved is None:
+                return {}, [f"invalid_factors_source:{artifact_key}.{method}:{factors_source}"]
+            path = resolved
         if not path.exists():
             return {}, [f"missing_factor_artifact:{artifact_key}.{method}"]
         payload = self.read_json(path)
         if payload is None:
             return {}, [f"invalid_factor_artifact:{path}"]
+        if expected_run_id is not None:
+            payload_run_id = payload.get("run_id")
+            if payload_run_id is not None and payload_run_id != expected_run_id:
+                return {}, [f"cross_batch_run_id_mismatch:{path}"]
         stale_warning = self.validate_factor_artifact_contract(payload, method=method, artifact_key=artifact_key)
         if stale_warning is not None:
             return {}, [stale_warning]
@@ -252,6 +275,13 @@ class CandidateFactorLoader:
                 warnings.append(f"invalid_selection_json:{select_dir / 'display.json'}")
                 continue
 
+            run_id = run.get("run_id") if isinstance(run.get("run_id"), str) else None
+            display_run_id = display.get("run_id") if isinstance(display.get("run_id"), str) else None
+            if run_id is not None and display_run_id is not None and run_id != display_run_id:
+                warnings.append(f"cross_batch_run_id_mismatch:{select_dir}")
+                continue
+            factors_source = run.get("factors_source") if isinstance(run.get("factors_source"), str) else None
+
             environment = run.get("environment")
             env = "unknown"
             if isinstance(environment, dict):
@@ -261,6 +291,8 @@ class CandidateFactorLoader:
                 method=method,
                 artifact_key=artifact_key,
                 db_data_gaps=db_data_gaps,
+                factors_source=factors_source,
+                expected_run_id=run_id,
             )
             warnings.extend(factor_warnings)
             if not factor_by_code:

@@ -17,6 +17,7 @@ fn display_row(code: &str, rank: usize) -> DisplayRow {
         llm_action: None,
         llm_risk_flags: Vec::new(),
         llm_comment: None,
+        today_bar: None,
     }
 }
 

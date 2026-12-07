@@ -28,8 +28,8 @@ use crate::intraday::{
     build_intraday_market_rows_with_macd_states, fetch_rt_k_snapshot,
 };
 use crate::model::{
-    DbDataGap, DbDataGapReason, IntoMarketDataset, MarketRow, Method, PreparedDataset, PreparedRow,
-    ScreenResult,
+    DbDataGap, DbDataGapReason, IntoMarketDataset, IntradayTodayBar, MarketRow, Method,
+    PreparedDataset, PreparedRow, ScreenResult,
 };
 use crate::screening::local_enrichment::enrich_local_market_factors;
 use crate::strategies::b2::run_b2_strategy_from_refs;
@@ -357,6 +357,7 @@ where
             .map(|path| path.to_string_lossy().to_string()),
         screen_version: None,
         candidates,
+        intraday_bars: BTreeMap::new(),
         generated_at: Some("0".to_string()),
         count: Some(count),
         stats,
@@ -611,6 +612,7 @@ where
             .map(|path| path.to_string_lossy().to_string()),
         screen_version: None,
         candidates: strategy_output.candidates,
+        intraday_bars: BTreeMap::new(),
         generated_at: Some("0".to_string()),
         count: Some(count),
         stats: strategy_output.stats,
@@ -673,8 +675,15 @@ where
         anyhow::bail!("No market rows found between {start_date} and {previous_trade_date}.");
     }
     let market_rows = build_intraday_market_rows(history, &snapshot, request.pick_date);
+    let intraday_bars = collect_intraday_today_bars(&snapshot, &market_rows, request.pick_date);
     let prepared = prepare_rows(market_rows)?;
-    write_intraday_screen_output(request, fallback_trade_time, start_date, prepared)
+    write_intraday_screen_output(
+        request,
+        fallback_trade_time,
+        start_date,
+        prepared,
+        intraday_bars,
+    )
 }
 
 pub fn run_db_native_intraday_screen_with_loaders<P, Prev, F, D, S>(
@@ -749,6 +758,8 @@ where
         request.pick_date,
         &macd_states,
     );
+    let intraday_bars =
+        collect_intraday_today_bars(&live_macd_snapshot, &market_rows, request.pick_date);
     let prepared = PreparedDataset {
         rows: prepare_rows(market_rows)?,
         db_data_gaps: history_dataset.db_data_gaps,
@@ -758,6 +769,7 @@ where
         fallback_trade_time,
         start_date,
         prepared,
+        intraday_bars,
         BTreeMap::from([
             (
                 "intraday_snapshot_skipped_non_universe".to_string(),
@@ -828,17 +840,41 @@ fn intraday_live_qfq_price_symbols(history: &[MarketRow], trade_date: NaiveDate)
         .collect()
 }
 
+fn collect_intraday_today_bars(
+    snapshot: &[crate::intraday::IntradaySnapshotRow],
+    market_rows: &[MarketRow],
+    trade_date: NaiveDate,
+) -> BTreeMap<String, IntradayTodayBar> {
+    let adj_factor_by_code = market_rows
+        .iter()
+        .filter(|row| row.trade_date == trade_date)
+        .filter_map(|row| row.adj_factor.map(|value| (row.ts_code.as_str(), value)))
+        .collect::<BTreeMap<_, _>>();
+    snapshot
+        .iter()
+        .map(|row| {
+            let ref_adj_factor = adj_factor_by_code.get(row.ts_code.as_str()).copied();
+            (
+                row.ts_code.clone(),
+                IntradayTodayBar::from_snapshot_row(row, ref_adj_factor),
+            )
+        })
+        .collect()
+}
+
 fn write_intraday_screen_output(
     request: ScreenRequest,
     fallback_trade_time: &str,
     start_date: NaiveDate,
     prepared: Vec<PreparedRow>,
+    intraday_bars: BTreeMap<String, IntradayTodayBar>,
 ) -> anyhow::Result<PathBuf> {
     write_intraday_screen_output_with_extra_stats(
         request,
         fallback_trade_time,
         start_date,
         PreparedDataset::complete(prepared),
+        intraday_bars,
         BTreeMap::new(),
     )
 }
@@ -848,6 +884,7 @@ fn write_intraday_screen_output_with_extra_stats(
     fallback_trade_time: &str,
     start_date: NaiveDate,
     prepared: PreparedDataset,
+    intraday_bars: BTreeMap<String, IntradayTodayBar>,
     extra_stats: BTreeMap<String, usize>,
 ) -> anyhow::Result<PathBuf> {
     let metadata_start_date = prepared
@@ -883,6 +920,16 @@ fn write_intraday_screen_output_with_extra_stats(
     let mut stats = strategy_output.stats;
     stats.extend(extra_stats);
     let count = stats.get("selected").copied().unwrap_or(0);
+    let selected_intraday_bars = strategy_output
+        .candidates
+        .iter()
+        .filter_map(|candidate| {
+            intraday_bars
+                .get(&candidate.code)
+                .cloned()
+                .map(|bar| (candidate.code.clone(), bar))
+        })
+        .collect::<BTreeMap<_, _>>();
     let result = ScreenResult {
         mode: Some("intraday_snapshot".to_string()),
         method: request.method,
@@ -897,6 +944,7 @@ fn write_intraday_screen_output_with_extra_stats(
             .map(|path| path.to_string_lossy().to_string()),
         screen_version: None,
         candidates: strategy_output.candidates,
+        intraday_bars: selected_intraday_bars,
         generated_at: Some("0".to_string()),
         count: Some(count),
         stats,

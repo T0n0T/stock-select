@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "method": "pbm",
+  "artifact_key": "2026-12-04",
+  "rows": [
+    {
+      "code": "600335.SH",
+      "name": "国机汽车",
+      "industry": "汽车服务",
+      "model_rank": 1,
+      "model_score": 1.0,
+      "llm_action": null,
+      "llm_risk_flags": []
+    }
+  ]
+}
