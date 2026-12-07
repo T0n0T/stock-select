@@ -24,16 +24,23 @@ source: src/main.rs
 
 ## 子命令
 
+### 用户主命令（`--help` 可见）
+
 | 命令 | 功能 |
 |------|------|
 | `screen` | 筛选候选股，可选导出因子与写 prepared cache |
 | `run` | 完整流水线：screen → 环境评估 → selection（因子/补数/推理/门控）→ 整批原子发布 → 可选更新 `record.csv` |
 | `show` | 纯只读查看排序榜单（5 列，含环境/情绪/门控摘要与开仓状态） |
-| `clean-intraday` | 清理盘中临时缓存与产物 |
-| `model-predict` | 用已加载模型对指定特征矩阵离线批量推理（用于跨语言 parity 校验） |
+
+### 内部隐藏子命令（`#[command(hide = true)]`，仅供 Python 侧与契约测试调用）
+
+| 命令 | 调用方与用途 |
+|------|------|
+| `db-query` | `ml/core/db.py` 只读 SQL 桥接 |
+| `model-predict` | `ml/model_ops/parity.py` 跨语言模型推理一致性校验 |
 | `factor-manifest` | 导出 Rust 单一真源 `FactorManifest` JSON（与 `ml/contracts/factor_manifest.json` 对齐） |
-| `market-regime` | 计算并返回指定交易日市场状态与情绪周期上下文 |
-| `completions` | shell 补全 |
+| `market-regime` | `ml/dataset/builder.py` 批量拉取历史市场环境分与情绪周期 |
+| `completions` | shell 补全脚本生成 |
 ### screen
 
 ```bash
@@ -139,10 +146,7 @@ flowchart TD
         CMD --> SCREEN["screen"]
         CMD --> RUN["run<br/>(全流水线)"]
         CMD --> SHOW["show<br/>(纯只读 5 列)"]
-        CMD --> CI["clean-intraday"]
-        CMD --> MP["model-predict"]
-        CMD --> FM["factor-manifest"]
-        CMD --> MR["market-regime"]
+        CMD -. "hidden internal" .-> INT["db-query · model-predict<br/>factor-manifest · market-regime"]
     end
 
     %% ── screen 子命令 ──

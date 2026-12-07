@@ -72,18 +72,6 @@ stock-select-rs show \
 
 盘中 artifact key 为 `<date>.intraday.<method>`，与 EOD 隔离；`display.json` 每行绑定选股时点实时行情 `today_bar`（`price_basis = "raw_live_asof_pick_date"`）。
 
-清理盘中运行产物：
-
-```bash
-# 预览可清理条目数量，不删除文件
-stock-select-rs clean-intraday --dry-run
-
-# 删除 runtime 中的盘中产物
-stock-select-rs clean-intraday
-```
-
-`clean-intraday` 只清理 `candidates/`、`prepared/`、`factors/`、`select/` 下文件名或目录名包含 `.intraday.` 的条目，不扫描或删除 `runtime/models/` 下的模型产物。
-
 EOD prepared cache 默认只保留最近 30 个交易日 artifact，以减少 `runtime/prepared/` 的磁盘占用；可在当前目录 `.env` 或 shell 环境中设置 `STOCK_SELECT_PREPARED_CACHE_LIMIT=<正整数>` 调整。这个限制只作用于 EOD cache，盘中 `.intraday.` cache 不计入也不会被自动删除。
 
 ### 历史行情价格基准校验

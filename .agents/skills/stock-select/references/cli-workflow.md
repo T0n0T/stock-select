@@ -74,10 +74,3 @@ stock-select-rs run \
   --environment-state neutral \
   --environment-reason "manual intraday context"
 ```
-
-清理盘中临时产物（不触及 `models/` 与 EOD 产物）：
-
-```bash
-stock-select-rs clean-intraday --dry-run
-stock-select-rs clean-intraday
-```

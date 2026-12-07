@@ -47,7 +47,6 @@ class StockSelectSkillTests(unittest.TestCase):
             "display.json",
             "ranked.json",
             "feature_vectors.json",
-            "clean-intraday",
             "market-regime",
         ]
         for term in required_terms:
@@ -57,6 +56,7 @@ class StockSelectSkillTests(unittest.TestCase):
         combined = self.read_skill_files()
 
         retired_terms = [
+            "clean-intraday",
             "review-list",
             "review-merge",
             "--llm-review-limit",

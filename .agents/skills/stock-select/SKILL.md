@@ -1,6 +1,6 @@
 ---
 name: stock-select
-description: Use when operating the local stock-select Rust CLI workspace for A-share screening, EOD or intraday ranking runs, read-only show inspection, market-regime checks, or intraday artifact cleanup.
+description: Use when operating the local stock-select Rust CLI workspace for A-share screening, EOD or intraday ranking runs, or read-only show inspection.
 ---
 
 # Stock Select CLI
@@ -17,7 +17,7 @@ description: Use when operating the local stock-select Rust CLI workspace for A-
 
 ## 何时使用
 
-- 用户要用 CLI 做某个交易日的盘后筛选排序、盘中筛选排序、只读查看榜单或清理盘中缓存。
+- 用户要用 CLI 做某个交易日的盘后筛选排序、盘中筛选排序或只读查看榜单。
 - 用户要让智能体理解 `runtime/` 目录结构与只读选股产物契约（`schema_version = 2`、整批 `run_id` 清单、`factors_source` 快照隔离与盘中 `today_bar`）。
 - 视觉 K 线画图、多模态子代理复盘与 HTML 报告已从 `stock-select` 退役，移交独立只读下游复盘工作台（`stock-review`）承接。
 
@@ -43,5 +43,5 @@ stock-select-rs show --method b2 --intraday --limit 20
 
 ## References
 
-- `references/cli-workflow.md`：EOD、盘中、`screen`、`run`、`show`、`clean-intraday` 的 CLI 命令。
+- `references/cli-workflow.md`：EOD、盘中、`screen`、`run`、`show` 的 CLI 命令。
 - `references/runtime-layout.md`：`runtime` 目录结构、只读产物契约 v2 与 artifact key 规则。

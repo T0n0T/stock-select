@@ -81,12 +81,66 @@ fn retired_methods_fail_at_cli_parsing_for_every_artifact_workflow() {
 
 #[test]
 fn decommissioned_review_and_chart_subcommands_are_rejected_by_cli() {
-    for command in ["chart", "review", "review-merge", "review-list"] {
+    for command in [
+        "chart",
+        "review",
+        "review-merge",
+        "review-list",
+        "clean-intraday",
+    ] {
         Command::cargo_bin("stock-select-rs")
             .unwrap()
             .args([command])
             .assert()
             .failure()
             .stderr(predicate::str::contains("unrecognized subcommand"));
+    }
+}
+
+#[test]
+fn top_level_help_exposes_only_core_user_commands_while_internal_bridges_remain_callable() {
+    let help = String::from_utf8(
+        Command::cargo_bin("stock-select-rs")
+            .unwrap()
+            .arg("--help")
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+
+    for visible in ["screen", "run", "show"] {
+        assert!(
+            help.contains(visible),
+            "missing visible command {visible} in --help:\n{help}"
+        );
+    }
+    for hidden in [
+        "db-query",
+        "model-predict",
+        "factor-manifest",
+        "market-regime",
+        "completions",
+        "clean-intraday",
+    ] {
+        assert!(
+            !help.contains(hidden),
+            "internal or removed command {hidden} must not appear in --help:\n{help}"
+        );
+    }
+
+    for internal in [
+        "model-predict",
+        "factor-manifest",
+        "market-regime",
+        "completions",
+    ] {
+        Command::cargo_bin("stock-select-rs")
+            .unwrap()
+            .args([internal, "--help"])
+            .assert()
+            .success();
     }
 }
