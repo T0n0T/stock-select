@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 from typing import Any, Sequence
 
-from ml.contracts.factor_manifest import load_factor_manifest
+from ml.contracts.factor_manifest import FactorManifest, load_factor_manifest
 from ml.core.methods import SUPPORTED_METHODS, validate_method
 
 from .labels import EXIT_LABEL_COLUMNS, as_float
@@ -88,29 +88,32 @@ METHOD_RAW_FACTOR_COLUMNS = {
 }
 
 
+def factor_manifest_for_method(method: str) -> FactorManifest:
+    validated = validate_method(method)
+    return _FACTOR_MANIFEST.with_method_raw_factor_columns(
+        validated,
+        METHOD_RAW_FACTOR_COLUMNS[validated],
+    )
+
+
 def training_categorical_columns_for_method(method: str) -> list[str]:
-    validate_method(method)
-    if method in {"scm", "pbm"}:
-        return list(MA25_TRAINING_CATEGORICAL_COLUMNS)
-    return list(TRAINING_CATEGORICAL_COLUMNS)
+    return list(_FACTOR_MANIFEST.method_spec(method).training_categorical_columns)
 
 
 def training_macd_numeric_columns_for_method(method: str) -> list[str]:
-    validate_method(method)
-    if method in {"scm", "pbm"}:
-        return []
-    return list(TRAINING_MACD_NUMERIC_COLUMNS)
+    return list(_FACTOR_MANIFEST.method_spec(method).training_macd_numeric_columns)
 
 
 def context_numeric_columns_for_method(method: str) -> list[str]:
-    validate_method(method)
-    if method in {"scm", "pbm"}:
-        return []
-    return list(CONTEXT_NUMERIC_COLUMNS)
+    return list(_FACTOR_MANIFEST.method_spec(method).context_numeric_columns)
 
 
 def raw_factor_columns_for_method(method: str) -> list[str]:
     return list(METHOD_RAW_FACTOR_COLUMNS[validate_method(method)])
+
+
+def is_allowed_numeric_column(method: str, column: str) -> bool:
+    return factor_manifest_for_method(method).is_allowed_numeric(method, column)
 
 
 def _dedupe_columns(columns: Sequence[str]) -> list[str]:

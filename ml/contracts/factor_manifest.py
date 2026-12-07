@@ -4,7 +4,7 @@ import json
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from ml.core.methods import validate_method
 
@@ -127,6 +127,28 @@ class FactorManifest:
         if column in spec.training_categorical_columns or column in spec.raw_categorical_columns:
             return False
         return column in spec.raw_numeric_column_set() or self.is_index_context_factor_column(column)
+
+    def with_method_raw_factor_columns(
+        self,
+        method: str,
+        raw_factor_columns: Sequence[str],
+    ) -> FactorManifest:
+        validated = validate_method(method)
+        spec = self.method_spec(validated)
+        raw_tuple = tuple(str(c) for c in raw_factor_columns)
+        if raw_tuple == spec.raw_factor_columns:
+            return self
+        categorical_columns = {
+            column for item in self.methods.values() for column in item.training_categorical_columns
+        }
+        updated_spec = replace(
+            spec,
+            raw_factor_columns=raw_tuple,
+            raw_categorical_columns=tuple(
+                column for column in raw_tuple if column in categorical_columns
+            ),
+        )
+        return replace(self, methods={**self.methods, validated: updated_spec})
 
 
 @lru_cache(maxsize=4)

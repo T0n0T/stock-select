@@ -1,7 +1,7 @@
 # Python 与 Rust 架构改进计划
 
 日期：2026-12-06  
-状态：2026-12-06 审查基线。阶段一至阶段二已于 2026-12-07 完成验收，待推进阶段三。
+状态：2026-12-06 审查基线。阶段一至阶段三已于 2026-12-07 完成验收，待推进阶段四。
 
 ## 目标
 
@@ -50,7 +50,7 @@ flowchart LR
 
 - Rust `FactorPipeline`、`FactorFamily`、`FactorProfile`、`FactorWriter`、`StockHistoryView` 已形成因子计算对象边界；`FactorWriter` 普通写入严格检查重名，阶段一已建立跨/同 Family 显式覆盖规则。
 - Rust `factor-manifest` 命令、已提交的 `ml/contracts/factor_manifest.json`、Python Manifest 解析器、JSON 字节一致性测试及 Family 描述符到 Manifest 的静态契约校验均已落地。
-- 指数/申万上下文动态列已被 Manifest 描述。Python 自定义 feature manifest 已允许这些动态数值列。
+- 指数/申万上下文动态列已被 Manifest 描述；Python 数据集 schema、特征选择与外部因子加载路径均已统一收口到 `FactorManifest.is_allowed_numeric(method, column)`。
 - `StockCacheMapper::stream_prepared_cache_factor_keys()` 已集中流式缓存字段清单，相关映射测试已存在。
 - Rust `RankingModel`、`ModelRegistry` 已支持批量评分与 LightGBM/线性模型格式；Python 已有对应 Adapter 和训练预处理接口。
 - Selection 产物已有版本、因子库版本、prepared schema 与可选模型哈希的信封结构。
@@ -115,6 +115,14 @@ flowchart LR
 - 增加跨方法用例，涵盖静态合法列、合法动态列、旧 THS 前缀拒绝、类别误入数值列拒绝、未声明普通列拒绝。
 
 **验收标准：** 所有 Python 训练、评分和回测调用均通过统一 Manifest 规则；现有 feature manifest 输出顺序和列集合不变；合法指数/申万动态列继续保留。
+
+**阶段三实现记录（2026-12-07）**
+
+- 在 [factor_manifest.py](../../../ml/contracts/factor_manifest.py) 新增不可变方法 `FactorManifest.with_method_raw_factor_columns`，零拷贝快路径支持测试期 `METHOD_RAW_FACTOR_COLUMNS` 覆盖，并自动保持跨方法 `raw_categorical_columns` 隔离。
+- 清理 [schema.py](../../../ml/dataset/schema.py) 中 3 处硬编码 `if method in {"scm", "pbm"}:` 方法分支，改由 `_FACTOR_MANIFEST.method_spec(method)` 直接驱动；新增 `factor_manifest_for_method` 与 `is_allowed_numeric_column`，完整保留数据集列序列化排序和非模型上下文列语义。
+- 将 [features.py](../../../ml/training/features.py)（`raw_numeric_columns_for_method`、`select_feature_columns`、`load_feature_manifest_with_levels`）与 [loader.py](../../../ml/dataset/loader.py)（`external_feature_columns_for_method`、`load_external_feature_rows`、`merge_external_feature_values`）全部收口到 `FactorManifest.is_allowed_numeric(method, column)`，消除重复的静态+动态允许规则，同时修补 B2 的 5 个 `macd_state_*` 兼容类别别名此前会混入 `select_feature_columns`/`load_feature_manifest` 数值列的问题。
+- 在 [test_lgbm_training_features.py](../../../tests/test_lgbm_training_features.py) 与 [test_factor_manifest_contract.py](../../../tests/test_factor_manifest_contract.py) 增加跨方法回归用例，覆盖静态合法列、3 个合法动态前缀、大小写 THS 拒绝、类别误入数值列（含 B2 `macd_state_*` 别名）拒绝、未声明普通列拒绝以及 `available_columns`/`excluded_features`/去重/列序/`categorical_levels` 保持不变。
+- TDD 验证记录：先新增跨方法测试复现红灯（缺失 `with_method_raw_factor_columns` 且 B2 5 个 `macd_state_*` 类别别名漏入数值特征列），再依次收口 `factor_manifest.py`、`schema.py`、`features.py` 与 `loader.py` 转绿。
 
 ### 阶段四：因子与补数器注册语义收口
 

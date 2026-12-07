@@ -18,11 +18,11 @@ from .schema import (
     LABEL_COLUMNS,
     dataset_column_set_for_method,
     dataset_columns_for_method,
+    factor_manifest_for_method,
     format_csv_value,
     infer_listing_board,
-    is_index_context_factor_column,
+    is_allowed_numeric_column,
     normalize_env,
-    raw_factor_columns_for_method,
     supports_dataset_column,
 )
 from .labels import as_float, round4
@@ -376,7 +376,7 @@ class CandidateFactorLoader:
 
     @staticmethod
     def external_feature_columns_for_method(method: str) -> set[str]:
-        return set(raw_factor_columns_for_method(method))
+        return set(factor_manifest_for_method(method).method_spec(method).raw_numeric_column_set())
 
     def load_external_feature_rows(
         self,
@@ -385,7 +385,7 @@ class CandidateFactorLoader:
         method: str = DEFAULT_METHOD,
     ) -> tuple[dict[ExternalFeatureKey, dict[str, Any]], list[str]]:
         feature_paths = [paths] if isinstance(paths, Path) else list(paths)
-        allowed_columns = self.external_feature_columns_for_method(method)
+        manifest = factor_manifest_for_method(method)
         rows: dict[ExternalFeatureKey, dict[str, Any]] = {}
         warnings: list[str] = []
 
@@ -403,7 +403,7 @@ class CandidateFactorLoader:
                         continue
                     values: dict[str, Any] = {}
                     for column, raw_value in raw_row.items():
-                        if column not in allowed_columns and not is_index_context_factor_column(column):
+                        if not manifest.is_allowed_numeric(method, column):
                             continue
                         value = as_float(raw_value)
                         if value is None:
@@ -420,12 +420,11 @@ class CandidateFactorLoader:
         *,
         method: str = DEFAULT_METHOD,
     ) -> None:
-        allowed_columns = self.external_feature_columns_for_method(method)
         features = external_features_by_key.get((str(row.get("date") or ""), str(row.get("code") or "")))
         if not features:
             return
         for key, value in features.items():
-            if (key in allowed_columns or is_index_context_factor_column(key)) and format_csv_value(value) != "":
+            if is_allowed_numeric_column(method, key) and format_csv_value(value) != "":
                 row[key] = value
 
     def fetch_price_rows(

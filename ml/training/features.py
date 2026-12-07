@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from ml.dataset import schema as rank_dataset_schema
 
@@ -100,11 +100,8 @@ def categorical_columns_for_method(method: str = DEFAULT_METHOD) -> set[str]:
 
 
 def raw_numeric_columns_for_method(method: str = DEFAULT_METHOD) -> set[str]:
-    return (
-        set(rank_dataset_schema.raw_factor_columns_for_method(method))
-        | set(rank_dataset_schema.context_numeric_columns_for_method(method))
-        | set(rank_dataset_schema.training_macd_numeric_columns_for_method(method))
-    ) - categorical_columns_for_method(method)
+    manifest = rank_dataset_schema.factor_manifest_for_method(method)
+    return set(manifest.method_spec(method).raw_numeric_column_set())
 
 
 def select_feature_columns(
@@ -117,7 +114,7 @@ def select_feature_columns(
         raise ValueError(f"unsupported feature_set: {feature_set}")
     numeric: list[str] = []
     categorical: list[str] = []
-    raw_numeric_columns = raw_numeric_columns_for_method(method)
+    manifest = rank_dataset_schema.factor_manifest_for_method(method)
     method_categorical_columns = categorical_columns_for_method(method)
     if feature_set == "raw_numeric":
         allowed_categorical: set[str] = set()
@@ -137,7 +134,7 @@ def select_feature_columns(
         seen.add(column)
         if column in allowed_categorical:
             categorical.append(column)
-        elif column in raw_numeric_columns or rank_dataset_schema.is_index_context_factor_column(column):
+        elif manifest.is_allowed_numeric(method, column):
             numeric.append(column)
     return numeric, categorical
 
@@ -335,25 +332,21 @@ def load_feature_manifest_with_levels(
     if not isinstance(payload, dict):
         raise ValueError("feature manifest must be a JSON object")
     excluded = set(payload.get("excluded_features") or []) | IDENTITY_COLUMNS | LABEL_COLUMNS | NON_FEATURE_COLUMNS
-    raw_numeric_columns = raw_numeric_columns_for_method(method)
+    manifest = rank_dataset_schema.factor_manifest_for_method(method)
     categorical_columns = categorical_columns_for_method(method)
 
     def clean(
         values: Any,
         *,
-        allowed_columns: set[str],
-        allow_index_context: bool = False,
+        is_allowed: Callable[[str], bool],
     ) -> list[str]:
         if not isinstance(values, list):
             return []
         result = []
         for value in values:
             column = str(value)
-            allowed = column in allowed_columns or (
-                allow_index_context and rank_dataset_schema.is_index_context_factor_column(column)
-            )
             if (
-                allowed
+                is_allowed(column)
                 and column in available_columns
                 and column not in excluded
                 and column not in result
@@ -363,10 +356,12 @@ def load_feature_manifest_with_levels(
 
     numeric = clean(
         payload.get("numeric_features"),
-        allowed_columns=raw_numeric_columns,
-        allow_index_context=True,
+        is_allowed=lambda column: manifest.is_allowed_numeric(method, column),
     )
-    categorical = clean(payload.get("categorical_features"), allowed_columns=categorical_columns)
+    categorical = clean(
+        payload.get("categorical_features"),
+        is_allowed=categorical_columns.__contains__,
+    )
     fixed_levels: dict[str, list[str]] = {}
     raw_levels = payload.get("categorical_levels")
     if isinstance(raw_levels, dict):

@@ -8,6 +8,7 @@ from ml.training.features import (
     LABEL_COLUMNS,
     drop_optional_zero_coverage_features,
     load_feature_manifest,
+    load_feature_manifest_with_levels,
     select_feature_columns,
     validate_selected_feature_coverage,
 )
@@ -469,6 +470,127 @@ class LgbmTrainingFeaturesTest(unittest.TestCase):
                         ],
                     )
                     self.assertEqual(categorical, ["signal"])
+
+    def test_cross_method_selection_unifies_static_dynamic_ths_categorical_and_undeclared_rules(self):
+        b2_macd_aliases = [
+            "macd_state_daily_phase_type",
+            "macd_state_daily_wave_stage",
+            "macd_state_weekly_phase_type",
+            "macd_state_weekly_wave_stage",
+            "macd_state_weekly_daily_combo_type",
+        ]
+        dynamic_valid = [
+            "market_index_csi300_weighted_idx_macd_bfq_to_close_pct",
+            "sw_l2_main_index_weighted_calc_daily_indicators_daily_macd_hist_asof_to_close_pct",
+            "sw_l2_main_moneyflow_net_mf_amount_per_stock",
+        ]
+        dynamic_ths_rejected = [
+            "market_index_THS_legacy_weighted_idx_macd_bfq",
+            "sw_l2_main_index_ths_legacy_macd_bfq",
+            "sw_l2_main_moneyflow_ths_legacy_net_amount",
+        ]
+        undeclared_rejected = [
+            "close",
+            "signal_type",
+            "trend_structure",
+            "unregistered_plain_column",
+        ]
+        for method in ("b2", "scm", "pbm"):
+            with self.subTest(method=method):
+                method_numeric = ["macd_phase"] if method == "b2" else ["mfi_qfq", "pe"]
+                other_method_numeric = ["mfi_qfq", "pe"] if method == "b2" else ["macd_phase", "cyq_cost_85_to_close_pct"]
+                expected_categorical = (
+                    ["env", "signal", "listing_board", "daily_macd_phase_type", "czsc_status"]
+                    if method == "b2"
+                    else ["env", "signal", *b2_macd_aliases, "czsc_status"]
+                )
+                columns = [
+                    "close_to_ma25_pct",
+                    "close_to_ma25_pct",  # duplicate must be deduped while keeping order
+                    *method_numeric,
+                    *other_method_numeric,
+                    *dynamic_valid,
+                    *dynamic_ths_rejected,
+                    "env",
+                    "signal",
+                    "listing_board",
+                    "daily_macd_phase_type",
+                    *b2_macd_aliases,
+                    "czsc_status",
+                    *undeclared_rejected,
+                ]
+
+                numeric_all, categorical_all = select_feature_columns(columns, feature_set="all", method=method)
+                self.assertEqual(
+                    numeric_all,
+                    ["close_to_ma25_pct", *method_numeric, *dynamic_valid],
+                )
+                self.assertEqual(categorical_all, expected_categorical)
+
+                numeric_only, categorical_only = select_feature_columns(
+                    columns,
+                    feature_set="raw_numeric",
+                    method=method,
+                )
+                self.assertEqual(numeric_only, numeric_all)
+                self.assertEqual(categorical_only, [])
+
+                with tempfile.TemporaryDirectory() as temp_dir:
+                    manifest_path = Path(temp_dir) / f"feature_manifest_{method}.json"
+                    manifest_path.write_text(
+                        json.dumps(
+                            {
+                                "numeric_features": [
+                                    "close_to_ma25_pct",
+                                    "close_to_ma25_pct",
+                                    *method_numeric,
+                                    *other_method_numeric,
+                                    *dynamic_valid,
+                                    *dynamic_ths_rejected,
+                                    # Categorical columns mistakenly placed under numeric_features must be rejected.
+                                    "env",
+                                    "signal",
+                                    "listing_board",
+                                    "daily_macd_phase_type",
+                                    *b2_macd_aliases,
+                                    "czsc_status",
+                                    *undeclared_rejected,
+                                    "not_in_available",
+                                    "volume_to_ma5_ratio",
+                                ],
+                                "categorical_features": [
+                                    *expected_categorical,
+                                    "signal",  # duplicate
+                                    "close_to_ma25_pct",  # numeric mistakenly placed under categorical_features
+                                    "signal_type",
+                                    "unregistered_plain_column",
+                                ],
+                                "excluded_features": ["volume_to_ma5_ratio"],
+                                "categorical_levels": {
+                                    "env": ["weak", "neutral", "strong", "neutral"],
+                                    "signal": ["B2", "SCM", "PBM"],
+                                    "signal_type": ["trend_start"],
+                                },
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    available = set(columns) | {"volume_to_ma5_ratio"}
+                    loaded_num, loaded_cat, fixed_levels = load_feature_manifest_with_levels(
+                        manifest_path,
+                        available_columns=available,
+                        method=method,
+                    )
+
+                self.assertEqual(loaded_num, ["close_to_ma25_pct", *method_numeric, *dynamic_valid])
+                self.assertEqual(loaded_cat, expected_categorical)
+                self.assertEqual(
+                    fixed_levels,
+                    {
+                        "env": ["weak", "neutral", "strong"],
+                        "signal": ["B2", "SCM", "PBM"],
+                    },
+                )
 
 
 if __name__ == "__main__":

@@ -885,6 +885,10 @@ class RealRustFactorParityGoldenTest(unittest.TestCase):
         for excluded_key in (*EXPECTED_ABSENT_FROM_RUST_AND_PYTHON, *excluded_by_python):
             self.assertNotIn(excluded_key, selected_numeric, f"{method}: excluded {excluded_key} in numeric")
             self.assertNotIn(excluded_key, selected_categorical, f"{method}: excluded {excluded_key} in categorical")
+        if method == "b2":
+            for alias, _source in EXPECTED_B2_MACD_CATEGORICAL_ALIASES:
+                self.assertNotIn(alias, selected_numeric, f"b2: raw categorical alias {alias} leaked into numeric")
+                self.assertNotIn(alias, selected_categorical, f"b2: raw categorical alias {alias} leaked into categorical")
 
         feature_manifest_path = runtime_root / f"feature_manifest_{method}.json"
         requested_numeric = [
@@ -903,6 +907,7 @@ class RealRustFactorParityGoldenTest(unittest.TestCase):
             "sw_l2_main_index_ths_legacy_macd_bfq",
             "sw_l2_main_moneyflow_ths_legacy_net_amount",
             *EXPECTED_PRESENT_IN_RUST_EXCLUDED_BY_PYTHON_METHOD[method],
+            *(tuple(alias for alias, _ in EXPECTED_B2_MACD_CATEGORICAL_ALIASES) if method == "b2" else ()),
         ]
         requested_categorical = [
             *categorical_expectations.keys(),
