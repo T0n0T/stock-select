@@ -43,20 +43,12 @@ impl RuntimeLayout {
         self.root.join("prepared")
     }
 
-    pub fn charts_dir(&self) -> PathBuf {
-        self.root.join("charts")
-    }
-
     pub fn models_dir(&self) -> PathBuf {
         self.root.join("models")
     }
 
     pub fn environment_dir(&self) -> PathBuf {
         self.root.join("environment")
-    }
-
-    pub fn chart_output_dir(&self, method: Method, artifact_key: &str) -> PathBuf {
-        self.charts_dir().join(format!("{artifact_key}.{method}"))
     }
 
     pub fn factor_artifact_dir(&self, method: Method, artifact_key: &str) -> PathBuf {
@@ -287,15 +279,10 @@ mod tests {
         assert_eq!(layout.factors_dir(), root.join("factors"));
         assert_eq!(layout.select_dir(), root.join("select"));
         assert_eq!(layout.prepared_dir(), root.join("prepared"));
-        assert_eq!(layout.charts_dir(), root.join("charts"));
         assert_eq!(layout.models_dir(), root.join("models"));
         assert_eq!(layout.environment_dir(), root.join("environment"));
 
         let artifact_key = "2026-12-04.intraday";
-        assert_eq!(
-            layout.chart_output_dir(Method::B2, artifact_key),
-            root.join("charts/2026-12-04.intraday.b2"),
-        );
         assert_eq!(
             layout.factor_artifact_dir(Method::Scm, artifact_key),
             root.join("factors/2026-12-04.intraday.scm"),

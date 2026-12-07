@@ -461,7 +461,6 @@ fn artifact_store_writes_run_id_manifest_and_detects_cross_batch_mismatch() {
         candidates: candidates_ref,
         feature_vectors: None,
         factors: factors_ref,
-        select_factors: None,
     };
     store
         .write_enveloped_with_run_id(

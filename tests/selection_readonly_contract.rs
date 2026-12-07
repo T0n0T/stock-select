@@ -722,23 +722,24 @@ fn intraday_screen_to_selection_preserves_exact_snapshot_today_bar() {
 }
 
 #[test]
-fn shared_contract_fixtures_deserialize_both_legacy_v1_and_revised_optional_rows() {
+fn shared_contract_fixtures_deserialize_both_legacy_v1_and_revised_v2_optional_rows() {
     let fixture_dir =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/readonly_contract");
-    for name in ["legacy_v1_display.json", "revised_v1_display_minimal.json"] {
+    for name in ["legacy_v1_display.json", "revised_v2_display_minimal.json"] {
         let path = fixture_dir.join(name);
         let payload: Value =
             ArtifactStore::read_validated_path(&path, SELECTION_ARTIFACT_SCHEMA_VERSION).unwrap();
         let rows: Vec<DisplayRow> = serde_json::from_value(payload["rows"].clone()).unwrap();
         assert_eq!(rows.len(), 1, "fixture={name}");
         assert_eq!(rows[0].code, "600335.SH");
-        assert!(rows[0].llm_risk_flags.is_empty());
-        if name == "revised_v1_display_minimal.json" {
+        if name == "revised_v2_display_minimal.json" {
+            assert_eq!(payload["schema_version"], 2);
             assert_eq!(payload["run_id"], "20261204T093512104Z-a1b2c3d4");
             assert!(rows[0].today_bar.is_some());
             assert!(rows[0].raw_model_score.is_none());
             assert!(rows[0].entry_assessment.is_none());
         } else {
+            assert_eq!(payload["schema_version"], 1);
             assert!(rows[0].today_bar.is_none());
         }
     }
@@ -882,10 +883,12 @@ fn partial_hit_fallback_preserves_history_factors_and_slims_select_artifacts_und
     let store = ArtifactStore::new(&runtime);
     let verified = store.verify_consistent_batch(&paths).unwrap();
     assert_eq!(verified.run_id, result.run_id);
-    assert!(
-        verified.artifacts.select_factors.is_none(),
-        "select/factors.json must not be declared in manifest"
-    );
+    assert_eq!(SELECTION_ARTIFACT_SCHEMA_VERSION, 2);
+    let run_json: Value = store
+        .read_validated(&paths.run_path(), SELECTION_ARTIFACT_SCHEMA_VERSION)
+        .unwrap();
+    assert_eq!(run_json["schema_version"], 2);
+    assert!(run_json["artifacts"].get("select_factors").is_none());
     assert!(
         !paths.run_dir.join("factors.json").exists(),
         "select/factors.json duplicate must not be written (and stale file must be cleaned)"

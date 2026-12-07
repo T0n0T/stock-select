@@ -12,7 +12,7 @@ use crate::cache::PREPARED_CACHE_SCHEMA_VERSION;
 use crate::factors::artifact::{FACTOR_LIBRARY_VERSION, validate_run_id};
 use crate::model::Method;
 
-pub const SELECTION_ARTIFACT_SCHEMA_VERSION: u32 = 1;
+pub const SELECTION_ARTIFACT_SCHEMA_VERSION: u32 = 2;
 static RUN_ID_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub fn generate_run_id() -> String {
@@ -39,8 +39,6 @@ pub struct SelectionArtifactManifest {
     pub candidates: ArtifactFileRef,
     pub feature_vectors: Option<ArtifactFileRef>,
     pub factors: ArtifactFileRef,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub select_factors: Option<ArtifactFileRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -288,9 +286,6 @@ impl ArtifactStore {
             }
         }
         self.verify_referenced_file("factors", &artifacts.factors, &run_id, false)?;
-        if let Some(select_factors) = &artifacts.select_factors {
-            self.verify_referenced_file("select_factors", select_factors, &run_id, true)?;
-        }
 
         Ok(VerifiedSelectionBatch {
             run_id,
@@ -421,24 +416,12 @@ impl SelectionRunPaths {
         self.run_dir.join("candidates.json")
     }
 
-    pub fn factors_path(&self) -> PathBuf {
-        self.run_dir.join("factors.json")
-    }
-
     pub fn ranked_path(&self) -> PathBuf {
         self.run_dir.join("ranked.json")
     }
 
     pub fn feature_vectors_path(&self) -> PathBuf {
         self.run_dir.join("feature_vectors.json")
-    }
-
-    pub fn llm_tasks_path(&self) -> PathBuf {
-        self.run_dir.join("llm_tasks.json")
-    }
-
-    pub fn llm_annotations_path(&self) -> PathBuf {
-        self.run_dir.join("llm_annotations.json")
     }
 
     pub fn display_path(&self) -> PathBuf {

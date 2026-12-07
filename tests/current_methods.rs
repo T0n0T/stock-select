@@ -65,14 +65,7 @@ fn retired_methods_are_rejected_by_text_and_artifact_parsers() {
 
 #[test]
 fn retired_methods_fail_at_cli_parsing_for_every_artifact_workflow() {
-    for command in [
-        "screen",
-        "run",
-        "review",
-        "review-list",
-        "review-merge",
-        "chart",
-    ] {
+    for command in ["screen", "run", "review-list"] {
         for method in ["b1", "b3", "lsh", "qianlong", "dribull"] {
             Command::cargo_bin("stock-select-rs")
                 .unwrap()
@@ -83,5 +76,17 @@ fn retired_methods_fail_at_cli_parsing_for_every_artifact_workflow() {
                     "unsupported method: {method}"
                 )));
         }
+    }
+}
+
+#[test]
+fn decommissioned_review_and_chart_subcommands_are_rejected_by_cli() {
+    for command in ["chart", "review", "review-merge"] {
+        Command::cargo_bin("stock-select-rs")
+            .unwrap()
+            .args([command])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("unrecognized subcommand"));
     }
 }

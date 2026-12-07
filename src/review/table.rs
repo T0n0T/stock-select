@@ -289,12 +289,12 @@ pub fn format_display_table(rows: &[DisplayRow]) -> Vec<String> {
     } else {
         "评分"
     };
-    let headings = ["排名", "代码", "名称", "行业", score_heading, "LLM"].map(str::to_string);
+    let headings = ["排名", "代码", "名称", "行业", score_heading].map(str::to_string);
     let cells: Vec<_> = rows
         .iter()
         .map(|row| display_columns(row).map(|value| value.replace(['\t', '\r', '\n'], " ")))
         .collect();
-    let widths: [usize; 6] = std::array::from_fn(|column| {
+    let widths: [usize; 5] = std::array::from_fn(|column| {
         cells
             .iter()
             .map(|row| row[column].width())
@@ -302,14 +302,13 @@ pub fn format_display_table(rows: &[DisplayRow]) -> Vec<String> {
             .max()
             .unwrap_or_default()
     });
-    let render = |row: &[String; 6]| {
+    let render = |row: &[String; 5]| {
         row.iter()
             .enumerate()
             .map(|(column, value)| {
                 let padding = widths[column] - value.width();
                 match column {
                     0 => format!("{}{value}", " ".repeat(padding)),
-                    5 => format!("{}{value}", " ".repeat(padding / 2)),
                     _ => format!("{value}{}", " ".repeat(padding)),
                 }
             })
@@ -324,7 +323,7 @@ pub fn format_display_table(rows: &[DisplayRow]) -> Vec<String> {
     lines
 }
 
-fn display_columns(row: &DisplayRow) -> [String; 6] {
+fn display_columns(row: &DisplayRow) -> [String; 5] {
     let rank = row
         .model_rank
         .map(|value| value.to_string())
@@ -352,17 +351,7 @@ fn display_columns(row: &DisplayRow) -> [String; 6] {
         row.name.as_deref().unwrap_or("-").into(),
         row.industry.as_deref().unwrap_or("-").into(),
         score,
-        review_signal_symbol(row.llm_action.as_deref()).into(),
     ]
-}
-
-pub fn review_signal_symbol(action: Option<&str>) -> &'static str {
-    match action.map(str::to_ascii_uppercase).as_deref() {
-        Some("KEEP") => "↑",
-        Some("CAUTION") => "→",
-        Some("REJECT") => "↓",
-        _ => "-",
-    }
 }
 
 pub fn fill_missing_display_instrument_info(
@@ -407,9 +396,6 @@ mod tests {
             model_score: Some(0.75),
             raw_model_score: None,
             entry_assessment: None,
-            llm_action: Some("KEEP".into()),
-            llm_risk_flags: Vec::new(),
-            llm_comment: None,
             today_bar: None,
         }
     }
@@ -423,9 +409,6 @@ mod tests {
             model_score: Some(0.5),
             raw_model_score: None,
             entry_assessment: None,
-            llm_action: None,
-            llm_risk_flags: Vec::new(),
-            llm_comment: None,
             today_bar: None,
         }
     }
@@ -434,7 +417,7 @@ mod tests {
     fn selects_table_or_tsv_using_the_format_and_terminal_state() {
         let rows = [display_row()];
         let table = format_display_table(&rows);
-        let tsv = ["1\t000001.SZ\t平安银行\t银行\t0.750000\t↑"];
+        let tsv = ["1\t000001.SZ\t平安银行\t银行\t0.750000"];
         let formatter = ReviewTableFormatter::new(ReviewOutputFormat::Table);
         assert_eq!(formatter.format(&rows, true), table);
         assert_eq!(formatter.format(&rows, false), table);

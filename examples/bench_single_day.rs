@@ -309,7 +309,6 @@ fn dump_parity_summary_if_requested(
     for name in [
         "run.json",
         "candidates.json",
-        "factors.json",
         "ranked.json",
         "feature_vectors.json",
         "display.json",
@@ -850,7 +849,7 @@ fn main() -> anyhow::Result<()> {
     let (write_enveloped_ms, _, _) = measure_median(args.iterations, || {
         store
             .write_enveloped(
-                &run_paths.factors_path(),
+                &run_paths.ranked_path(),
                 args.method,
                 &artifact_key,
                 provenance.clone(),
@@ -859,7 +858,7 @@ fn main() -> anyhow::Result<()> {
             .unwrap();
     });
     println!(
-        "[stage:artifact_write] factor_artifact_median={:.2} ms select_factors_enveloped_median={:.2} ms",
+        "[stage:artifact_write] factor_artifact_median={:.2} ms select_enveloped_median={:.2} ms",
         write_factor_artifact_ms, write_enveloped_ms
     );
 

@@ -19,8 +19,6 @@ fn clean_intraday_removes_runtime_intraday_artifacts_without_touching_models_or_
         runtime.join("prepared/2026-06-05.intraday.bin"),
         runtime.join("prepared/2026-06-05.intraday.meta.json"),
         runtime.join("factors/2026-06-05.intraday.b2/factors.json"),
-        runtime.join("charts/2026-06-05.intraday.b2/000001.SZ_day.png"),
-        runtime.join("charts/2026-06-05.intraday.b2.payload.json"),
         runtime.join("select/2026-06-05.intraday.b2/display.json"),
     ];
     for path in &intraday_paths {
@@ -32,7 +30,6 @@ fn clean_intraday_removes_runtime_intraday_artifacts_without_touching_models_or_
         runtime.join("prepared/2026-06-05.bin.zst"),
         runtime.join("prepared/2026-06-05.meta.json"),
         runtime.join("factors/2026-06-05.b2/factors.json"),
-        runtime.join("charts/2026-06-05.b2/000001.SZ_day.png"),
         runtime.join("select/2026-06-05.b2/display.json"),
         runtime.join("models/b2/model_state.json"),
         runtime.join("models/b2_intraday/model.txt"),
@@ -52,7 +49,7 @@ fn clean_intraday_removes_runtime_intraday_artifacts_without_touching_models_or_
     .assert()
     .success()
     .stdout(predicate::str::contains(
-        "clean-intraday complete: removed=8",
+        "clean-intraday complete: removed=6",
     ));
 
     for path in &intraday_paths {

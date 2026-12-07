@@ -81,40 +81,6 @@ fn write_close_to_ma25_model(root: &std::path::Path) {
     write_lightgbm_model_artifacts(root);
 }
 
-fn write_fake_chart_renderer(temp: &std::path::Path) -> std::path::PathBuf {
-    let renderer = temp.join("fake-renderer.sh");
-    std::fs::write(
-        &renderer,
-        r#"#!/usr/bin/env bash
-set -euo pipefail
-input=""
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --input) input="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
-python3 - "$input" <<'PY'
-import json, pathlib, sys
-payload = json.loads(pathlib.Path(sys.argv[1]).read_text())
-for chart in payload["charts"]:
-    out = pathlib.Path(chart["out_path"])
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(chart["code"], encoding="utf-8")
-PY
-"#,
-    )
-    .unwrap();
-    let mut perms = std::fs::metadata(&renderer).unwrap().permissions();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        perms.set_mode(0o755);
-    }
-    std::fs::set_permissions(&renderer, perms).unwrap();
-    renderer
-}
-
 fn write_prepared_cache_fixture(root: &std::path::Path, pick_date: NaiveDate) {
     let rows = (1..=25)
         .map(|day| {
@@ -543,25 +509,23 @@ fn b2_run_auto_screens_candidates_when_candidates_path_is_omitted() {
     let pick_date = NaiveDate::from_ymd_opt(2026, 5, 25).unwrap();
     write_lightgbm_model_artifacts(temp.path());
     write_selecting_prepared_cache(temp.path(), pick_date);
-    let renderer = write_fake_chart_renderer(temp.path());
 
     let mut cmd = Command::cargo_bin("stock-select-rs").unwrap();
     cmd.current_dir(temp.path()).env_remove("DUCKDB_PATH");
-    cmd.env("STOCK_SELECT_CHART_RENDERER", &renderer)
-        .args([
-            "run",
-            "--runtime-root",
-            temp.path().to_str().unwrap(),
-            "--pick-date",
-            "2026-05-25",
-            "--method",
-            "b2",
-        ])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains(
-            "selection run complete: select/2026-05-25.b2",
-        ));
+    cmd.args([
+        "run",
+        "--runtime-root",
+        temp.path().to_str().unwrap(),
+        "--pick-date",
+        "2026-05-25",
+        "--method",
+        "b2",
+    ])
+    .assert()
+    .success()
+    .stdout(predicate::str::contains(
+        "selection run complete: select/2026-05-25.b2",
+    ));
 
     let generated_candidates = temp.path().join("candidates/2026-05-25.b2.json");
     assert!(generated_candidates.exists());
@@ -576,10 +540,8 @@ fn b2_run_auto_screens_candidates_when_candidates_path_is_omitted() {
     assert!(run_dir.join("display.json").exists());
     assert!(!temp.path().join("charts/2026-05-25.b2").exists());
     assert!(!run_dir.join("charts.json").exists());
-    assert!(run_dir.join("llm_tasks.json").exists());
-    let tasks: Value =
-        serde_json::from_slice(&std::fs::read(run_dir.join("llm_tasks.json")).unwrap()).unwrap();
-    assert_eq!(tasks["rows"].as_array().unwrap().len(), 0);
+    assert!(!run_dir.join("llm_tasks.json").exists());
+    assert!(!run_dir.join("llm_annotations.json").exists());
 }
 
 #[test]
@@ -1208,60 +1170,6 @@ fn b2_eod_run_writes_environment_for_each_pick_date() {
     }
     let history = std::fs::read_to_string(temp.path().join("environment/history.jsonl")).unwrap();
     assert_eq!(history.lines().count(), 2);
-}
-
-#[test]
-fn b2_run_llm_review_limit_charts_only_top_ranked_rows() {
-    let temp = tempfile::tempdir().unwrap();
-    let pick_date = NaiveDate::from_ymd_opt(2026, 5, 25).unwrap();
-    write_lightgbm_model_artifacts(temp.path());
-    write_two_code_selecting_prepared_cache(temp.path(), pick_date);
-    let renderer = write_fake_chart_renderer(temp.path());
-
-    let mut cmd = Command::cargo_bin("stock-select-rs").unwrap();
-    cmd.current_dir(temp.path()).env_remove("DUCKDB_PATH");
-    cmd.env("STOCK_SELECT_CHART_RENDERER", &renderer)
-        .args([
-            "run",
-            "--runtime-root",
-            temp.path().to_str().unwrap(),
-            "--pick-date",
-            "2026-05-25",
-            "--method",
-            "b2",
-            "--llm-review-limit",
-            "1",
-        ])
-        .assert()
-        .success();
-
-    let chart_dir = temp.path().join("charts/2026-05-25.b2");
-    let chart_count = std::fs::read_dir(&chart_dir)
-        .unwrap()
-        .filter(|entry| {
-            entry
-                .as_ref()
-                .unwrap()
-                .path()
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .ends_with("_day.png")
-        })
-        .count();
-    assert_eq!(chart_count, 1);
-
-    let run_dir = temp.path().join("select/2026-05-25.b2");
-    let tasks: Value =
-        serde_json::from_slice(&std::fs::read(run_dir.join("llm_tasks.json")).unwrap()).unwrap();
-    assert_eq!(tasks["rows"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        tasks["rows"][0]["chart_path"],
-        format!(
-            "charts/2026-05-25.b2/{}_day.png",
-            tasks["rows"][0]["code"].as_str().unwrap()
-        )
-    );
 }
 
 #[test]

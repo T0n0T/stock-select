@@ -135,7 +135,7 @@ fn review_list_prefers_selection_display_artifact() {
     ])
     .assert()
     .success()
-    .stdout("1\t000002.SZ\t测试二\t全国地产\t0.700000\t↑\n");
+    .stdout("1\t000002.SZ\t测试二\t全国地产\t0.700000\n");
 }
 
 #[test]
@@ -199,7 +199,7 @@ fn review_list_uses_old_default_runtime_root_when_omitted() {
         .args(["review-list", "--pick-date", "2026-05-25", "--method", "b2"])
         .assert()
         .success()
-        .stdout("1\t000002.SZ\t测试二\t-\t0.700000\t-\n");
+        .stdout("1\t000002.SZ\t测试二\t-\t0.700000\n");
 }
 
 #[test]
@@ -243,11 +243,10 @@ fn scm_review_list_fifth_column_keeps_entry_tier_separate_from_llm_and_marks_old
         .clone();
     let text = String::from_utf8(output).unwrap();
     let lines = text.lines().collect::<Vec<_>>();
+    assert_eq!(lines[0].split('\t').count(), 5);
     assert_eq!(lines[0].split('\t').nth(4).unwrap(), "开仓 | +0.100000");
-    assert!(lines[0].ends_with("\t↓"));
     assert_eq!(lines[1].split('\t').nth(4).unwrap(), "观察 | 缺失");
     assert_eq!(lines[2].split('\t').nth(4).unwrap(), "观察 | +0.228483");
-    assert!(lines[2].ends_with("\t→"));
 }
 
 #[test]
@@ -288,10 +287,7 @@ fn review_list_can_select_aligned_table_or_tsv_from_cached_display() {
     assert!(table.contains("观察 | +0.228483"));
     assert!(!table.contains('\t'));
     let tsv = output("tsv");
-    assert_eq!(
-        tsv,
-        "1\t688775.SH\t影石创新\t消费电子\t观察 | +0.228483\t↑\n"
-    );
+    assert_eq!(tsv, "1\t688775.SH\t影石创新\t消费电子\t观察 | +0.228483\n");
     assert_eq!(output("auto"), tsv);
 }
 
@@ -391,11 +387,11 @@ fn review_list_table_displays_market_context_and_raw_score_while_tsv_stays_clean
     assert_eq!(lines.len(), 2);
     assert_eq!(
         lines[0],
-        "1\t601139.SH\t深圳燃气\t供气供热\t+1.5267 (1.000)\t-"
+        "1\t601139.SH\t深圳燃气\t供气供热\t+1.5267 (1.000)"
     );
     assert_eq!(
         lines[1],
-        "2\t603855.SH\t华荣股份\t专用机械\t+1.3952 (0.938)\t↑"
+        "2\t603855.SH\t华荣股份\t专用机械\t+1.3952 (0.938)"
     );
     assert_eq!(run_fmt("auto"), tsv);
 }

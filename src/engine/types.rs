@@ -44,16 +44,6 @@ pub struct RankedCandidate {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct LlmAnnotation {
-    pub code: String,
-    pub llm_action: String,
-    pub llm_confidence: Option<f64>,
-    pub llm_risk_flags: Vec<String>,
-    pub llm_comment: Option<String>,
-    pub raw_response_path: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DisplayRow {
     pub code: String,
     pub name: Option<String>,
@@ -65,22 +55,12 @@ pub struct DisplayRow {
     pub raw_model_score: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_assessment: Option<EntryAssessment>,
-    #[serde(default)]
-    pub llm_action: Option<String>,
-    #[serde(default)]
-    pub llm_risk_flags: Vec<String>,
-    #[serde(default)]
-    pub llm_comment: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub today_bar: Option<IntradayTodayBar>,
 }
 
 impl DisplayRow {
-    pub fn from_ranked(
-        ranked: &RankedCandidate,
-        annotation: Option<&LlmAnnotation>,
-        name: Option<&str>,
-    ) -> Self {
+    pub fn from_ranked(ranked: &RankedCandidate, name: Option<&str>) -> Self {
         Self {
             code: ranked.code.clone(),
             name: name.map(str::to_string),
@@ -89,11 +69,6 @@ impl DisplayRow {
             model_score: Some(ranked.model_score),
             raw_model_score: ranked.raw_model_score,
             entry_assessment: ranked.entry_assessment.clone(),
-            llm_action: annotation.map(|item| item.llm_action.clone()),
-            llm_risk_flags: annotation
-                .map(|item| item.llm_risk_flags.clone())
-                .unwrap_or_default(),
-            llm_comment: annotation.and_then(|item| item.llm_comment.clone()),
             today_bar: None,
         }
     }

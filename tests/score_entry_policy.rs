@@ -330,7 +330,7 @@ fn entry_policy_precedence_respects_method_default_and_metadata_binding() {
 
     // 方法默认行为：仅 SCM 在缺失 entry_assessment 时补齐未校准提示，且不覆盖已有校准结果。
     let mut scm_rows = vec![
-        DisplayRow::from_ranked(&ranked, None, None),
+        DisplayRow::from_ranked(&ranked, None),
         DisplayRow {
             entry_assessment: Some(EntryAssessment {
                 action: EntryAction::Open,
@@ -338,7 +338,7 @@ fn entry_policy_precedence_respects_method_default_and_metadata_binding() {
                 research: false,
                 gate: Some(gate()),
             }),
-            ..DisplayRow::from_ranked(&ranked, None, None)
+            ..DisplayRow::from_ranked(&ranked, None)
         },
     ];
     mark_uncalibrated_display(&mut scm_rows, Method::Scm);
@@ -359,7 +359,7 @@ fn entry_policy_precedence_respects_method_default_and_metadata_binding() {
     );
 
     for method in [Method::B2, Method::Pbm] {
-        let mut rows = vec![DisplayRow::from_ranked(&ranked, None, None)];
+        let mut rows = vec![DisplayRow::from_ranked(&ranked, None)];
         mark_uncalibrated_display(&mut rows, method);
         assert!(rows[0].entry_assessment.is_none());
     }

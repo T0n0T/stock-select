@@ -292,7 +292,6 @@ pub fn run_selection(request: SelectionRunRequest) -> anyhow::Result<SelectionRu
             path: factor_snapshot.relative_path.clone(),
             sha256: factor_snapshot.sha256.clone(),
         },
-        select_factors: None,
     };
     let mut run_payload = json!({
         "intraday": request.intraday,
@@ -1024,7 +1023,6 @@ fn display_rows_with_intraday_bars(
             let today_bar = intraday_bars.and_then(|bars| bars.get(&ranked.code).cloned());
             DisplayRow::from_ranked(
                 ranked,
-                None,
                 name_by_code
                     .get(ranked.code.as_str())
                     .and_then(|name| *name),

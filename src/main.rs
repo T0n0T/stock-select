@@ -7,7 +7,6 @@ use clap::{Args, CommandFactory, Parser, Subcommand};
 use clap_complete::{Shell, generate};
 use serde_json::json;
 use stock_select::cache::{load_prepared_selection_cache_for_mode, prepared_cache_start_date};
-use stock_select::charts::renderer::{ChartRenderer, deterministic_chart_path};
 use stock_select::config::{resolve_config_value, resolve_runtime_root};
 use stock_select::db::{
     MarketDataSource, fetch_db_native_daily_dataset, fetch_db_native_daily_rows_stream,
@@ -16,11 +15,10 @@ use stock_select::db::{
 };
 use stock_select::engine::artifacts::{
     ArtifactStore, SELECTION_ARTIFACT_SCHEMA_VERSION, SelectionRunPaths, artifact_key_for_run,
-    write_selection_json,
 };
 use stock_select::engine::inference::ModelRegistry;
 use stock_select::engine::run::{SelectionRunRequest, run_selection};
-use stock_select::engine::types::{DisplayRow, LlmAnnotation};
+use stock_select::engine::types::DisplayRow;
 use stock_select::environment::{
     ResolvedEnvironment, ensure_market_environment, normalize_environment_state,
     persist_prepared_market_environment, resolve_intraday_market_environment,
@@ -29,7 +27,6 @@ use stock_select::environment::{
 use stock_select::intraday::TushareRestProvider;
 use stock_select::model::{InstrumentInfo, MarketDataset, Method};
 use stock_select::record::{RunRecordConfig, update_run_record};
-use stock_select::review::html::ReviewHtmlRenderer;
 use stock_select::review::table::{
     ReviewContextSummary, ReviewOutputFormat, ReviewTableFormatter,
     fill_missing_display_instrument_info, limit_display_rows,
@@ -52,10 +49,7 @@ enum Commands {
     #[command(hide = true)]
     DbQuery,
     Screen(ScreenArgs),
-    Chart(ArtifactCommandArgs),
     CleanIntraday(CleanIntradayArgs),
-    Review(ReviewArgs),
-    ReviewMerge(ArtifactCommandArgs),
     ReviewList(ReviewListArgs),
     Run(RunArgs),
     ModelPredict(ModelPredictArgs),
@@ -166,57 +160,6 @@ struct ReviewListArgs {
 }
 
 #[derive(Debug, Args)]
-struct ArtifactCommandArgs {
-    #[command(flatten)]
-    method: MethodArgs,
-
-    #[arg(long)]
-    runtime_root: Option<PathBuf>,
-
-    #[arg(long)]
-    pick_date: Option<NaiveDate>,
-
-    #[arg(long)]
-    limit: Option<usize>,
-
-    #[arg(long, default_value_t = 4)]
-    chart_workers: usize,
-}
-
-#[derive(Debug, Args)]
-struct ReviewArgs {
-    #[command(flatten)]
-    method: MethodArgs,
-
-    #[arg(long)]
-    runtime_root: Option<PathBuf>,
-
-    #[arg(long)]
-    pick_date: Option<NaiveDate>,
-
-    #[arg(long)]
-    limit: Option<usize>,
-
-    #[arg(long)]
-    environment_state: Option<String>,
-
-    #[arg(long)]
-    environment_reason: Option<String>,
-
-    #[arg(long)]
-    model_path: Option<PathBuf>,
-
-    #[arg(long)]
-    model_feature_metadata_path: Option<PathBuf>,
-
-    #[arg(long)]
-    record: bool,
-
-    #[arg(long)]
-    record_window_trading_days: Option<usize>,
-}
-
-#[derive(Debug, Args)]
 struct CleanIntradayArgs {
     #[arg(long)]
     runtime_root: Option<PathBuf>,
@@ -224,22 +167,6 @@ struct CleanIntradayArgs {
     #[arg(long)]
     dry_run: bool,
 }
-
-#[derive(Debug, Default)]
-struct ReviewTaskMetadata {
-    environment_state: Option<String>,
-    environment_reason: Option<String>,
-    environment_source: Option<String>,
-    environment_interval_start: Option<NaiveDate>,
-    environment_interval_end: Option<NaiveDate>,
-    model_path: Option<PathBuf>,
-    model_feature_metadata_path: Option<PathBuf>,
-    record: bool,
-    record_window_trading_days: Option<usize>,
-    record_limit: Option<usize>,
-}
-
-const REVIEW_TASK_INSTRUCTION: &str = "读取本行股票和 chart_path 日线图，按 A 股游资/短线复盘口径给出 annotation。重点看题材辨识度、龙虎榜/游资痕迹、涨停或连板接力潜力、量价承接、情绪周期、长上影/放量滞涨/高位派发等风险。只输出 KEEP/CAUTION/REJECT，不改变 model_rank；llm_comment 写一句中文短线结论；详细分析写入 llm_raw 对应 JSON，review-merge 会汇总为 HTML 报告。";
 
 #[derive(Debug, Args)]
 struct CompletionsArgs {
@@ -297,12 +224,6 @@ struct RunArgs {
     #[arg(long, default_value = "turnover-top")]
     pool_source: PoolSource,
 
-    #[arg(long, default_value_t = 4)]
-    chart_workers: usize,
-
-    #[arg(long)]
-    llm_review_limit: Option<usize>,
-
     #[arg(long)]
     environment_state: Option<String>,
 
@@ -342,10 +263,7 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Commands::Screen(args) => run_screen_command(args),
-        Commands::Chart(args) => run_chart_command(args),
         Commands::CleanIntraday(args) => run_clean_intraday_command(args),
-        Commands::Review(args) => run_review_command(args),
-        Commands::ReviewMerge(args) => run_review_merge_command(args),
         Commands::ReviewList(args) => run_review_list(args),
         Commands::Run(args) => run_selection_command(args),
         Commands::ModelPredict(args) => run_model_predict_command(args),
@@ -547,16 +465,6 @@ fn run_selection_command(args: RunArgs) -> anyhow::Result<()> {
             .map(|config| config.window_trading_days),
         record_limit: record_config.as_ref().map(|config| config.record_limit),
     })?;
-    let artifact_args = ArtifactCommandArgs {
-        method: MethodArgs {
-            method: args.method.method,
-            intraday: args.method.intraday,
-        },
-        runtime_root: Some(runtime_root.clone()),
-        pick_date: Some(pick_date),
-        limit: args.llm_review_limit,
-        chart_workers: args.chart_workers,
-    };
     let artifact_key = artifact_key_for_run(pick_date, args.method.intraday);
     let paths = SelectionRunPaths::new(&runtime_root, args.method.method, &artifact_key);
     maybe_update_run_record(
@@ -568,67 +476,6 @@ fn run_selection_command(args: RunArgs) -> anyhow::Result<()> {
         record_config.as_ref(),
         &duckdb_path,
     )?;
-    if artifact_args.limit.is_some() {
-        eprintln!("[run] chart start");
-        match ChartRenderer::new(runtime_root.clone(), artifact_args.chart_workers).render_for_run(
-            &paths,
-            args.method.method,
-            &artifact_key,
-            pick_date,
-            args.method.intraday,
-            artifact_args.limit,
-        ) {
-            Ok(rows) => eprintln!("[run] chart done rows={rows}"),
-            Err(err) => eprintln!("[run] chart skipped reason={err}"),
-        }
-        eprintln!("[run] review task start");
-        let rows = write_review_task_artifacts(
-            &paths,
-            args.method.method,
-            &artifact_key,
-            artifact_args.limit,
-            &ReviewTaskMetadata {
-                environment_state: Some(environment.state.clone()),
-                environment_reason: environment
-                    .reason
-                    .clone()
-                    .or_else(|| args.environment_reason.clone()),
-                environment_source: Some(environment.source.clone()),
-                environment_interval_start: environment.interval_start,
-                environment_interval_end: environment.interval_end,
-                model_path: args.model_path.clone(),
-                model_feature_metadata_path: args.model_feature_metadata_path.clone(),
-                record: record_config.is_some(),
-                record_window_trading_days: record_config
-                    .as_ref()
-                    .map(|config| config.window_trading_days),
-                record_limit: record_config.as_ref().map(|config| config.record_limit),
-            },
-        )?;
-        eprintln!("[run] review task done rows={rows}");
-        let _ = rows;
-    } else {
-        eprintln!("[run] chart skipped reason=no-llm-review-limit");
-        write_empty_review_task_artifacts(
-            &paths,
-            args.method.method,
-            &artifact_key,
-            &ReviewTaskMetadata {
-                environment_state: Some(environment.state.clone()),
-                environment_reason: environment.reason.or(args.environment_reason),
-                environment_source: Some(environment.source),
-                environment_interval_start: environment.interval_start,
-                environment_interval_end: environment.interval_end,
-                model_path: args.model_path,
-                model_feature_metadata_path: args.model_feature_metadata_path,
-                record: record_config.is_some(),
-                record_window_trading_days: record_config
-                    .as_ref()
-                    .map(|config| config.window_trading_days),
-                record_limit: record_config.as_ref().map(|config| config.record_limit),
-            },
-        )?;
-    }
     let display_run_dir = result
         .run_dir
         .strip_prefix(&runtime_root)
@@ -710,7 +557,7 @@ fn run_clean_intraday_command(args: CleanIntradayArgs) -> anyhow::Result<()> {
 
 fn find_intraday_runtime_artifacts(runtime_root: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let mut artifacts = Vec::new();
-    for dir_name in ["candidates", "prepared", "factors", "charts", "select"] {
+    for dir_name in ["candidates", "prepared", "factors", "select"] {
         let dir = runtime_root.join(dir_name);
         if !dir.exists() {
             continue;
@@ -855,245 +702,6 @@ fn resolve_prepared_market_environment(
     )
 }
 
-fn run_chart_command(args: ArtifactCommandArgs) -> anyhow::Result<()> {
-    let (runtime_root, paths, artifact_key, pick_date) =
-        resolve_artifact_command_paths(&args, "chart")?;
-    let renderer = ChartRenderer::new(runtime_root.clone(), args.chart_workers);
-    let rows = renderer.render_for_run(
-        &paths,
-        args.method.method,
-        &artifact_key,
-        pick_date,
-        args.method.intraday,
-        None,
-    )?;
-    let chart_dir = renderer.output_dir(args.method.method, &artifact_key);
-    let display_path = chart_dir.strip_prefix(&runtime_root).unwrap_or(&chart_dir);
-    println!("chart complete: {} rows={}", display_path.display(), rows);
-    Ok(())
-}
-
-fn run_review_command(args: ReviewArgs) -> anyhow::Result<()> {
-    let pick_date = resolve_pick_date(args.pick_date, args.method.intraday, "review")?;
-    let runtime_root = resolve_runtime_root(args.runtime_root.as_deref());
-    let duckdb_path = resolve_config_value(None, "DUCKDB_PATH").unwrap_or_default();
-    let artifact_key = artifact_key_for_run(pick_date, args.method.intraday);
-    let paths = SelectionRunPaths::new(&runtime_root, args.method.method, &artifact_key);
-    let environment = resolve_command_environment(
-        &runtime_root,
-        pick_date,
-        args.method.intraday,
-        duckdb_path.as_str(),
-        args.environment_state.clone(),
-        args.environment_reason.clone(),
-    )?;
-    let rows = write_review_task_artifacts(
-        &paths,
-        args.method.method,
-        &artifact_key,
-        args.limit,
-        &ReviewTaskMetadata {
-            environment_state: Some(environment.state.clone()),
-            environment_reason: args.environment_reason.or(environment.reason.clone()),
-            environment_source: Some(environment.source),
-            environment_interval_start: environment.interval_start,
-            environment_interval_end: environment.interval_end,
-            model_path: args.model_path,
-            model_feature_metadata_path: args.model_feature_metadata_path,
-            record: args.record,
-            record_window_trading_days: args.record_window_trading_days,
-            record_limit: None,
-        },
-    )?;
-    let tasks_path = paths.llm_tasks_path();
-    let display_path = tasks_path
-        .strip_prefix(&runtime_root)
-        .unwrap_or(&tasks_path);
-    println!(
-        "review tasks complete: {} rows={}",
-        display_path.display(),
-        rows
-    );
-    Ok(())
-}
-
-fn write_review_task_artifacts(
-    paths: &SelectionRunPaths,
-    method: Method,
-    artifact_key: &str,
-    limit: Option<usize>,
-    metadata: &ReviewTaskMetadata,
-) -> anyhow::Result<usize> {
-    let rows = limit_display_rows(read_display_rows(paths)?, limit)?;
-    let task_rows = rows
-        .iter()
-        .map(|row| {
-            let raw_response_path = format!(
-                "select/{}.{}/llm_raw/{}.json",
-                artifact_key,
-                method.as_str(),
-                row.code
-            );
-            let llm_report_path = format!(
-                "select/{}.{}/llm_report.html",
-                artifact_key,
-                method.as_str()
-            );
-            json!({
-                "code": row.code,
-                "name": row.name,
-                "industry": row.industry,
-                "model_rank": row.model_rank,
-                "model_score": row.model_score,
-                "chart_path": deterministic_chart_path(method, artifact_key, &row.code),
-                "raw_response_path": raw_response_path,
-                "llm_report_path": llm_report_path,
-                "llm_instruction": REVIEW_TASK_INSTRUCTION,
-            })
-        })
-        .collect::<Vec<_>>();
-    write_selection_json(
-        &paths.llm_tasks_path(),
-        &json!({
-            "method": method.as_str(),
-            "artifact_key": artifact_key,
-            "environment": {
-                "state": metadata.environment_state,
-                "reason": metadata.environment_reason,
-                "source": metadata.environment_source,
-                "interval_start": metadata.environment_interval_start,
-                "interval_end": metadata.environment_interval_end,
-            },
-            "model_path": metadata.model_path,
-            "model_feature_metadata_path": metadata.model_feature_metadata_path,
-            "record": {
-                "enabled": metadata.record,
-                "window_trading_days": metadata.record_window_trading_days,
-                "limit": metadata.record_limit,
-            },
-            "rows": task_rows,
-        }),
-    )?;
-    if !paths.llm_annotations_path().exists() {
-        write_selection_json(
-            &paths.llm_annotations_path(),
-            &json!({
-                "method": method.as_str(),
-                "artifact_key": artifact_key,
-                "rows": [],
-            }),
-        )?;
-    }
-    Ok(rows.len())
-}
-
-fn write_empty_review_task_artifacts(
-    paths: &SelectionRunPaths,
-    method: Method,
-    artifact_key: &str,
-    metadata: &ReviewTaskMetadata,
-) -> anyhow::Result<()> {
-    write_selection_json(
-        &paths.llm_tasks_path(),
-        &json!({
-            "method": method.as_str(),
-            "artifact_key": artifact_key,
-            "environment": {
-                "state": metadata.environment_state,
-                "reason": metadata.environment_reason,
-                "source": metadata.environment_source,
-                "interval_start": metadata.environment_interval_start,
-                "interval_end": metadata.environment_interval_end,
-            },
-            "model_path": metadata.model_path,
-            "model_feature_metadata_path": metadata.model_feature_metadata_path,
-            "record": {
-                "enabled": metadata.record,
-                "window_trading_days": metadata.record_window_trading_days,
-                "limit": metadata.record_limit,
-            },
-            "rows": [],
-        }),
-    )?;
-    if !paths.llm_annotations_path().exists() {
-        write_selection_json(
-            &paths.llm_annotations_path(),
-            &json!({
-                "method": method.as_str(),
-                "artifact_key": artifact_key,
-                "rows": [],
-            }),
-        )?;
-    }
-    Ok(())
-}
-
-fn run_review_merge_command(args: ArtifactCommandArgs) -> anyhow::Result<()> {
-    let (runtime_root, paths, artifact_key, _pick_date) =
-        resolve_artifact_command_paths(&args, "review-merge")?;
-    let store = ArtifactStore::new(&runtime_root);
-    let mut display_payload: serde_json::Value =
-        store.read_validated(&paths.display_path(), SELECTION_ARTIFACT_SCHEMA_VERSION)?;
-    let mut rows: Vec<DisplayRow> = serde_json::from_value(
-        display_payload
-            .get("rows")
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("display artifact missing rows"))?,
-    )?;
-    let annotations = read_annotations(&paths)?;
-    let by_code = annotations
-        .iter()
-        .map(|annotation| (annotation.code.as_str(), annotation))
-        .collect::<BTreeMap<_, _>>();
-    for row in &mut rows {
-        if let Some(annotation) = by_code.get(row.code.as_str()) {
-            row.llm_action = Some(annotation.llm_action.clone());
-            row.llm_risk_flags = annotation.llm_risk_flags.clone();
-            row.llm_comment = annotation.llm_comment.clone();
-        }
-    }
-    let display_object = display_payload
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("display artifact root must be a JSON object"))?;
-    display_object
-        .entry("method".to_string())
-        .or_insert_with(|| json!(args.method.method.as_str()));
-    display_object
-        .entry("artifact_key".to_string())
-        .or_insert_with(|| json!(artifact_key));
-    display_object.insert("rows".to_string(), serde_json::to_value(&rows)?);
-    store.write_atomic(&paths.display_path(), &display_payload)?;
-    ReviewHtmlRenderer::new(runtime_root.clone()).write_llm_review_html_report(
-        &paths,
-        args.method.method,
-        &artifact_key,
-        &rows,
-        &annotations,
-    )?;
-    let display_path = paths.display_path();
-    let display_path = display_path
-        .strip_prefix(&runtime_root)
-        .unwrap_or(&display_path);
-    println!(
-        "review-merge complete: {} rows={} annotations={}",
-        display_path.display(),
-        rows.len(),
-        annotations.len()
-    );
-    Ok(())
-}
-
-fn resolve_artifact_command_paths(
-    args: &ArtifactCommandArgs,
-    command: &str,
-) -> anyhow::Result<(PathBuf, SelectionRunPaths, String, NaiveDate)> {
-    let pick_date = resolve_pick_date(args.pick_date, args.method.intraday, command)?;
-    let runtime_root = resolve_runtime_root(args.runtime_root.as_deref());
-    let artifact_key = artifact_key_for_run(pick_date, args.method.intraday);
-    let paths = SelectionRunPaths::new(&runtime_root, args.method.method, &artifact_key);
-    Ok((runtime_root, paths, artifact_key, pick_date))
-}
-
 fn read_display_rows(paths: &SelectionRunPaths) -> anyhow::Result<Vec<DisplayRow>> {
     let payload: serde_json::Value = ArtifactStore::read_validated_path(
         &paths.display_path(),
@@ -1104,19 +712,6 @@ fn read_display_rows(paths: &SelectionRunPaths) -> anyhow::Result<Vec<DisplayRow
             .get("rows")
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("display artifact missing rows"))?,
-    )?)
-}
-
-fn read_annotations(paths: &SelectionRunPaths) -> anyhow::Result<Vec<LlmAnnotation>> {
-    let payload: serde_json::Value = ArtifactStore::read_validated_path(
-        &paths.llm_annotations_path(),
-        SELECTION_ARTIFACT_SCHEMA_VERSION,
-    )?;
-    Ok(serde_json::from_value(
-        payload
-            .get("rows")
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("llm annotations artifact missing rows"))?,
     )?)
 }
 
@@ -1451,6 +1046,7 @@ fn run_db_native_intraday_screen(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use stock_select::engine::artifacts::write_selection_json;
 
     fn screen_request(method: Method, recompute: bool) -> ScreenRequest {
         ScreenRequest {
@@ -1492,9 +1088,6 @@ mod tests {
                 model_score: Some(0.7),
                 raw_model_score: None,
                 entry_assessment: None,
-                llm_action: None,
-                llm_risk_flags: Vec::new(),
-                llm_comment: None,
                 today_bar: None,
             },
             DisplayRow {
@@ -1505,9 +1098,6 @@ mod tests {
                 model_score: Some(0.6),
                 raw_model_score: None,
                 entry_assessment: None,
-                llm_action: None,
-                llm_risk_flags: Vec::new(),
-                llm_comment: None,
                 today_bar: None,
             },
             DisplayRow {
@@ -1518,9 +1108,6 @@ mod tests {
                 model_score: Some(0.4),
                 raw_model_score: None,
                 entry_assessment: None,
-                llm_action: None,
-                llm_risk_flags: Vec::new(),
-                llm_comment: None,
                 today_bar: None,
             },
         ];
@@ -1565,9 +1152,6 @@ mod tests {
             model_score: Some(0.7),
             raw_model_score: None,
             entry_assessment: None,
-            llm_action: None,
-            llm_risk_flags: Vec::new(),
-            llm_comment: None,
             today_bar: None,
         }];
 

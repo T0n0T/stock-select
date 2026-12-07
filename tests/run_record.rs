@@ -14,9 +14,6 @@ fn display_row(code: &str, rank: usize) -> DisplayRow {
         model_score: Some(1.0 / rank as f64),
         raw_model_score: None,
         entry_assessment: None,
-        llm_action: None,
-        llm_risk_flags: Vec::new(),
-        llm_comment: None,
         today_bar: None,
     }
 }
