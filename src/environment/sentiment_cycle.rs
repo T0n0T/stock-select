@@ -592,9 +592,11 @@ mod tests {
     #[test]
     fn duckdb_loader_degrades_cleanly_when_table_absent_and_reads_when_present() {
         let empty_conn = open_duckdb(":memory:").unwrap();
-        assert!(assess_sentiment_cycle_from_duckdb(&empty_conn, d(5))
-            .unwrap()
-            .is_none());
+        assert!(
+            assess_sentiment_cycle_from_duckdb(&empty_conn, d(5))
+                .unwrap()
+                .is_none()
+        );
 
         let conn = open_duckdb(":memory:").unwrap();
         conn.execute_batch(

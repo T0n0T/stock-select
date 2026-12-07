@@ -3,7 +3,11 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::factors::artifact::{FACTOR_ARTIFACT_VERSION, FACTOR_LIBRARY_VERSION};
+use crate::factors::market_state::MARKET_STATE_COLUMNS;
+use crate::factors::stk_factor_pro;
 use crate::model::Method;
+
+mod contract;
 
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 
@@ -72,7 +76,7 @@ const B2_EXTRA_CATEGORICAL_COLUMNS: &[&str] = &[
     "weekly_daily_combo_type",
 ];
 
-const MA25_TAIL_CATEGORICAL_COLUMNS: &[&str] = &[
+const MACD_STATE_CATEGORICAL_ALIASES: &[&str] = &[
     "macd_state_daily_phase_type",
     "macd_state_daily_wave_stage",
     "macd_state_weekly_phase_type",
@@ -171,14 +175,6 @@ const RAW_COMMON_HEAD_COLUMNS: &[&str] = &[
     "small_net_amount_to_amount_pct",
     "net_mf_amount_to_amount_pct",
     "turnover_n",
-    "market_up_ratio",
-    "market_ge5_ratio",
-    "market_le_minus5_ratio",
-    "market_median_pct_chg",
-    "market_amount_ma5_ratio",
-    "market_net_mf_to_amount_pct",
-    "market_approx_limit_up_count",
-    "market_approx_limit_down_count",
 ];
 
 const RAW_COMMON_CYQ_COLUMNS: &[&str] = &[
@@ -389,81 +385,6 @@ const MA25_VALUATION_MARKET_CAP_RSI_RAW_COLUMNS: &[&str] = &[
     "rsi_qfq_24",
 ];
 
-const STK_FACTOR_PRO_RAW_COLUMNS: &[&str] = &[
-    "asi_qfq",
-    "asit_qfq",
-    "bias2_qfq",
-    "bias3_qfq",
-    "brar_ar_qfq",
-    "brar_br_qfq",
-    "cci_qfq",
-    "cr_qfq",
-    "emv_qfq",
-    "maemv_qfq",
-    "mass_qfq",
-    "ma_mass_qfq",
-    "mfi_qfq",
-    "psyma_qfq",
-    "maroc_qfq",
-    "trma_qfq",
-    "wr1_qfq",
-    "updays",
-    "downdays",
-    "lowdays",
-    "topdays",
-    "dv_ttm",
-    "turnover_rate",
-    "volume_ratio",
-    "float_share",
-    "close_to_bbi_qfq_pct",
-    "close_to_ma_qfq_5_pct",
-    "close_to_ma_qfq_10_pct",
-    "close_to_ma_qfq_20_pct",
-    "close_to_ma_qfq_30_pct",
-    "close_to_ma_qfq_60_pct",
-    "close_to_ma_qfq_90_pct",
-    "close_to_ma_qfq_250_pct",
-    "close_to_ema_qfq_5_pct",
-    "close_to_ema_qfq_10_pct",
-    "close_to_ema_qfq_20_pct",
-    "close_to_ema_qfq_30_pct",
-    "close_to_ema_qfq_60_pct",
-    "close_to_ema_qfq_90_pct",
-    "close_to_ema_qfq_250_pct",
-    "close_to_expma_12_qfq_pct",
-    "close_to_expma_50_qfq_pct",
-    "close_to_boll_upper_qfq_pct",
-    "close_to_boll_mid_qfq_pct",
-    "close_to_boll_lower_qfq_pct",
-    "close_to_ktn_upper_qfq_pct",
-    "close_to_ktn_mid_qfq_pct",
-    "close_to_ktn_down_qfq_pct",
-    "close_to_taq_up_qfq_pct",
-    "close_to_taq_mid_qfq_pct",
-    "close_to_taq_down_qfq_pct",
-    "close_to_xsii_td1_qfq_pct",
-    "close_to_xsii_td2_qfq_pct",
-    "close_to_xsii_td3_qfq_pct",
-    "close_to_xsii_td4_qfq_pct",
-    "atr_qfq_to_close_pct",
-    "dfma_dif_qfq_to_close_pct",
-    "dfma_difma_qfq_to_close_pct",
-    "dpo_qfq_to_close_pct",
-    "madpo_qfq_to_close_pct",
-    "mtmma_qfq_to_close_pct",
-    "boll_position_pct",
-    "boll_width_to_close_pct",
-    "ktn_position_pct",
-    "ktn_width_to_close_pct",
-    "taq_position_pct",
-    "taq_width_to_close_pct",
-    "xsii_short_position_pct",
-    "xsii_short_width_to_close_pct",
-    "xsii_long_position_pct",
-    "xsii_long_width_to_close_pct",
-    "free_to_float_share_pct",
-];
-
 fn czsc_categorical_columns() -> Vec<String> {
     let mut cols: Vec<String> = CZSC_BASE_CATEGORICAL_COLUMNS
         .iter()
@@ -525,6 +446,11 @@ fn raw_common_columns() -> Vec<String> {
         .iter()
         .map(|s| (*s).to_string())
         .collect();
+    cols.extend(
+        MARKET_STATE_COLUMNS
+            .iter()
+            .map(|column| (*column).to_string()),
+    );
     for alias in INDEX_BENCHMARK_ALIASES {
         cols.push(format!("market_index_{alias}_member_flag"));
         cols.push(format!("market_index_{alias}_weight_pct"));
@@ -552,7 +478,7 @@ fn db_native_special_structure_columns() -> Vec<String> {
     cols
 }
 
-fn method_manifest(method: Method) -> MethodFactorManifest {
+fn method_manifest(method: Method, stk_factor_pro_columns: &[String]) -> MethodFactorManifest {
     let raw_common = raw_common_columns();
     let special = db_native_special_structure_columns();
     let sw_l2: Vec<String> = SW_L2_RAW_COLUMNS.iter().map(|s| (*s).to_string()).collect();
@@ -599,12 +525,12 @@ fn method_manifest(method: Method) -> MethodFactorManifest {
                     .iter()
                     .map(|s| (*s).to_string()),
             );
-            raw.extend(STK_FACTOR_PRO_RAW_COLUMNS.iter().map(|s| (*s).to_string()));
+            raw.extend_from_slice(stk_factor_pro_columns);
 
             let mut cat = vec!["signal".to_string()];
             cat.extend(czsc_categorical_columns());
             cat.extend(
-                MA25_TAIL_CATEGORICAL_COLUMNS
+                MACD_STATE_CATEGORICAL_ALIASES
                     .iter()
                     .map(|s| (*s).to_string()),
             );
@@ -621,10 +547,16 @@ fn method_manifest(method: Method) -> MethodFactorManifest {
 }
 
 pub fn build_factor_manifest() -> FactorManifest {
-    let mut methods = BTreeMap::new();
-    for method in [Method::B2, Method::Scm, Method::Pbm] {
-        methods.insert(method.as_str().to_string(), method_manifest(method));
-    }
+    let stk_factor_pro_columns = stk_factor_pro::output_columns();
+    let methods = [Method::B2, Method::Scm, Method::Pbm]
+        .into_iter()
+        .map(|method| {
+            (
+                method.as_str().to_string(),
+                method_manifest(method, &stk_factor_pro_columns),
+            )
+        })
+        .collect();
     let dynamic_prefix_patterns = INDEX_CONTEXT_FACTOR_PREFIXES
         .iter()
         .map(|prefix| PrefixPatternSpec {
@@ -633,7 +565,7 @@ pub fn build_factor_manifest() -> FactorManifest {
             kind: "numeric".to_string(),
         })
         .collect();
-    FactorManifest {
+    let manifest = FactorManifest {
         schema_version: MANIFEST_SCHEMA_VERSION,
         artifact_version: FACTOR_ARTIFACT_VERSION,
         factor_library_version: FACTOR_LIBRARY_VERSION.to_string(),
@@ -646,19 +578,138 @@ pub fn build_factor_manifest() -> FactorManifest {
             .map(|s| (*s).to_string())
             .collect(),
         czsc_categorical_columns: czsc_categorical_columns(),
-        stk_factor_pro_columns: STK_FACTOR_PRO_RAW_COLUMNS
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect(),
+        stk_factor_pro_columns,
         dynamic_prefix_patterns,
         methods,
-    }
+    };
+    let errors = contract::validation_errors(&manifest);
+    assert!(
+        errors.is_empty(),
+        "invalid factor manifest:\n{}",
+        errors.join("\n")
+    );
+    manifest
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn factor_manifest_static_columns_have_typed_family_descriptors() {
+        use crate::factors::family::{FactorDescriptor, FactorFamily, FactorKind};
+        use crate::factors::profile::factor_profile_for_method;
+
+        let manifest = build_factor_manifest();
+        for method in [Method::B2, Method::Scm, Method::Pbm] {
+            let declared: BTreeMap<_, _> = factor_profile_for_method(method)
+                .history_families()
+                .flat_map(FactorFamily::descriptors)
+                .filter_map(|descriptor| match descriptor {
+                    FactorDescriptor::Static { name, kind, .. } => Some((name, kind)),
+                    _ => None,
+                })
+                .collect();
+
+            let spec = &manifest.methods[method.as_str()];
+            for (name, kind) in [
+                ("czsc_snapshot_available", FactorKind::Bool),
+                ("close_to_rolling_ma144_pct", FactorKind::Numeric),
+                ("macd_state_daily_phase_type", FactorKind::Category),
+            ] {
+                assert!(spec.raw_factor_columns.iter().any(|column| column == name));
+                assert_eq!(declared.get(name), Some(&kind), "{method}: {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn static_contract_identifies_missing_columns_and_unbacked_manifest_entries() {
+        let mut manifest = build_factor_manifest();
+        let b2 = manifest.methods.get_mut("b2").unwrap();
+        b2.raw_factor_columns
+            .retain(|col| col != "close_to_ma25_pct");
+        b2.raw_factor_columns.extend([
+            "market_index_csi300_undeclared".to_string(),
+            "arbitrary_db_input".to_string(),
+            "volume_ratio".to_string(),
+        ]);
+        b2.training_macd_numeric_columns.clear();
+
+        let errors = contract::validation_errors(&manifest);
+        assert_eq!(
+            errors,
+            [
+                "b2: unexpected raw_factor_columns entry market_index_csi300_undeclared (no declared static source)",
+                "b2: unexpected raw_factor_columns entry arbitrary_db_input (no declared static source)",
+                "b2: unexpected raw_factor_columns entry volume_ratio (stk_factor_pro declares Numeric, excluded from training)",
+                "b2: ma_support column close_to_ma25_pct missing from raw_factor_columns",
+                "b2: b2_semantic column daily_macd_wave_index missing from training_macd_numeric_columns",
+                "b2: b2_semantic column macd_phase missing from training_macd_numeric_columns",
+                "b2: b2_semantic column weekly_macd_wave_index missing from training_macd_numeric_columns",
+            ]
+        );
+    }
+
+    #[test]
+    fn macd_aliases_keep_their_method_specific_training_classification() {
+        let mut manifest = build_factor_manifest();
+        let b2 = manifest.methods.get_mut("b2").unwrap();
+        let alias = "macd_state_daily_phase_type";
+        b2.training_categorical_columns.push(alias.to_string());
+        manifest
+            .methods
+            .get_mut("scm")
+            .unwrap()
+            .training_categorical_columns
+            .retain(|col| col != alias);
+
+        let errors = contract::validation_errors(&manifest);
+        assert_eq!(
+            errors,
+            [
+                "b2: unexpected training_categorical_columns entry macd_state_daily_phase_type (schema_alias declares Category for another use)",
+                "scm: ma25_semantic column macd_state_daily_phase_type missing from training_categorical_columns",
+            ]
+        );
+    }
+
+    #[test]
+    fn cyq_manifest_columns_match_enricher_outputs() {
+        use crate::factors::cyq::{CyqPerfRow, cyq_factors_for_close};
+        use crate::factors::cyq_chips::{CyqChip, chips_factors_for_close};
+        use std::collections::BTreeSet;
+
+        let cyq_perf = cyq_factors_for_close(
+            &CyqPerfRow {
+                ts_code: "000001.SZ".to_string(),
+                cost_5pct: Some(8.0),
+                cost_15pct: Some(9.0),
+                cost_50pct: Some(10.0),
+                cost_85pct: Some(11.0),
+                cost_95pct: Some(12.0),
+                weight_avg: Some(10.0),
+                winner_rate: Some(60.0),
+            },
+            10.0,
+        )
+        .unwrap();
+        let cyq_chips = chips_factors_for_close(
+            &[CyqChip {
+                price: 10.0,
+                percent: 100.0,
+            }],
+            10.0,
+        )
+        .unwrap();
+        let emitted: BTreeSet<_> = cyq_perf
+            .keys()
+            .chain(cyq_chips.keys())
+            .map(String::as_str)
+            .collect();
+        assert_eq!(emitted, RAW_COMMON_CYQ_COLUMNS.iter().copied().collect());
+    }
 
     #[test]
     fn factor_manifest_exposes_version_methods_and_unique_columns() {

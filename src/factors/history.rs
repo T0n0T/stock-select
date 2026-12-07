@@ -510,8 +510,7 @@ mod tests {
         let last = prepared.last_mut().unwrap();
         last.db_factors.insert("pe".to_string(), 15.0);
         last.db_factors.insert("rolling_ma144_qfq".to_string(), 9.5);
-        last.db_factors
-            .insert("_stk_volume_ratio".to_string(), 1.8);
+        last.db_factors.insert("_stk_volume_ratio".to_string(), 1.8);
         last.db_factors
             .insert("_czsc_snapshot_available".to_string(), 1.0);
         last.db_factors

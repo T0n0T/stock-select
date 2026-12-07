@@ -1,8 +1,6 @@
 use serde_json::{Value, json};
 
-use crate::factors::family::{
-    DB_EXTRAS_FAMILY, FactorContext, FactorFamily, SCHEMA_ALIAS_FAMILY, STK_FACTOR_PRO_FAMILY,
-};
+use crate::factors::family::FactorContext;
 use crate::factors::history::StockHistoryView;
 use crate::factors::manifest::{FactorManifest, build_factor_manifest};
 use crate::factors::profile::{FactorProfile, factor_profile_for_method};
@@ -44,12 +42,9 @@ impl FactorPipeline {
         ctx: &FactorContext<'_>,
     ) -> FactorWriter {
         let mut writer = FactorWriter::new();
-        for family in self.profile.families() {
+        for family in self.profile.history_families() {
             family.compute(history, ctx, &mut writer);
         }
-        DB_EXTRAS_FAMILY.compute(history, ctx, &mut writer);
-        STK_FACTOR_PRO_FAMILY.compute(history, ctx, &mut writer);
-        SCHEMA_ALIAS_FAMILY.compute(history, ctx, &mut writer);
         writer
     }
 
@@ -245,6 +240,131 @@ mod tests {
             lt_filter: true,
             db_factors: source.db_factors,
         }
+    }
+
+    #[test]
+    fn compute_history_preserves_database_priority_and_ma25_fallbacks() {
+        let db_factors = [
+            ("close_to_20d_max_close_pct", 5.0),
+            ("close_to_ma25_pct", 4.0),
+            ("structure_close_to_ma25_pct", f64::NAN),
+            ("rolling_ma144_qfq", 8.0),
+            ("close_to_rolling_ma144_pct", 12.0),
+            ("structure_zxdkx", 7.0),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value))
+        .collect();
+        let rows = [input_row(0, db_factors)];
+        let history = StockHistoryView::from_input_rows(&rows);
+
+        for method in [Method::B2, Method::Scm, Method::Pbm] {
+            let ctx = FactorContext {
+                method,
+                signal: None,
+                environment_state: None,
+            };
+            let factors = FactorPipeline::for_method(method).compute_history(&history, &ctx);
+            for (key, expected) in [
+                ("close_to_20d_max_close_pct", FactorValue::Number(5.0)),
+                ("close_to_ma25_pct", FactorValue::Number(4.0)),
+                ("structure_close_to_ma25_pct", FactorValue::Missing),
+                ("close_to_rolling_ma144_pct", FactorValue::Number(12.0)),
+                ("structure_zxdkx", FactorValue::Number(7.0)),
+            ] {
+                assert_eq!(factors.get(key), Some(&expected), "{method} {key}");
+            }
+
+            let short_history_value = match method {
+                Method::B2 => FactorValue::Missing,
+                Method::Scm | Method::Pbm => FactorValue::Number(0.0),
+            };
+            for key in [
+                "close_to_zxdkx_pct",
+                "structure_close_to_zxdkx_pct",
+                "range_compression_40d",
+                "abnormal_volume_to_ma20_ratio",
+            ] {
+                assert_eq!(
+                    factors.get(key),
+                    Some(&short_history_value),
+                    "{method} {key}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn direct_family_compute_preserves_approved_overwrites() {
+        let db_factors = [
+            ("rolling_ma144_qfq".to_string(), 8.0),
+            ("close_to_rolling_ma144_pct".to_string(), 12.0),
+        ]
+        .into_iter()
+        .collect();
+        let rows = [input_row(0, db_factors)];
+        let history = StockHistoryView::from_input_rows(&rows);
+        let ctx = FactorContext {
+            method: Method::Scm,
+            signal: None,
+            environment_state: None,
+        };
+        let mut writer = FactorWriter::new();
+        for family in factor_profile_for_method(ctx.method).history_families() {
+            family.compute(&history, &ctx, &mut writer);
+        }
+
+        assert_eq!(
+            writer.get("range_compression_40d"),
+            Some(&FactorValue::Number(0.0))
+        );
+        assert_eq!(
+            writer.get("close_to_rolling_ma144_pct"),
+            Some(&FactorValue::Number(12.0))
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "bar_close_position_pct (price_position -> schema_alias)")]
+    fn history_writer_rejects_unapproved_alias_collision() {
+        use crate::factors::family::{
+            FactorDescriptor, FactorFamily, FactorKind, SCHEMA_ALIAS_FAMILY,
+        };
+
+        struct PricePositionWithAliasTarget;
+
+        impl FactorFamily for PricePositionWithAliasTarget {
+            fn id(&self) -> &'static str {
+                "price_position"
+            }
+
+            fn descriptors(&self) -> Vec<FactorDescriptor> {
+                vec![FactorDescriptor::stock(
+                    "bar_close_position_pct",
+                    FactorKind::Numeric,
+                )]
+            }
+
+            fn write_factors(
+                &self,
+                _history: &StockHistoryView<'_>,
+                _ctx: &FactorContext<'_>,
+                out: &mut FactorWriter,
+            ) {
+                out.number("bar_close_position_pct", Some(25.0));
+            }
+        }
+
+        let rows = [input_row(0, BTreeMap::new())];
+        let history = StockHistoryView::from_input_rows(&rows);
+        let ctx = FactorContext {
+            method: Method::B2,
+            signal: None,
+            environment_state: None,
+        };
+        let mut writer = FactorWriter::new();
+        PricePositionWithAliasTarget.compute(&history, &ctx, &mut writer);
+        SCHEMA_ALIAS_FAMILY.compute(&history, &ctx, &mut writer);
     }
 
     #[test]

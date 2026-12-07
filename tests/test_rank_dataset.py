@@ -890,6 +890,7 @@ class RankDatasetTest(unittest.TestCase):
                             "code": "000001.SZ",
                             "factors": {
                                 "env": "neutral",
+                                "signal_type": "trend_start",  # 消融前的 v13 因子行
                                 "daily_macd_phase_type": "rising",
                                 "close_to_zxdkx_pct": 1.25,
                             },
@@ -916,6 +917,7 @@ class RankDatasetTest(unittest.TestCase):
         self.assertEqual(row["signal"], "B2")
         self.assertEqual(row["close_to_zxdkx_pct"], 1.25)
         self.assertEqual(row["daily_macd_phase_type"], "rising")
+        self.assertNotIn("signal_type", row)
 
     def test_load_candidate_rows_allows_empty_candidate_artifact_with_empty_factors(self):
         with tempfile.TemporaryDirectory() as temp_dir:

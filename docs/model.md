@@ -219,9 +219,9 @@ SCM 可在模型元数据中保存 `score_entry_policy`，将开仓门槛与 `mo
 
 ## factors.json 训练特征契约
 
-`factors.json` 的 `rows[].factors` 只承载训练候选特征：数值因子、布尔因子和低基数类别因子。review-only 评分字段不进入 `rows[].factors`，包括 `trend_structure`、`price_position`、`volume_behavior`、`previous_abnormal_move`、`weekly_daily_combo_score`、`total_score` 和 `verdict`。
+`factors.json` 的 `rows[].factors` 保存计算结果、公开数据库输入和兼容别名。各方法的训练候选列由 Rust 导出的 Manifest 确定。公开输入即使出现在某行中，也需要命中该方法的静态列或数值上下文前缀才能作为因子进入训练。流水线移除 `trend_structure`、`price_position`、`volume_behavior`、`previous_abnormal_move`、`weekly_daily_combo_score`、`total_score` 和 `verdict` 等评审字段。
 
-允许保留的训练语义字段必须被 schema 明确确认，例如数值字段 `macd_phase`、`daily_macd_wave_index`、`weekly_macd_wave_index`、`box_mid_position_120d_pct`、`czsc_close_to_zs_zz_pct`，以及类别字段 `signal_type`、`daily_macd_phase_type`、`daily_macd_wave_stage`、`weekly_macd_phase_type`、`weekly_macd_wave_stage`、`weekly_daily_combo_type`、`czsc_status`、`czsc_last_bi_direction`、`czsc_zs_region`、`czsc_pricing_lifecycle_state` 和 `czsc_zs_lifecycle_state`。这些字段由 RF 和 LightGBM 共用同一份特征选择逻辑。旧 `left_peak_*`、90 日区间代理和 `midline_state` 不再属于训练契约。
+B2 的 `macd_phase`、`daily_macd_wave_index`、`weekly_macd_wave_index` 是训练专用 MACD 数值列。日、周 MACD 阶段、波段及组合这五个类别在 B2 使用 `daily_macd_phase_type` 等短名，在 SCM、PBM 使用对应的 `macd_state_*` 名称。B2 的原始列保留这五个长名用于兼容。三种方法都支持 `signal`、`czsc_status` 等类别，以及 `market_index_`、`sw_l2_main_index_`、`sw_l2_main_moneyflow_` 开头的数值上下文列。动态列名含 `ths` 时排除，匹配忽略大小写。完整有序清单见 [factor_manifest.json](../ml/contracts/factor_manifest.json)。
 
 CZSC 训练覆盖按 `czsc_snapshot_available` 统计，只要固定版本快照行存在即计覆盖；`no_finished_bi`、`insufficient_bis_for_zs`、`no_valid_zs` 等“快照存在但结构尚未形成”的状态仍算已覆盖。EOD 数据集低于 95% 时停止构建，95%（含）至 99%（不含）写入警告，99%（含）以上正常；盘中数据集低覆盖只写警告。
 
@@ -496,6 +496,10 @@ pub enum FactorValue {
 }
 ```
 
-## B2 语义派生因子说明（历史规则评分清理后）
+## B2 训练契约变更（2026-12-06）
 
-旧版 B2 评审体系的 `PASS/WATCH/FAIL`、`WATCH-A/B/C` 判定及死计算 `score_b2_volume_behavior` 已在阶段一清理中移除。当前 `src/factors/b2_scoring.rs` 仅保留 `src/factors/semantic.rs` 推导训练特征 `signal_type` 与 `macd_phase`（底部修复微调）所需的 3 个中间维度（`score_b2_trend_structure` / `score_b2_price_position` / `score_b2_previous_abnormal_move`）；这些原始 1–5 规则分本身被 `REVIEW_ONLY_FACTOR_KEYS` 过滤，不直接入模。是否彻底移除 `b2_scoring.rs` 留待下次 B2 重训消融评估。
+提交 `c96e2df` 在 B2 消融后移除了类别 `signal_type` 和 `macd_phase` 的底部修复微调。32 个滚动折均未选入 `signal_type`。当前 B2 仍输出候选信号 `signal`，并用 `map_b2_macd_phase_score` 计算基础分。SCM 和 PBM 的训练类别沿用各自的 MA25 语义。实验结果见 [B2 消融记录](modeling-playbook-and-benchmarks.md)。
+
+这次删列发生在 `rust-factor-library-v13` 内，Manifest schema 为 1，因子产物版本为 2。消融前后的产物共享这三个版本号，可通过生成代码的修订和归档特征清单辨别。用新契约构建数据集时，旧行中的 `signal_type` 会被跳过。
+
+已归档模型按自己的 `model_metadata.json` 特征顺序推理。模型若声明了 `signal_type`，新计算的行会按已有缺失类别 `unknown` 编码。one-hot 按模型保存的层级编码，native 按模型的码表编码，未收录时取 `-1`。要复现依赖旧类别或旧 `macd_phase` 微调的分数，应配套使用消融前归档的因子或计算版本。迁移这类模型时，使用消融后的特征重训，并在相同样本上验证评分与排序。

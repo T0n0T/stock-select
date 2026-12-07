@@ -221,10 +221,7 @@ fn candidate_payload_factor_provider_reports_missing_czsc_snapshot_without_legac
         .factor_row(&candidate)
         .unwrap();
 
-    assert_eq!(
-        row.factors.get("signal_type"),
-        Some(&FactorValue::Category("trend_start".to_string()))
-    );
+    assert!(!row.factors.contains_key("signal_type"));
     assert_eq!(
         row.factors.get("daily_macd_phase_type"),
         Some(&FactorValue::Category("rising".to_string()))
@@ -274,6 +271,7 @@ fn candidate_payload_factor_provider_reports_missing_czsc_snapshot_without_legac
         "price_position",
         "volume_behavior",
         "previous_abnormal_move",
+        "signal_type",
     ] {
         assert!(
             !row.factors.contains_key(key),

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -32,11 +32,12 @@ class MethodFactorManifest:
     training_categorical_columns: tuple[str, ...]
     training_macd_numeric_columns: tuple[str, ...]
     context_numeric_columns: tuple[str, ...]
+    raw_categorical_columns: tuple[str, ...] = ()
 
     def raw_numeric_column_set(self) -> frozenset[str]:
         return frozenset(
             (*self.training_macd_numeric_columns, *self.context_numeric_columns, *self.raw_factor_columns)
-        ) - frozenset(self.training_categorical_columns)
+        ).difference(self.training_categorical_columns, self.raw_categorical_columns)
 
 
 @dataclass(frozen=True)
@@ -71,6 +72,21 @@ class FactorManifest:
                 ),
                 context_numeric_columns=tuple(str(c) for c in spec.get("context_numeric_columns", ())),
             )
+
+        # A raw alias keeps its categorical type across methods even when only
+        # some methods use it as a training category.
+        categorical_columns = {
+            column for spec in methods.values() for column in spec.training_categorical_columns
+        }
+        methods = {
+            method: replace(
+                spec,
+                raw_categorical_columns=tuple(
+                    column for column in spec.raw_factor_columns if column in categorical_columns
+                ),
+            )
+            for method, spec in methods.items()
+        }
 
         patterns = tuple(
             PrefixPatternSpec(
@@ -108,7 +124,7 @@ class FactorManifest:
 
     def is_allowed_numeric(self, method: str, column: str) -> bool:
         spec = self.method_spec(method)
-        if column in spec.training_categorical_columns:
+        if column in spec.training_categorical_columns or column in spec.raw_categorical_columns:
             return False
         return column in spec.raw_numeric_column_set() or self.is_index_context_factor_column(column)
 

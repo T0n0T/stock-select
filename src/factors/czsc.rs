@@ -9,6 +9,65 @@ const LINE_TOLERANCE_RATIO: f64 = 0.01;
 const SHRINK_TO_BREAKOUT_MAX: f64 = 0.80;
 const SHRINK_TO_PREV5_MAX: f64 = 1.00;
 
+pub(crate) const SNAPSHOT_PREFIXES: [(&str, &str); 3] = [
+    ("_czsc_", "czsc_"),
+    ("_czsc_weekly_", "czsc_weekly_"),
+    ("_czsc_monthly_", "czsc_monthly_"),
+];
+
+pub(crate) const SNAPSHOT_AGE_FIELDS: &[(&str, &str)] = &[
+    ("last_bi_start_age_calendar_days", "last_bi_start_day"),
+    ("last_bi_end_age_calendar_days", "last_bi_end_day"),
+    ("zs_start_age_calendar_days", "latest_zs_start_day"),
+    ("zs_end_age_calendar_days", "latest_zs_end_day"),
+    ("recent_peak_age_calendar_days", "recent_peak_day"),
+    ("pricing_line_age_calendar_days", "post_peak_first_bear_day"),
+];
+
+pub(crate) const SNAPSHOT_DURATION_FIELDS: &[(&str, &str, &str)] = &[
+    (
+        "last_bi_duration_calendar_days",
+        "last_bi_start_day",
+        "last_bi_end_day",
+    ),
+    (
+        "zs_duration_calendar_days",
+        "latest_zs_start_day",
+        "latest_zs_end_day",
+    ),
+];
+
+// 盘中计算时，盘中距离使用最新价格，日线结构距离使用上一根正式收盘价。
+pub(crate) const INTRADAY_DISTANCE_FIELDS: &[(&str, &str)] = &[
+    ("intraday_czsc_close_to_last_bi_high_pct", "last_bi_high"),
+    ("intraday_czsc_close_to_last_bi_low_pct", "last_bi_low"),
+    ("intraday_czsc_close_to_last_bi_mid_pct", "last_bi_mid"),
+    ("intraday_czsc_close_to_zs_zg_pct", "latest_zs_zg"),
+    ("intraday_czsc_close_to_zs_zd_pct", "latest_zs_zd"),
+    ("intraday_czsc_close_to_zs_zz_pct", "latest_zs_zz"),
+    ("intraday_czsc_close_to_recent_peak_pct", "recent_peak_high"),
+    (
+        "intraday_czsc_close_to_pricing_line_pct",
+        "post_peak_first_bear_open",
+    ),
+    (
+        "intraday_czsc_close_to_pricing_bear_high_pct",
+        "post_peak_first_bear_high",
+    ),
+    (
+        "intraday_czsc_close_to_pricing_bear_low_pct",
+        "post_peak_first_bear_low",
+    ),
+    (
+        "intraday_czsc_close_to_pricing_bear_close_pct",
+        "post_peak_first_bear_close",
+    ),
+];
+
+pub(crate) const PRICING_LIFECYCLE_OUTPUT: (&str, &str) =
+    ("czsc_pricing", "czsc_pricing_line_active_flag");
+pub(crate) const ZS_LIFECYCLE_OUTPUT: (&str, &str) = ("czsc_zs", "czsc_zs_upper_active_flag");
+
 pub fn push_czsc_factors(factors: &mut FactorList, history: &[FactorInputRow]) {
     let latest = history.last();
     let intraday = latest
@@ -19,29 +78,14 @@ pub fn push_czsc_factors(factors: &mut FactorList, history: &[FactorInputRow]) {
     } else {
         history
     };
-    for (raw_prefix, factor_prefix) in [
-        ("_czsc_", "czsc_"),
-        ("_czsc_weekly_", "czsc_weekly_"),
-        ("_czsc_monthly_", "czsc_monthly_"),
-    ] {
+    for (raw_prefix, factor_prefix) in SNAPSHOT_PREFIXES {
         push_snapshot_factors(factors, official_history, latest, raw_prefix, factor_prefix);
     }
-    let value = |field: &str| latest.and_then(|row| raw(row, &format!("_czsc_{field}")));
-    push_intraday_distance_factors(
-        factors,
-        intraday.then(|| latest.map(|row| row.close)).flatten(),
-        value("last_bi_high"),
-        value("last_bi_low"),
-        value("last_bi_mid"),
-        value("latest_zs_zg"),
-        value("latest_zs_zd"),
-        value("latest_zs_zz"),
-        value("recent_peak_high"),
-        value("post_peak_first_bear_open"),
-        value("post_peak_first_bear_high"),
-        value("post_peak_first_bear_low"),
-        value("post_peak_first_bear_close"),
-    );
+    let intraday_close = latest.filter(|_| intraday).map(|row| row.close);
+    for (output, input) in INTRADAY_DISTANCE_FIELDS {
+        let base = latest.and_then(|row| raw(row, &format!("_czsc_{input}")));
+        push_number(factors, output, pct_change(intraday_close, base));
+    }
     push_pricing_lifecycle_factors(factors, official_history);
     push_zs_lifecycle_factors(factors, official_history);
 }
@@ -267,67 +311,24 @@ fn push_snapshot_factors(
         pct_change(close, bear_close),
     );
     let asof = official_history.last().and_then(|row| row.trade_date);
-    for (output, input) in [
-        ("last_bi_start", "last_bi_start_day"),
-        ("last_bi_end", "last_bi_end_day"),
-        ("zs_start", "latest_zs_start_day"),
-        ("zs_end", "latest_zs_end_day"),
-        ("recent_peak", "recent_peak_day"),
-        ("pricing_line", "post_peak_first_bear_day"),
-    ] {
+    for (output, input) in SNAPSHOT_AGE_FIELDS {
         push_number(
             factors,
-            &format!("{factor_prefix}{output}_age_calendar_days"),
+            &format!("{factor_prefix}{output}"),
             asof.zip(day(input))
                 .filter(|(asof, event)| event <= asof)
                 .map(|(asof, event)| (asof - event).num_days() as f64),
         );
     }
-    for (output, start, end) in [
-        ("last_bi", "last_bi_start_day", "last_bi_end_day"),
-        ("zs", "latest_zs_start_day", "latest_zs_end_day"),
-    ] {
+    for (output, start, end) in SNAPSHOT_DURATION_FIELDS {
         push_number(
             factors,
-            &format!("{factor_prefix}{output}_duration_calendar_days"),
+            &format!("{factor_prefix}{output}"),
             day(start)
                 .zip(day(end))
                 .filter(|(start, end)| start <= end && Some(*end) <= asof)
                 .map(|(start, end)| (end - start).num_days() as f64),
         );
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_intraday_distance_factors(
-    factors: &mut FactorList,
-    close: Option<f64>,
-    bi_high: Option<f64>,
-    bi_low: Option<f64>,
-    bi_mid: Option<f64>,
-    zs_zg: Option<f64>,
-    zs_zd: Option<f64>,
-    zs_zz: Option<f64>,
-    peak: Option<f64>,
-    pricing_open: Option<f64>,
-    bear_high: Option<f64>,
-    bear_low: Option<f64>,
-    bear_close: Option<f64>,
-) {
-    for (key, base) in [
-        ("intraday_czsc_close_to_last_bi_high_pct", bi_high),
-        ("intraday_czsc_close_to_last_bi_low_pct", bi_low),
-        ("intraday_czsc_close_to_last_bi_mid_pct", bi_mid),
-        ("intraday_czsc_close_to_zs_zg_pct", zs_zg),
-        ("intraday_czsc_close_to_zs_zd_pct", zs_zd),
-        ("intraday_czsc_close_to_zs_zz_pct", zs_zz),
-        ("intraday_czsc_close_to_recent_peak_pct", peak),
-        ("intraday_czsc_close_to_pricing_line_pct", pricing_open),
-        ("intraday_czsc_close_to_pricing_bear_high_pct", bear_high),
-        ("intraday_czsc_close_to_pricing_bear_low_pct", bear_low),
-        ("intraday_czsc_close_to_pricing_bear_close_pct", bear_close),
-    ] {
-        push_number(factors, key, pct_change(close, base));
     }
 }
 
@@ -394,23 +395,19 @@ impl Default for LifecycleResult {
 }
 
 fn push_pricing_lifecycle_factors(factors: &mut FactorList, history: &[FactorInputRow]) {
+    let (prefix, active_key) = PRICING_LIFECYCLE_OUTPUT;
     push_lifecycle_factors(
         factors,
         history,
-        "czsc_pricing",
-        "czsc_pricing_line_active_flag",
+        prefix,
+        active_key,
         pricing_lifecycle_input,
     );
 }
 
 fn push_zs_lifecycle_factors(factors: &mut FactorList, history: &[FactorInputRow]) {
-    push_lifecycle_factors(
-        factors,
-        history,
-        "czsc_zs",
-        "czsc_zs_upper_active_flag",
-        zs_lifecycle_input,
-    );
+    let (prefix, active_key) = ZS_LIFECYCLE_OUTPUT;
+    push_lifecycle_factors(factors, history, prefix, active_key, zs_lifecycle_input);
 }
 
 fn push_lifecycle_factors(

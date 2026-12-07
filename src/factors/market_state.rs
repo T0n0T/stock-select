@@ -7,6 +7,17 @@ use crate::factors::history::RAW_MARKET_AMOUNT_FACTOR;
 use crate::factors::series::{FactorList, push_number};
 use crate::model::PreparedRow;
 
+pub(super) const MARKET_STATE_COLUMNS: &[&str] = &[
+    "market_up_ratio",
+    "market_ge5_ratio",
+    "market_le_minus5_ratio",
+    "market_median_pct_chg",
+    "market_amount_ma5_ratio",
+    "market_net_mf_to_amount_pct",
+    "market_approx_limit_up_count",
+    "market_approx_limit_down_count",
+];
+
 pub(crate) fn market_state_factors_by_date(
     rows: &[&PreparedRow],
 ) -> BTreeMap<NaiveDate, FactorList> {
@@ -273,6 +284,24 @@ mod tests {
             lt_filter: true,
             db_factors: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn market_state_output_matches_the_columns_exported_for_training() {
+        let day = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        let row = test_prepared_row("000001.SZ", day, 10.0, 100.0, Some(1.0));
+        let by_date = market_state_factors_by_date(&[&row]);
+        let actual: Vec<_> = by_date[&day]
+            .iter()
+            .map(|(name, value)| {
+                assert!(
+                    matches!(value, FactorValue::Number(_) | FactorValue::Missing),
+                    "{name}"
+                );
+                name.as_str()
+            })
+            .collect();
+        assert_eq!(actual, MARKET_STATE_COLUMNS);
     }
 
     #[test]

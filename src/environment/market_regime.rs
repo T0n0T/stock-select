@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use crate::db::{DuckDbConnection, DuckDbParameter};
 use crate::environment::score_index_environment_series;
 use crate::environment::sentiment_cycle::{
-    assess_sentiment_cycle, parse_board_height, DailyLimitStats, MarketBreadth,
-    MarketSentimentCycle, SentimentPhase, LIMIT_DOWN_PCT_THRESHOLD, MIN_BREADTH_SAMPLE,
+    DailyLimitStats, LIMIT_DOWN_PCT_THRESHOLD, MIN_BREADTH_SAMPLE, MarketBreadth,
+    MarketSentimentCycle, SentimentPhase, assess_sentiment_cycle, parse_board_height,
 };
 
 pub const MIN_PROMO_POOL: usize = 10;

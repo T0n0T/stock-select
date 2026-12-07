@@ -147,6 +147,27 @@ const CHANNELS: &[(&str, &str, &str)] = &[
     ("xsii_long", "xsii_td3_qfq", "xsii_td4_qfq"),
 ];
 
+/// 训练清单沿用历史列序，按计算时使用的指标组展开。
+pub(crate) fn output_columns() -> Vec<String> {
+    let mut columns: Vec<_> = DIRECT_FACTORS.iter().map(|&name| name.to_owned()).collect();
+    columns.extend(
+        PRICE_LEVELS
+            .iter()
+            .map(|name| format!("close_to_{name}_pct")),
+    );
+    columns.extend(
+        PRICE_DIFFERENCES
+            .iter()
+            .map(|name| format!("{name}_to_close_pct")),
+    );
+    for (name, _, _) in CHANNELS {
+        columns.push(format!("{name}_position_pct"));
+        columns.push(format!("{name}_width_to_close_pct"));
+    }
+    columns.push("free_to_float_share_pct".to_owned());
+    columns
+}
+
 pub(crate) fn push_stk_factor_pro_factors(
     factors: &mut FactorList,
     source: Option<&BTreeMap<String, f64>>,

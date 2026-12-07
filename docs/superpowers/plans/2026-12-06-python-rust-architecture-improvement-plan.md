@@ -1,0 +1,172 @@
+# Python 与 Rust 架构改进计划
+
+日期：2026-12-06  
+状态：2026-12-06 审查基线。阶段一已于 2026-12-07 完成验收，待推进阶段二。
+
+## 目标
+
+在保持 Rust 生产筛选与 Python 研究训练双运行时边界的基础上，补齐因子定义、训练契约和模型产物之间的可验证闭环。改进以现有模块为基础，先解决契约漂移和边界模糊，再按真实维护成本决定是否增加对象或拆分模块。
+
+本计划基于当前分支的源码与测试。旧设计稿中描述的部分 Bug 和待实施对象已经落地，不应再作为当前缺陷重复处理。
+
+## 当前架构判断
+
+当前分层总体可继续沿用：Rust 负责行情读取、候选筛选、因子计算和生产推理；Python 负责数据集构建、训练、验证和回测。DuckDB 数据访问已拆为 `client`、`sql`、`mapper`、`repository` 等模块。Rust 因子路径已有 `StockHistoryView`、`FactorProfile`、`FactorFamily`、`FactorPipeline` 和 `FactorWriter`，模型侧已有批量 `RankingModel::score_batch` 与格式分发。Python 已有共享 `FactorManifest`、`RankDatasetBuilder`、`RankModelAdapter` 和折内预处理协议。Selection 产物也已有 `ArtifactEnvelope` 与 `ArtifactStore`。
+
+建议保持这些边界，不再按旧设计稿整体重建对象架构。阶段一已完成因子计算声明与 `FactorManifest` 闭环及 `FactorWriter` 覆盖规则；接下来优先推进阶段二（真实 Rust 产物到 Python 的 parity golden）和阶段三（Python 特征筛选统一走 Manifest）。`src/main.rs` 和 `src/factors/registry.rs` 仍较大，但单凭文件行数不足以支持机械拆分；应按命令职责和可测试边界逐步整理。
+
+### 因子注册边界
+
+- `FactorFamily` 的计算实现通过 `family.rs` 静态对象和 `profile.rs` 的方法组合装配，目前没有可变的运行时因子计算注册表。
+- `registered_enrichers()` 静态列出 CYQ 补数器。补数器会依据模型或策略需求在运行时选择执行，但这不等同于动态注册因子计算实现。
+- `FactorManifest` 的动态前缀用于描述运行时出现的上下文列名，例如指数和申万行业列。这是列名模式，不是动态加载代码。
+- 当前建议继续使用可审计的编译期静态目录。暂不加入全局可变注册表、插件加载或基于导入副作用的注册。若后续出现外部插件需求，再单独设计启动时构造、不可变注入且能校验名称冲突的注册表。
+
+```mermaid
+flowchart LR
+    FAMILY["FactorFamily 静态实现"] --> PROFILE["FactorProfile 方法组合"]
+    PROFILE --> PIPE["FactorPipeline"]
+    PIPE --> FACTORS["Rust 因子产物"]
+    PROFILE -->|"实际执行顺序与各 Family 的输出声明"| MANIFEST
+    MANIFEST["Rust FactorManifest 生成器"] --> JSON["已提交 factor_manifest.json"]
+    JSON --> PY["Python FactorManifest"]
+    FACTORS --> PYDATA["Python 数据集与训练"]
+    PY --> PYDATA
+    METHOD["模型特征 / 后置策略需求"] --> ENRICH["静态 FactorEnricher 选择"]
+    ENRICH --> FACTORS
+```
+
+### 优化原则
+
+1. 先补契约测试，再调整生成逻辑；保持因子数值、模型特征顺序、CLI 行为和旧产物兼容。
+2. 让 `FactorFamily` 描述计算输出，Manifest 生成器负责将计算因子映射为训练契约；训练专属类别、动态上下文前缀和有意排除项继续显式声明，不把所有概念揉成一个通用注册对象。
+3. 仅在实际行为分歧需要稳定接口时扩展 `MethodSpec` 或策略对象。不要把所有方法判断都包装成抽象。
+4. 性能优化先测量完整路径和峰值内存，再决定是否改借用、缓存或计算策略。
+5. 标签口径、特征契约和代码结构分开变更，避免结构改造意外改变训练标签或已发布模型行为。
+
+## 已落地基线
+
+以下事项已存在或已在阶段一完成收口，不作为后续阶段的从零建设任务：
+
+- Rust `FactorPipeline`、`FactorFamily`、`FactorProfile`、`FactorWriter`、`StockHistoryView` 已形成因子计算对象边界；`FactorWriter` 普通写入严格检查重名，阶段一已建立跨/同 Family 显式覆盖规则。
+- Rust `factor-manifest` 命令、已提交的 `ml/contracts/factor_manifest.json`、Python Manifest 解析器、JSON 字节一致性测试及 Family 描述符到 Manifest 的静态契约校验均已落地。
+- 指数/申万上下文动态列已被 Manifest 描述。Python 自定义 feature manifest 已允许这些动态数值列。
+- `StockCacheMapper::stream_prepared_cache_factor_keys()` 已集中流式缓存字段清单，相关映射测试已存在。
+- Rust `RankingModel`、`ModelRegistry` 已支持批量评分与 LightGBM/线性模型格式；Python 已有对应 Adapter 和训练预处理接口。
+- Selection 产物已有版本、因子库版本、prepared schema 与可选模型哈希的信封结构。
+- `src/db.rs` 已不存在，数据库职责已拆到 `src/db/` 子模块。不得继续把旧的 4,116 行 `db.rs` 当作当前结构。
+
+仍需注意，`tests/test_factor_manifest_contract.py` 中名为固定日期的数值 parity 用例手工构造 `rust_factors` 字典，再走 Python 数据集路径。它验证 Python 导入与字段保留，不是从 Rust 实际因子计算产物生成的跨语言数值 golden。
+
+## 任务拆分
+
+### 阶段一：因子声明与 Manifest 闭环
+
+**优先级：P0**  
+**目标：** 避免因子已计算但未被 Manifest、训练数据或模型候选特征识别。
+
+- 为各 `FactorFamily` 声明稳定的输出描述符，逐步移除默认空描述符作为实际实现的兜底状态。
+- 调整 Manifest 生成逻辑，使静态计算列可由 Family 描述符校验或生成。方法训练类别、训练专用 MACD 列、上下文动态前缀和显式排除列保留为独立的契约信息。
+- 对 `FactorWriter::insert_overwrite` 和 `extend_overwrite` 建立明确的覆盖规则。跨 Family 重名默认测试失败，只有有意覆盖时使用可审查的显式策略。
+- 扩展契约测试，覆盖每个方法实际选择的 Family、描述符、输出键、Manifest 静态列和动态前缀。允许的非训练因子与别名应有明确分类，不能靠未声明遗漏通过。
+- 保持 Rust `factor-manifest` 输出与已提交 JSON 一致，并验证 Python 解析后的静态和动态规则一致。
+
+**验收标准：** 新增静态输出因子时，测试能指出 Family 描述、计算输出、Manifest 或训练类别中的缺项；所有显式覆盖点可定位；`factor-manifest` 与提交的 JSON 完全一致。结构收敛不得造成非预期的因子清单或特征顺序漂移；有意删改字段时，须作为独立的训练契约变更记录影响范围、版本与旧模型兼容策略。
+
+**阶段一实现记录（2026-12-07）**
+
+| 方法 | 原始静态列 | 训练类别 | 专用 MACD 数值列 |
+| --- | ---: | ---: | ---: |
+| B2 | 350 | 18 | 3 |
+| SCM | 438 | 17 | 0 |
+| PBM | 438 | 17 | 0 |
+
+各方法的历史因子按同一入口枚举 14 个 Family，其中 11 个由方法组合选择，末尾依次处理公开数据库输入、STK 快照和兼容别名。Manifest 另行纳入行字段、市场状态和 CYQ 列。B2 显式排除 STK 扩展列，SCM/PBM 排除 `cyq_cost_85_to_close_pct`。原始价格、滚动计算中间量和盘中诊断的排除项逐列记录在 [契约校验器](../../../src/factors/manifest/contract.rs)。
+
+开发和测试构建按已有来源、后写来源和键校验覆盖规则。SCM/PBM 的 MA25 语义按训练口径重算 12 个字段，其中包含短历史回退。公开数据库输入和 STK 快照按既有优先级写入，别名补齐空位并保留已有目标值。模型使用的 `env` 来自数据集的环境上下文。B2 `signal_type` 的消融版本和旧模型复现方法见 [模型契约](../../model.md#b2-训练契约变更2026-12-06)。
+
+### 阶段二：真实 Rust 产物到 Python 的 parity golden
+
+**优先级：P0**  
+**依赖：** 阶段一完成 Manifest 约束盘点后并行推进。
+
+- 准备可重复的 Rust 因子输入样本和固定配置，实际调用 Rust 因子计算入口生成 `factors.json`。
+- 将该产物交给 Python loader、dataset builder 和 Manifest 选列路径，比较双方支持字段的数值、类别和缺失值语义。
+- Golden 样本覆盖静态数值、类别、别名、动态指数/申万列及明确排除项，并记录因子库版本。
+- 将当前手工构造字典测试保留为 Python loader 的单元测试，改名以准确表达其覆盖范围。
+
+**验收标准：** 至少一个固定样本来自 Rust 真实计算结果；Rust 产物经过 Python 正常入口后关键字段逐字段相等或符合既定浮点容差；改变 Rust 输出字段、Python 清洗或 Manifest 规则时测试能失败。
+
+### 阶段三：Python 特征筛选统一走 Manifest
+
+**优先级：P1**  
+**依赖：** 阶段一的 Manifest 规则稳定。
+
+- 将 `ml/training/features.py` 的数值列筛选改为调用 `FactorManifest.is_allowed_numeric(method, column)`，统一静态字段、类别排除和动态前缀规则。
+- 清理 `ml/dataset/schema.py` 与训练 feature loader 中重复表达 Manifest 允许规则的代码。保留数据集列序列化所需的列排序和非模型上下文列语义。
+- 保持 `available_columns`、用户排除项、重复列去重和类别层级行为不变。
+- 增加跨方法用例，涵盖静态合法列、合法动态列、旧 THS 前缀拒绝、类别误入数值列拒绝、未声明普通列拒绝。
+
+**验收标准：** 所有 Python 训练、评分和回测调用均通过统一 Manifest 规则；现有 feature manifest 输出顺序和列集合不变；合法指数/申万动态列继续保留。
+
+### 阶段四：因子与补数器注册语义收口
+
+**优先级：P1**
+
+- 将“因子 Family 编译期静态组合”和“Enricher 静态注册、按需求动态执行”记录为稳定架构约束，并为两者补充注册目录测试。
+- 测试 Family ID 唯一、方法组合稳定、Enricher ID 唯一、每个支持特征最多匹配预期补数器，补数器执行顺序稳定。
+- 保持 `FactorProfile` 作为方法到 Family 组合的明确映射。若未来确有外部扩展需求，另开任务设计不可变 registry builder，不在本阶段加入插件机制。
+- 审查 `FactorWriter` 的显式覆盖与补数器输出合并，保证被允许的后写覆盖有对应测试和理由。
+
+**验收标准：** 不存在依赖全局可变状态或导入副作用的注册；测试能发现重复 ID、错误的 Family 组合和补数器匹配歧义；当前 CYQ 按模型与后置策略需求触发的行为不变。
+
+### 阶段五：方法行为与模型/产物边界验证
+
+**优先级：P1**
+
+- 盘点 `screening`、`engine/run` 和训练流程中的方法分支。仅将稳定的行为差异归入 `MethodSpec`、`PostRerankPolicy`、`EntryPolicy` 等已有接口；简单的穷举分发保留明确 `match`。
+- 特别验证 SCM 开仓策略和 B2 CYQ 后置调整的启用来源，明确模型 metadata、方法默认行为和用户显式配置之间的优先级。
+- 为 LightGBM 与 linear_json 添加相同输入下的格式分发契约测试，覆盖旧 metadata 缺省字段的兼容路径。
+- 验证 selection artifact 的旧版本读取、schema 上限校验、模型 SHA-256 溯源和原子写行为。
+- 不为尚未使用的 ONNX、CatBoost 或其他模型格式增加接口或实现。
+
+**验收标准：** 三种方法现有行为和分数不变；模型格式/旧 metadata 有明确测试；产物兼容性边界可复现；新增方法分歧能落到清楚的策略接口，而非散布在计算细节中。
+
+### 阶段六：按基准决定数据路径优化
+
+**优先级：P2**
+
+- 对完整单日路径分段记录数据库读取、prepared 缓存、因子计算、推理、产物写入耗时及峰值内存。
+- 针对 `StockHistoryView` 借用与 owned 输入路径，以及 FactorRow/db factor 合并等实际热点记录基线。
+- 仅对主耗时且能保持语义的路径提出局部优化，包含格式转换成本和内存变化。
+
+**验收标准：** 报告注明数据范围、机器与测量方式；优化前后使用同一输入对比；性能收益达到预先写明的阈值且数值 parity 通过才合并。无明确收益时保留现有实现。
+
+### 阶段七：标签口径独立决策与架构文档同步
+
+**优先级：P2**
+
+- 单独审查 `quartile_labels` 的历史默认口径与现有 `label_scheme` 兼容策略。确认默认采用旧口径、迁移到等分位口径或显式改名，并量化对历史数据集和模型训练的影响。
+- 不将标签语义变更与阶段一至五的结构任务放进同一变更。
+- 按阶段一至五的实际实现更新 `docs/architecture.md` 的模块图、数据流和模型格式说明，明确静态 Family、需求驱动 Enricher、Manifest 生成和 Python 消费边界。
+- 清理旧设计稿中的“db.rs 未拆分”“上下文动态列丢失”“模型仅 LightGBM”等过时状态描述，或标为历史方案并指向本计划。
+
+**验收标准：** 标签方案有版本、兼容策略和影响说明；架构文档与源码入口一致；历史设计稿不会被误读为当前待实施状态。
+
+## 推进顺序与变更约束
+
+```mermaid
+flowchart TD
+    A["阶段一：声明与 Manifest 闭环"] --> B["阶段二：真实 Rust/Python parity"]
+    A --> C["阶段三：统一 Python 选列"]
+    B --> D["阶段五：方法与模型契约"]
+    C --> D
+    A --> E["阶段四：静态注册语义"]
+    D --> F["阶段六：基准后优化"]
+    D --> G["阶段七：标签决策与文档同步"]
+```
+
+- 每项代码改动遵循项目 TDD 约束，先增加能复现缺口的失败测试，再实现并验证。
+- 阶段一至五的结构改造不得静默改变因子值、特征顺序、模型分数、标签语义或 CLI 输出。有意改变特征契约时须单独说明并验证对数据集和旧模型的影响。
+- 每阶段独立提交，按影响范围运行 Rust 与 Python 相关测试。跨语言产物变更需同时通过 `factor-manifest` 一致性测试和 parity golden。
+- 旧设计稿中的 `AppContext`、`MarketDataSource` 等建议是否继续扩展，应根据现有调用复杂度单独判断，不以完成旧稿为目标。

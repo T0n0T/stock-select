@@ -1,6 +1,6 @@
 use crate::factors::family::{
-    B2_SEMANTIC_FAMILIES, FactorFamily, MA25_POSITION_FAMILIES, MA25_SEMANTIC_FAMILIES,
-    RAW_COMMON_FAMILIES,
+    B2_SEMANTIC_FAMILIES, DB_EXTRAS_FAMILY, FactorFamily, MA25_POSITION_FAMILIES,
+    MA25_SEMANTIC_FAMILIES, RAW_COMMON_FAMILIES, SCHEMA_ALIAS_FAMILY, STK_FACTOR_PRO_FAMILY,
 };
 use crate::model::Method;
 
@@ -35,7 +35,18 @@ impl FactorProfile {
         self.bundles.iter().map(|bundle| bundle.as_str()).collect()
     }
 
+    /// The families selected by the profile's named bundles.
     pub fn families(&self) -> Vec<&'static dyn FactorFamily> {
+        self.bundle_families().collect()
+    }
+
+    /// The complete history calculation in execution order.
+    pub fn history_families(&self) -> impl Iterator<Item = &'static dyn FactorFamily> {
+        self.bundle_families()
+            .chain(FINAL_HISTORY_FAMILIES.iter().copied())
+    }
+
+    fn bundle_families(&self) -> impl Iterator<Item = &'static dyn FactorFamily> {
         self.bundles
             .iter()
             .flat_map(|bundle| match bundle {
@@ -45,9 +56,14 @@ impl FactorProfile {
                 FactorBundle::Ma25Semantic => MA25_SEMANTIC_FAMILIES,
             })
             .copied()
-            .collect()
     }
 }
+
+const FINAL_HISTORY_FAMILIES: &[&dyn FactorFamily] = &[
+    &DB_EXTRAS_FAMILY,
+    &STK_FACTOR_PRO_FAMILY,
+    &SCHEMA_ALIAS_FAMILY,
+];
 
 const B2_FACTOR_BUNDLES: &[FactorBundle] = &[
     FactorBundle::RawCommon,
@@ -113,5 +129,41 @@ mod tests {
         assert!(!scm_ids.contains(&"b2_semantic"));
         assert_eq!(b2_ids.len(), 11);
         assert_eq!(scm_ids.len(), 11);
+    }
+
+    #[test]
+    fn history_families_preserve_execution_order_for_each_method() {
+        for (method, semantic_family) in [
+            (Method::B2, "b2_semantic"),
+            (Method::Scm, "ma25_semantic"),
+            (Method::Pbm, "ma25_semantic"),
+        ] {
+            let profile = factor_profile_for_method(method);
+            let family_ids: Vec<_> = profile
+                .history_families()
+                .map(|family| family.id())
+                .collect();
+
+            assert_eq!(
+                family_ids,
+                [
+                    "candlestick_reclaim",
+                    "ma_support",
+                    "zx_pullback",
+                    "price_position",
+                    "volume_turnover",
+                    "macd_numeric",
+                    "range_compression",
+                    "abnormal_volume",
+                    "czsc",
+                    "ma25_position",
+                    semantic_family,
+                    "db_extras",
+                    "stk_factor_pro",
+                    "schema_alias",
+                ],
+                "{method:?}"
+            );
+        }
     }
 }

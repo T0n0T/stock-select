@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
@@ -7,7 +8,7 @@ use crate::factors::abnormal_volume::push_abnormal_volume_event_factors;
 use crate::factors::candlestick::{
     bullish_reclaim_bearish_count_10w, bullish_reclaim_bearish_count_20d,
 };
-use crate::factors::czsc::push_czsc_factors;
+use crate::factors::czsc;
 use crate::factors::history::StockHistoryView;
 use crate::factors::ma::{push_ma_support_factors, push_ma25_position_factors};
 use crate::factors::macd::push_macd_numeric_factors;
@@ -35,10 +36,10 @@ pub enum FactorScope {
     DbExtra,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FactorDescriptor {
     Static {
-        name: &'static str,
+        name: Cow<'static, str>,
         kind: FactorKind,
         scope: FactorScope,
     },
@@ -47,6 +48,33 @@ pub enum FactorDescriptor {
         kind: FactorKind,
         scope: FactorScope,
     },
+    /// Numeric keys copied verbatim from the public fields of the current database row.
+    PublicDbInput,
+}
+
+impl FactorDescriptor {
+    pub fn stock(name: impl Into<Cow<'static, str>>, kind: FactorKind) -> Self {
+        Self::Static {
+            name: name.into(),
+            kind,
+            scope: FactorScope::Stock,
+        }
+    }
+
+    pub(crate) fn stock_columns(
+        numeric: &[&'static str],
+        booleans: &[&'static str],
+        categories: &[&'static str],
+    ) -> Vec<Self> {
+        [
+            (numeric, FactorKind::Numeric),
+            (booleans, FactorKind::Bool),
+            (categories, FactorKind::Category),
+        ]
+        .into_iter()
+        .flat_map(|(names, kind)| names.iter().map(move |&name| Self::stock(name, kind)))
+        .collect()
+    }
 }
 
 pub struct FactorContext<'a> {
@@ -58,11 +86,19 @@ pub struct FactorContext<'a> {
 pub trait FactorFamily: Sync {
     fn id(&self) -> &'static str;
 
-    fn descriptors(&self) -> &'static [FactorDescriptor] {
-        &[]
-    }
+    fn descriptors(&self) -> Vec<FactorDescriptor>;
 
     fn compute(
+        &self,
+        history: &StockHistoryView<'_>,
+        ctx: &FactorContext<'_>,
+        out: &mut FactorWriter,
+    ) {
+        out.with_family(self.id(), |out| self.write_factors(history, ctx, out));
+    }
+
+    #[doc(hidden)]
+    fn write_factors(
         &self,
         history: &StockHistoryView<'_>,
         ctx: &FactorContext<'_>,
@@ -78,7 +114,18 @@ impl FactorFamily for CandlestickReclaimFamily {
         "candlestick_reclaim"
     }
 
-    fn compute(
+    fn descriptors(&self) -> Vec<FactorDescriptor> {
+        FactorDescriptor::stock_columns(
+            &[
+                "bullish_reclaim_bearish_count_20d",
+                "bullish_reclaim_bearish_count_10w",
+            ],
+            &[],
+            &[],
+        )
+    }
+
+    fn write_factors(
         &self,
         history: &StockHistoryView<'_>,
         _ctx: &FactorContext<'_>,
@@ -113,7 +160,15 @@ impl FactorFamily for MaSupportFamily {
         "ma_support"
     }
 
-    fn compute(
+    fn descriptors(&self) -> Vec<FactorDescriptor> {
+        FactorDescriptor::stock_columns(
+            &["close_to_ma25_pct", "ma25_slope_5d_pct", "low_to_ma25_pct"],
+            &["near_ma25_support_flag", "ma_aligned_flag"],
+            &[],
+        )
+    }
+
+    fn write_factors(
         &self,
         history: &StockHistoryView<'_>,
         _ctx: &FactorContext<'_>,
@@ -144,7 +199,20 @@ impl FactorFamily for ZxPullbackFamily {
         "zx_pullback"
     }
 
-    fn compute(
+    fn descriptors(&self) -> Vec<FactorDescriptor> {
+        FactorDescriptor::stock_columns(
+            &[
+                "close_to_zxdkx_pct",
+                "ma25_to_zxdkx_pct",
+                "zxdkx_slope_5d_pct",
+                "zxdq_slope_5d_pct",
+            ],
+            &["zxdkx_up_1d_flag"],
+            &[],
+        )
+    }
+
+    fn write_factors(
         &self,
         history: &StockHistoryView<'_>,
         _ctx: &FactorContext<'_>,
@@ -183,7 +251,28 @@ impl FactorFamily for PricePositionFamily {
         "price_position"
     }
 
-    fn compute(
+    fn descriptors(&self) -> Vec<FactorDescriptor> {
+        FactorDescriptor::stock_columns(
+            &[
+                "latest_bar_position_pct",
+                "close_to_close_ma5_pct",
+                "box_position_120d_pct",
+                "box_mid_position_120d_pct",
+                "close_to_120d_max_pct",
+                "breakout_distance_120d_pct",
+                "range_floor_distance_120d_pct",
+                "close_to_120d_min_pct",
+                "close_to_120d_range_center_pct",
+                "range_width_120d_pct",
+                "close_to_20d_max_close_pct",
+                "pct_chg_1d",
+            ],
+            &["price_up_1d_flag"],
+            &[],
+        )
+    }
+
+    fn write_factors(
         &self,
         history: &StockHistoryView<'_>,
         _ctx: &FactorContext<'_>,
@@ -216,7 +305,21 @@ impl FactorFamily for VolumeTurnoverFamily {
         "volume_turnover"
     }
 
-    fn compute(
+    fn descriptors(&self) -> Vec<FactorDescriptor> {
+        FactorDescriptor::stock_columns(
+            &[
+                "volume_to_ma5_ratio",
+                "volume_to_ma20_ratio",
+                "volume_ma5_to_ma20_ratio",
+                "turnover_to_ma5_ratio",
+                "volume_ma60_to_ma1y_ratio",
+            ],
+            &["volume_up_1d_flag"],
+            &[],
+        )
+    }
+
+    fn write_factors(
         &self,
         history: &StockHistoryView<'_>,
         _ctx: &FactorContext<'_>,
@@ -264,7 +367,21 @@ impl FactorFamily for MacdNumericFamily {
         "macd_numeric"
     }
 
-    fn compute(
+    fn descriptors(&self) -> Vec<FactorDescriptor> {
+        FactorDescriptor::stock_columns(
+            &[
+                "macd_dif_to_close_pct",
+                "macd_dea_to_close_pct",
+                "macd_hist_to_close_pct",
+                "macd_hist_delta_to_close_pct",
+                "macd_hist_slope_3d_to_close_pct",
+            ],
+            &["macd_hist_positive_flag"],
+            &[],
+        )
+    }
+
+    fn write_factors(
         &self,
         history: &StockHistoryView<'_>,
         _ctx: &FactorContext<'_>,
@@ -297,7 +414,15 @@ impl FactorFamily for RangeCompressionFamily {
         "range_compression"
     }
 
-    fn compute(
+    fn descriptors(&self) -> Vec<FactorDescriptor> {
+        FactorDescriptor::stock_columns(
+            &["range_compression_20d", "range_compression_40d"],
+            &[],
+            &[],
+        )
+    }
+
+    fn write_factors(
         &self,
         history: &StockHistoryView<'_>,
         _ctx: &FactorContext<'_>,
@@ -333,7 +458,23 @@ impl FactorFamily for AbnormalVolumeFamily {
         "abnormal_volume"
     }
 
-    fn compute(
+    fn descriptors(&self) -> Vec<FactorDescriptor> {
+        FactorDescriptor::stock_columns(
+            &[
+                "abnormal_volume_event_days_ago",
+                "abnormal_volume_to_ma20_ratio",
+                "abnormal_event_body_pct",
+                "abnormal_event_price_to_current_pct",
+                "post_abnormal_min_body_to_event_price_pct",
+                "post_abnormal_drawdown_pct",
+                "abnormal_redundant_position_pct",
+            ],
+            &[],
+            &[],
+        )
+    }
+
+    fn write_factors(
         &self,
         history: &StockHistoryView<'_>,
         _ctx: &FactorContext<'_>,
@@ -362,7 +503,114 @@ impl FactorFamily for CzscFamily {
         "czsc"
     }
 
-    fn compute(
+    fn descriptors(&self) -> Vec<FactorDescriptor> {
+        use FactorKind::{Bool, Category, Numeric};
+
+        let snapshot_fields: &[(FactorKind, &[&str])] = &[
+            (
+                Numeric,
+                &[
+                    "available_finished_bi_count",
+                    "recent_bi_count",
+                    "close_to_last_bi_high_pct",
+                    "close_to_last_bi_low_pct",
+                    "close_to_last_bi_mid_pct",
+                    "last_bi_range_width_pct",
+                    "last_bi_move_pct",
+                    "last_bi_duration_trade_days",
+                    "close_to_zs_zg_pct",
+                    "close_to_zs_zd_pct",
+                    "close_to_zs_zz_pct",
+                    "zs_width_pct",
+                    "zs_bi_count",
+                    "zs_duration_trade_days",
+                    "close_to_recent_peak_pct",
+                    "recent_peak_age_trade_days",
+                    "close_to_pricing_line_pct",
+                    "pricing_line_age_trade_days",
+                    "pricing_bear_body_pct",
+                    "pricing_bear_amplitude_pct",
+                    "close_to_pricing_bear_high_pct",
+                    "close_to_pricing_bear_low_pct",
+                    "close_to_pricing_bear_close_pct",
+                ],
+            ),
+            (
+                Bool,
+                &[
+                    "snapshot_available",
+                    "period_complete",
+                    "source_bar_valid",
+                    "bi_available",
+                    "zs_available",
+                    "recent_peak_available",
+                    "pricing_line_available",
+                    "pricing_line_missing_after_peak",
+                ],
+            ),
+            (Category, &["status", "last_bi_direction", "zs_region"]),
+        ];
+        let lifecycle_fields: &[(FactorKind, &[&str])] = &[
+            (
+                Numeric,
+                &[
+                    "_cycle_count",
+                    "_failed_cycle_count",
+                    "_pullback_count",
+                    "_days_since_breakout",
+                    "_days_since_first_pullback",
+                    "_days_since_latest_pullback",
+                    "_latest_pullback_distance_pct",
+                    "_latest_pullback_volume_to_breakout",
+                    "_latest_pullback_volume_to_prev5",
+                ],
+            ),
+            (
+                Bool,
+                &["_latest_pullback_shrink_flag", "_pullback_today_flag"],
+            ),
+            (Category, &["_lifecycle_state"]),
+        ];
+        let mut descriptors = Vec::new();
+        for (_, prefix) in czsc::SNAPSHOT_PREFIXES {
+            for &(kind, fields) in snapshot_fields {
+                descriptors.extend(
+                    fields
+                        .iter()
+                        .map(|field| FactorDescriptor::stock(format!("{prefix}{field}"), kind)),
+                );
+            }
+            descriptors.extend(
+                czsc::SNAPSHOT_AGE_FIELDS
+                    .iter()
+                    .map(|&(name, _)| name)
+                    .chain(
+                        czsc::SNAPSHOT_DURATION_FIELDS
+                            .iter()
+                            .map(|&(name, _, _)| name),
+                    )
+                    .map(|name| FactorDescriptor::stock(format!("{prefix}{name}"), Numeric)),
+            );
+        }
+        for (prefix, active_key) in [czsc::PRICING_LIFECYCLE_OUTPUT, czsc::ZS_LIFECYCLE_OUTPUT] {
+            for &(kind, fields) in lifecycle_fields {
+                descriptors.extend(
+                    fields
+                        .iter()
+                        .map(|field| FactorDescriptor::stock(format!("{prefix}{field}"), kind)),
+                );
+            }
+            descriptors.push(FactorDescriptor::stock(active_key, Bool));
+        }
+        descriptors.extend(
+            czsc::INTRADAY_DISTANCE_FIELDS
+                .iter()
+                .map(|&(name, _)| FactorDescriptor::stock(name, Numeric)),
+        );
+        descriptors
+    }
+
+    fn write_factors(
         &self,
         history: &StockHistoryView<'_>,
         _ctx: &FactorContext<'_>,
@@ -370,7 +618,7 @@ impl FactorFamily for CzscFamily {
     ) {
         if !history.is_empty() {
             let mut factors = FactorList::new();
-            push_czsc_factors(&mut factors, history.as_input_rows());
+            czsc::push_czsc_factors(&mut factors, history.as_input_rows());
             out.extend_unique(factors);
         }
         record_czsc_snapshot_diagnostic(out, history.latest_db_factors());
@@ -385,7 +633,19 @@ impl FactorFamily for Ma25PositionFamily {
         "ma25_position"
     }
 
-    fn compute(
+    fn descriptors(&self) -> Vec<FactorDescriptor> {
+        FactorDescriptor::stock_columns(
+            &[
+                "prev_close_to_ma25_pct",
+                "close_to_weekly_ma25_pct",
+                "prev_close_to_weekly_ma25_pct",
+            ],
+            &["prev_close_above_ma25", "prev_close_above_weekly_ma25"],
+            &[],
+        )
+    }
+
+    fn write_factors(
         &self,
         history: &StockHistoryView<'_>,
         _ctx: &FactorContext<'_>,
@@ -420,7 +680,43 @@ impl FactorFamily for B2SemanticFamily {
         "b2_semantic"
     }
 
-    fn compute(
+    fn descriptors(&self) -> Vec<FactorDescriptor> {
+        FactorDescriptor::stock_columns(
+            &[
+                "D",
+                "bar_close_position",
+                "close_to_lt_r_pct",
+                "lt_r_to_ma60_pct",
+                "upper_shadow_pct",
+                "weekly_dea_pctile",
+                "weekly_macd_hist",
+                "monthly_dea_pctile",
+                "monthly_macd_hist",
+                "b2_bullish_engulf_volume_ratio",
+                "b2_yang_engulf_ma25_vol_ratio",
+                "b2_yang_engulf_ma25_strength",
+                "macd_phase",
+                "daily_macd_wave_index",
+                "weekly_macd_wave_index",
+            ],
+            &[
+                "b2_bullish_engulf_prev_bearish_flag",
+                "b2_volume_bullish_engulf_prev_bearish_flag",
+                "b2_yang_engulf_ma25",
+                "daily_rising_initial_flag",
+                "macd_top_divergence_flag",
+            ],
+            &[
+                "daily_macd_phase_type",
+                "daily_macd_wave_stage",
+                "weekly_macd_phase_type",
+                "weekly_macd_wave_stage",
+                "weekly_daily_combo_type",
+            ],
+        )
+    }
+
+    fn write_factors(
         &self,
         history: &StockHistoryView<'_>,
         ctx: &FactorContext<'_>,
@@ -433,11 +729,10 @@ impl FactorFamily for B2SemanticFamily {
         push_b2_semantic_factors(
             &mut factors,
             history.as_input_rows(),
-            ctx.signal,
             ctx.environment_state,
             history.ma60().last().copied().flatten(),
         );
-        out.extend_overwrite(factors);
+        out.extend_unique(factors);
     }
 }
 
@@ -449,7 +744,49 @@ impl FactorFamily for Ma25SemanticFamily {
         "ma25_semantic"
     }
 
-    fn compute(
+    fn descriptors(&self) -> Vec<FactorDescriptor> {
+        FactorDescriptor::stock_columns(
+            &[
+                "close_to_zxdkx_pct",
+                "ma25_to_zxdkx_pct",
+                "zxdkx_slope_5d_pct",
+                "breakout_distance_120d_pct",
+                "range_floor_distance_120d_pct",
+                "range_compression_40d",
+                "abnormal_volume_to_ma20_ratio",
+                "ma25_daily_macd_wave_index",
+                "ma25_weekly_macd_wave_index",
+                "macd_state_daily_wave_index",
+                "macd_state_weekly_wave_index",
+                "ma25_bullish_engulf_volume_ratio",
+            ],
+            &[
+                "daily_rising_initial_flag",
+                "macd_top_divergence_flag",
+                "near_ma25_support_flag",
+                "ma_aligned_flag",
+                "zxdkx_up_1d_flag",
+                "price_up_1d_flag",
+                "volume_up_1d_flag",
+                "ma25_daily_macd_rising_initial_flag",
+                "ma25_weekly_macd_rising_initial_flag",
+                "ma25_daily_macd_top_divergence_flag",
+                "ma25_weekly_macd_top_divergence_flag",
+                "ma25_weekly_daily_constructive_combo_flag",
+                "ma25_bullish_engulf_prev_bearish_flag",
+                "ma25_volume_bullish_engulf_prev_bearish_flag",
+            ],
+            &[
+                "macd_state_daily_phase_type",
+                "macd_state_daily_wave_stage",
+                "macd_state_weekly_phase_type",
+                "macd_state_weekly_wave_stage",
+                "macd_state_weekly_daily_combo_type",
+            ],
+        )
+    }
+
+    fn write_factors(
         &self,
         history: &StockHistoryView<'_>,
         _ctx: &FactorContext<'_>,
@@ -467,12 +804,75 @@ impl FactorFamily for Ma25SemanticFamily {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DbExtrasFamily;
 
+impl DbExtrasFamily {
+    const ROLLING_CLOSE_COLUMNS: [(&str, &str); 2] = [
+        ("rolling_ma144_qfq", "close_to_rolling_ma144_pct"),
+        ("rolling_ma220_qfq", "close_to_rolling_ma220_pct"),
+    ];
+}
+
 impl FactorFamily for DbExtrasFamily {
     fn id(&self) -> &'static str {
         "db_extras"
     }
 
-    fn compute(
+    fn descriptors(&self) -> Vec<FactorDescriptor> {
+        use std::collections::BTreeSet;
+
+        use crate::db::mapper::{
+            DB_NATIVE_FACTOR_COLUMNS, DB_NATIVE_PICK_DATE_FACTOR_COLUMNS,
+            DB_NATIVE_SW_L2_FACTOR_COLUMNS, INDEX_BENCHMARKS,
+        };
+        use crate::factors::manifest::INDEX_CONTEXT_FACTOR_PREFIXES;
+
+        // 数据库字段、本地补数和盘中元数据均按最新行的数值输入透传。
+        let public_columns: BTreeSet<_> = DB_NATIVE_FACTOR_COLUMNS
+            .iter()
+            .chain(DB_NATIVE_PICK_DATE_FACTOR_COLUMNS)
+            .chain(DB_NATIVE_SW_L2_FACTOR_COLUMNS)
+            .chain(&[
+                "boll_width_pct",
+                "dist_to_up_limit_pct",
+                "dist_to_down_limit_pct",
+                "intraday_structure_source_previous_eod",
+                "intraday_price_live_qfq",
+                "chip_vwap",
+            ])
+            .copied()
+            .filter(|name| !name.starts_with('_'))
+            .collect();
+        let mut descriptors: Vec<_> = public_columns
+            .into_iter()
+            .chain(
+                Self::ROLLING_CLOSE_COLUMNS
+                    .iter()
+                    .map(|&(_, output)| output),
+            )
+            .map(Cow::Borrowed)
+            .chain(INDEX_BENCHMARKS.iter().flat_map(|&(_, alias)| {
+                [
+                    Cow::Owned(format!("market_index_{alias}_member_flag")),
+                    Cow::Owned(format!("market_index_{alias}_weight_pct")),
+                ]
+            }))
+            .map(|name| FactorDescriptor::Static {
+                name,
+                kind: FactorKind::Numeric,
+                scope: FactorScope::DbExtra,
+            })
+            .collect();
+        descriptors.extend(INDEX_CONTEXT_FACTOR_PREFIXES.iter().map(|&prefix| {
+            FactorDescriptor::PrefixPattern {
+                prefix,
+                kind: FactorKind::Numeric,
+                scope: FactorScope::DbExtra,
+            }
+        }));
+        descriptors.push(FactorDescriptor::PublicDbInput);
+        descriptors
+    }
+
+    fn write_factors(
         &self,
         history: &StockHistoryView<'_>,
         _ctx: &FactorContext<'_>,
@@ -481,12 +881,12 @@ impl FactorFamily for DbExtrasFamily {
         let Some(db_factors) = history.latest_db_factors() else {
             return;
         };
-        for period in [144, 220] {
+        for (input, output) in Self::ROLLING_CLOSE_COLUMNS {
             let value = db_factors
-                .get(&format!("rolling_ma{period}_qfq"))
+                .get(input)
                 .filter(|line| line.is_finite() && **line > 0.0)
                 .map(|line| (history.latest_close().unwrap_or_default() / line - 1.0) * 100.0);
-            out.number(format!("close_to_rolling_ma{period}_pct"), value);
+            out.number(output, value);
         }
         for (key, value) in db_factors {
             if key == "_raw_market_amount" || key.starts_with('_') {
@@ -512,7 +912,14 @@ impl FactorFamily for StkFactorProFamily {
         "stk_factor_pro"
     }
 
-    fn compute(
+    fn descriptors(&self) -> Vec<FactorDescriptor> {
+        crate::factors::stk_factor_pro::output_columns()
+            .into_iter()
+            .map(|name| FactorDescriptor::stock(name, FactorKind::Numeric))
+            .collect()
+    }
+
+    fn write_factors(
         &self,
         history: &StockHistoryView<'_>,
         _ctx: &FactorContext<'_>,
@@ -624,7 +1031,34 @@ impl FactorFamily for SchemaAliasFamily {
         "schema_alias"
     }
 
-    fn compute(
+    fn descriptors(&self) -> Vec<FactorDescriptor> {
+        // 别名继承源字段的值类型。B2 计算全部源字段，MA25 方法可直接写入部分目标。
+        let source_kinds: BTreeMap<_, _> = RAW_COMMON_FAMILIES
+            .iter()
+            .chain(B2_SEMANTIC_FAMILIES)
+            .flat_map(|family| family.descriptors())
+            .filter_map(|descriptor| match descriptor {
+                FactorDescriptor::Static { name, kind, .. } => Some((name, kind)),
+                _ => None,
+            })
+            .collect();
+        let mut descriptors: Vec<_> = DB_NATIVE_FACTOR_ALIASES
+            .iter()
+            .map(|&(target, source)| {
+                let kind = source_kinds.get(source).unwrap_or_else(|| {
+                    panic!("undeclared factor source {source} for alias {target}")
+                });
+                FactorDescriptor::stock(target, *kind)
+            })
+            .collect();
+        descriptors.push(FactorDescriptor::stock(
+            "structure_zxdkx",
+            FactorKind::Numeric,
+        ));
+        descriptors
+    }
+
+    fn write_factors(
         &self,
         history: &StockHistoryView<'_>,
         _ctx: &FactorContext<'_>,
@@ -636,9 +1070,7 @@ impl FactorFamily for SchemaAliasFamily {
         for (target, source) in DB_NATIVE_FACTOR_ALIASES {
             out.alias(*target, source);
         }
-        if !out.contains_key("structure_zxdkx") {
-            out.number("structure_zxdkx", history.zxdkx().last().copied().flatten());
-        }
+        out.number_if_absent("structure_zxdkx", history.zxdkx().last().copied().flatten());
     }
 }
 
@@ -747,89 +1179,4 @@ pub static B2_SEMANTIC_FAMILIES: &[&dyn FactorFamily] = &[&B2_SEMANTIC_FAMILY];
 pub static MA25_SEMANTIC_FAMILIES: &[&dyn FactorFamily] = &[&MA25_SEMANTIC_FAMILY];
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::factors::types::FactorInputRow;
-
-    fn context() -> FactorContext<'static> {
-        FactorContext {
-            method: Method::B2,
-            signal: None,
-            environment_state: None,
-        }
-    }
-
-    fn input_row(db_factors: BTreeMap<String, f64>) -> FactorInputRow {
-        FactorInputRow {
-            trade_date: Some(NaiveDate::from_ymd_opt(2026, 1, 2).unwrap()),
-            open: 10.0,
-            high: 11.0,
-            low: 9.0,
-            close: 10.5,
-            volume: 100.0,
-            turnover_n: 1000.0,
-            turnover_rate: Some(1.0),
-            d: Some(50.0),
-            j: Some(50.0),
-            ma25: Some(10.0),
-            ma60: Some(9.0),
-            zxdkx: Some(9.5),
-            zxdq: Some(9.25),
-            dif: Some(0.1),
-            dea: Some(0.05),
-            macd_hist: Some(0.05),
-            db_factors,
-        }
-    }
-
-    #[test]
-    fn czsc_family_records_snapshot_diagnostics_from_latest_db_factors() {
-        let mut raw = BTreeMap::new();
-        raw.insert("_czsc_snapshot_available".to_string(), 1.0);
-        raw.insert("_czsc_status_code".to_string(), 4.0);
-        raw.insert("_czsc_source_bar_valid".to_string(), 1.0);
-        raw.insert("_czsc_last_bi_start_day".to_string(), 20_454.0);
-        raw.insert("_czsc_last_bi_high".to_string(), 12.5);
-        let rows = [input_row(raw)];
-        let history = StockHistoryView::from_input_rows(&rows);
-        let mut writer = FactorWriter::new();
-
-        CZSC_FAMILY.compute(&history, &context(), &mut writer);
-
-        let (_, diagnostics) = writer.into_parts();
-        let snapshot = diagnostics.get("czsc_snapshot").unwrap();
-        assert_eq!(snapshot["calc_version"], "czsc_structure_qfq_min6_r7_v1");
-        assert_eq!(snapshot["available"], true);
-        assert_eq!(snapshot["snapshot_state"], "structure_available");
-        assert_eq!(snapshot["status"], "ok");
-        assert_eq!(snapshot["source_bar_valid"], true);
-        assert_eq!(snapshot["last_bi_start_date"], "2026-01-01");
-        assert_eq!(snapshot["last_bi_high"], 12.5);
-    }
-
-    #[test]
-    fn schema_alias_family_resolves_aliases_and_structure_zxdkx_fallback() {
-        let rows = [input_row(BTreeMap::new())];
-        let history = StockHistoryView::from_input_rows(&rows);
-        let mut writer = FactorWriter::new();
-        writer.number("close_to_ma25_pct", Some(4.25));
-
-        SCHEMA_ALIAS_FAMILY.compute(&history, &context(), &mut writer);
-
-        assert_eq!(
-            writer.get("structure_close_to_ma25_pct"),
-            Some(&FactorValue::Number(4.25))
-        );
-        assert_eq!(
-            writer.get("structure_zxdkx"),
-            Some(&FactorValue::Number(9.5))
-        );
-        assert_eq!(
-            DB_NATIVE_FACTOR_ALIASES
-                .iter()
-                .find(|(target, _)| *target == "macd_state_daily_phase_type")
-                .map(|(_, source)| *source),
-            Some("daily_macd_phase_type")
-        );
-    }
-}
+mod tests;
