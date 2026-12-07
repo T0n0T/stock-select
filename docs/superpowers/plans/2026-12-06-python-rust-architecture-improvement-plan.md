@@ -1,7 +1,7 @@
 # Python 与 Rust 架构改进计划
 
 日期：2026-12-06  
-状态：2026-12-06 审查基线。阶段一已于 2026-12-07 完成验收，待推进阶段二。
+状态：2026-12-06 审查基线。阶段一至阶段二已于 2026-12-07 完成验收，待推进阶段三。
 
 ## 目标
 
@@ -56,7 +56,7 @@ flowchart LR
 - Selection 产物已有版本、因子库版本、prepared schema 与可选模型哈希的信封结构。
 - `src/db.rs` 已不存在，数据库职责已拆到 `src/db/` 子模块。不得继续把旧的 4,116 行 `db.rs` 当作当前结构。
 
-仍需注意，`tests/test_factor_manifest_contract.py` 中名为固定日期的数值 parity 用例手工构造 `rust_factors` 字典，再走 Python 数据集路径。它验证 Python 导入与字段保留，不是从 Rust 实际因子计算产物生成的跨语言数值 golden。
+- 原 `tests/test_factor_manifest_contract.py` 中手工构造字典用例已改名为 `test_synthetic_factors_json_loader_and_dataset_row_preservation` 专测 Python loader；真实 Rust 因子产物到 Python 的跨语言 parity golden 已由 `tests/factor_parity_golden.rs` 与 `RealRustFactorParityGoldenTest` 覆盖。
 
 ## 任务拆分
 
@@ -96,6 +96,13 @@ flowchart LR
 - 将当前手工构造字典测试保留为 Python loader 的单元测试，改名以准确表达其覆盖范围。
 
 **验收标准：** 至少一个固定样本来自 Rust 真实计算结果；Rust 产物经过 Python 正常入口后关键字段逐字段相等或符合既定浮点容差；改变 Rust 输出字段、Python 清洗或 Manifest 规则时测试能失败。
+
+**阶段二实现记录（2026-12-07）**
+
+- 原手工构造字典用例已保留并改名为 `test_synthetic_factors_json_loader_and_dataset_row_preservation`，用于单测 Python loader 与数据集保留逻辑。
+- 新增离线 Rust 固定样本导出测试 [factor_parity_golden.rs](../../../tests/factor_parity_golden.rs)（固定日期 `2026-11-20`、262 个工作日 1 年行情窗口与 3 股截面），依次走生产入口 `run_screen_with_loader` + `load_prepared_cache`、`build_candidate_factor_rows`（经 `FactorPipeline::for_method` 与 `FactorProfile::history_families()`）、离线 `enrich_factor_rows_with_provider` 与 `FactorArtifactWriter`，在临时目录生成 `b2`/`scm`/`pbm` 三方法的真实 `factors.json` 与 `manifest.json`，未改动生产 CLI 参数与产物格式。
+- 在 [test_factor_manifest_contract.py](../../../tests/test_factor_manifest_contract.py) 新增 `RealRustFactorParityGoldenTest`，将真实产物送入 `CandidateFactorLoader`（`load_factor_artifact_rows`、`merge_factor_artifact_values`、`load_candidate_rows`）、`RankDatasetBuilder`（`build_dataset_rows`、`write_dataset` CSV 往返）与 `FactorManifest` / `select_feature_columns` / `load_feature_manifest`。除逐字段核对独立推导的数值（注明 `1e-4` / `1e-12` 容差）、布尔、UTF-8 类别、缺失值（`null -> ""` 区分于数值 `0.0`）、别名、3 个动态指数/申万前缀及显式排除项（含 `REVIEW_ONLY_FACTOR_KEYS`、`_` 私有输入、v13 移除的 B2 `signal_type`、THS 大小写无关过滤和方法专属排除项）外，还对真实 `factors.json` 全部字段做全量清扫核对（B2 411 列、SCM/PBM 各 398 列），并验证数值/缺失值/布尔/类别/版本漂移均会触发测试失败。
+- TDD 验证记录：先在 [test_factor_manifest_contract.py](../../../tests/test_factor_manifest_contract.py) 编写 `RealRustFactorParityGoldenTest` 复现红灯（Rust 离线导出测试缺失），再新增 [factor_parity_golden.rs](../../../tests/factor_parity_golden.rs) 并对照 `semantic.rs` / `macd_trend_state.rs` 公式修正 2 处首跑预期后全绿。
 
 ### 阶段三：Python 特征筛选统一走 Manifest
 
