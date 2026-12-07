@@ -1,7 +1,7 @@
 # `stock-select` 复盘与画图功能拆除方案
 
-日期：2026-12-07（修订版 v2）  
-状态：待审阅（Draft）  
+日期：2026-12-07（修订版 v2；2026-12-08 实施收口）  
+状态：已完成（Option A：Phase 1 + Phase 3a + Phase 3b 已在 `feat/readonly-selection-contract` 完成实施与验证；`stock-review` 独立平台另行推进）  
 基线分支：`dev`（`ff56f76`）  
 关联文档：[stock-review 需求清单](../specs/2026-12-07-stock-review-workbench-requirements.md)
 

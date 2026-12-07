@@ -12,28 +12,22 @@
 
 ## EOD Artifact
 
-`stock-select-rs run --method b2 --pick-date 2026-06-05 --llm-review-limit 5` 生成：
+`stock-select-rs run --method b2 --pick-date 2026-06-05` 生成（产物信封 `schema_version = 2`，单日 `select/<key>.<method>/` 体积 `< 50 KB`）：
 
 ```text
 <runtime>/
 ├── candidates/2026-06-05.b2.json
 ├── factors/2026-06-05.b2/
 │   ├── factors.json
-│   └── manifest.json
-├── charts/2026-06-05.b2/
-│   └── <code>_day.png
+│   ├── manifest.json
+│   └── runs/
+│       └── <run_id>.factors.json
 └── select/2026-06-05.b2/
     ├── run.json
     ├── candidates.json
-    ├── factors.json
     ├── ranked.json
-    ├── feature_vectors.json
-    ├── display.json
-    ├── llm_tasks.json
-    ├── llm_annotations.json
-    ├── llm_raw/
-    │   └── <code>.json
-    └── llm_report.html
+    ├── feature_vectors.json   # 空候选或无模型时不落盘，清单中显式为 null
+    └── display.json
 ```
 
 ## Intraday Artifact
@@ -44,26 +38,25 @@
 <runtime>/
 ├── candidates/2026-06-05.intraday.b2.json
 ├── factors/2026-06-05.intraday.b2/
-├── charts/2026-06-05.intraday.b2/
+│   ├── factors.json
+│   ├── manifest.json
+│   └── runs/
+│       └── <run_id>.factors.json
 └── select/2026-06-05.intraday.b2/
     ├── run.json
-    ├── display.json
-    ├── factors.json
+    ├── candidates.json
     ├── ranked.json
-    ├── llm_tasks.json
-    ├── llm_annotations.json
-    ├── llm_raw/
-    └── llm_report.html
+    ├── feature_vectors.json
+    └── display.json           # 每行附带盘中实时行情 today_bar
 ```
 
-同一交易日重复盘中运行会刷新同一组 artifact，不按时间戳创建新目录。
+同一交易日重复盘中运行会刷新同一组 artifact，不按时间戳创建新目录；发布新 `run.json` 后自动清理同目录下过期 `runs/*.factors.json`。
 
-## Review 数据关系
+## 只读产物契约关系
 
-- `display.json`：review-list 的主输入，包含模型 rank/score、名称、行业和合并后的 LLM 字段。
-- `ranked.json`：模型排序后的候选列表，不能由 LLM 改写。
-- `factors.json`：因子矩阵，可给子代理查证量价、均线、MACD、异常放量等结构。
-- `llm_tasks.json`：给子代理的任务入口，每行含 `chart_path`、`raw_response_path`、`llm_report_path` 和股票上下文。
-- `llm_annotations.json`：子代理/人工复盘结论，只写 action、risk flags、comment 等 annotation。
-- `llm_raw/<code>.json`：单票详细分析原文，供 HTML 报告展示。
-- `llm_report.html`：`review-merge` 生成的图文报告。
+- `run.json`：整批最后一步原子提交的批次清单（Manifest），包含 `schema_version = 2`、唯一 `run_id`、`provenance`、`factors_source` 与 `artifacts`（含各产物相对路径及 `sha256`）。
+- `display.json`：`show` 与下游只读工作台的主输入，包含模型排名、原分/归一分、名称、行业、开仓门控评估（`entry_assessment`）及盘中 `today_bar`；不再含 `llm_*` 字段，且严禁任何下游覆写。
+- `ranked.json`：模型排序后的候选列表（供 AKQuant 回测与下游消费）。
+- `candidates.json`：不含 243 天历史 K 线数组的精简候选清单。
+- `feature_vectors.json`：模型推理时的动态特征向量诊断（空候选日自动清理且清单中为 `null`）。
+- `factors/<key>.<method>/runs/<run_id>.factors.json`：当次 `run` 实际使用的 `run_id` 隔离因子快照（免受并发 `screen --export-factors` 覆写 `factors.json` 污染）。

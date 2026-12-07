@@ -2,15 +2,15 @@
 
 ## 总览
 
-`stock-select-rs` 是一个 Rust CLI 工具，用于 A 股选股筛选、排序和复盘。核心流程是 **screen → factor → rank → display**，生产排序由 `ModelRegistry` 按 `model_format` 分发 **`linear_json`**（短窗滚动线性排序）与 **`lightgbm_text`**（LightGBM 排序）两种模型格式并执行批量推理。
+`stock-select-rs` 是一个 Rust CLI 工具，专注于 A 股量化选股筛选、因子计算与模型排序。核心流程是 **screen → factor → rank → display**，生产排序由 `ModelRegistry` 按 `model_format` 分发 **`linear_json`**（短窗滚动线性排序）与 **`lightgbm_text`**（LightGBM 排序）两种模型格式并执行批量推理，并对外发布只读选股产物契约（`schema_version = 2`）；视觉画图与多模态复盘由独立的只读下游工作台（`stock-review`）承接。
 
 ```mermaid
 flowchart LR
     A["screen<br/>(候选池)"] --> B["factor<br/>(因子)"]
     B --> C["rank<br/>(排序)"]
     C --> D["display<br/>(展示)"]
-    B -.-> E["factor artifact<br/>runtime/factors/"]
-    D -.-> F["display.json<br/>llm_tasks.json<br/>charts/"]
+    B -.-> E["factor artifact<br/>runtime/factors/ + runs/"]
+    D -.-> F["select/ (&lt; 50 KB)<br/>run.json 清单 · display.json"]
 ```
 
 ## 二进制
@@ -27,11 +27,8 @@ source: src/main.rs
 | 命令 | 功能 |
 |------|------|
 | `screen` | 筛选候选股，可选导出因子与写 prepared cache |
-| `run` | 完整流水线：screen → 环境评估 → selection（因子/补数/推理/门控）→ chart → review task |
-| `review` | 从已有 display 生成 LLM task |
-| `review-list` | 查看排序结果（含环境/情绪/门控摘要与开仓状态） |
-| `review-merge` | 合并人工/LLM 复盘 annotation 并生成图文报告 |
-| `chart` | 生成 K 线图表 |
+| `run` | 完整流水线：screen → 环境评估 → selection（因子/补数/推理/门控）→ 整批原子发布 → 可选更新 `record.csv` |
+| `show` | 纯只读查看排序榜单（5 列，含环境/情绪/门控摘要与开仓状态） |
 | `clean-intraday` | 清理盘中临时缓存与产物 |
 | `model-predict` | 用已加载模型对指定特征矩阵离线批量推理（用于跨语言 parity 校验） |
 | `factor-manifest` | 导出 Rust 单一真源 `FactorManifest` JSON（与 `ml/contracts/factor_manifest.json` 对齐） |
@@ -56,63 +53,37 @@ stock-select-rs screen --method b2 --pick-date 2026-06-05 --export-factors
 
 ```bash
 stock-select-rs run --method b2 --pick-date 2026-06-05
-stock-select-rs run --method b2 --llm-review-limit 5 --pick-date 2026-06-05
 ```
 
 完整流水线：
-1. **auto-screen** — 内部调用 screen（`export_factors: false`）
+1. **auto-screen** — 内部调用 screen（`export_factors: false`，写 prepared cache 供同日多方法复用）
 2. **环境评分** — 用上证指数/国证 2000 评估市场状态（weak / neutral / strong）
 3. **selection**：
-   - 加载候选 → 注入 prepared history → 计算因子 → 模型推理 → 排序 → 写 display artifact
-4. **chart** — 为 top N 候选生成 K 线 PNG
-5. **review task** — 生成 LLM 复盘任务文件
+   - 加载候选 → 直接使用 prepared context 计算因子（仅在部分命中回退分支内按需内存注入 prepared history）→ 按需 CYQ 补数 → 原子写 `factors/` 主文件及 `run_id` 隔离快照 → 模型推理 → 排序与开仓门控 → 原子写出全部数据产物 → **最后一步原子提交 `run.json` 批次清单**并清理过期快照
+4. **record（可选）** — 传 `--record` 或配置 `STOCK_SELECT_RECORD_METHODS` 时更新 `runtime/record.csv`
 
-输出到 `runtime/select/<date>.<method>/`：
-- `run.json` — 运行元信息
-- `candidates.json` — 候选列表
-- `factors.json` — 因子矩阵
+输出到 `runtime/select/<artifact_key>.<method>/`（`schema_version = 2`，单日体积 `< 50 KB`）：
+- `run.json` — 末步原子发布的整批清单（含 `run_id`、`provenance`、`factors_source`、`artifacts` 各文件相对路径与 `sha256`）
+- `candidates.json` — 剥离重型历史 K 线数组后的精简候选列表
 - `ranked.json` — 排序结果
-- `display.json` — 展示行（含 model_rank, model_score, llm_action 等）
-- `feature_vectors.json` — 特征向量（用于调试）
-- `llm_tasks.json` — LLM 复盘任务
-- `llm_annotations.json` — 子代理/人工复盘 annotation
-- `llm_report.html` — `review-merge` 生成的图文复盘报告
-- `llm_raw/<code>.json` — 单票子代理原始复盘内容
+- `display.json` — 展示行（含 `model_rank`、`model_score`、`raw_model_score`、`entry_assessment` 及盘中 `today_bar`）
+- `feature_vectors.json` — 特征向量诊断（空候选日自动删除且在清单中声明为 `null`）
 
-### review-list
+### show
 
 ```bash
-stock-select-rs review-list --method scm --pick-date 2026-06-05 --limit 20
+stock-select-rs show --method scm --pick-date 2026-06-05 --limit 20
 ```
 
-默认在终端显示按中文显示宽度对齐的表格；管道和重定向时输出六列 TSV，也可用 `--format table|tsv` 显式指定。第五列显示开仓状态与原始分数（无开仓评估时显示模型评分），第六列为 LLM 符号：
+纯只读榜单查看器：仅读取已有 `display.json` 与 `run.json`，不触发筛选、模型推理或写 `record.csv`；若产物不存在则明确提示先执行 `stock-select-rs run`。默认在终端显示按中文显示宽度对齐的 5 列表格；管道和重定向时输出 5 列 TSV，也可用 `--format table|tsv` 显式指定。第五列显示开仓状态与原始分数（无开仓评估时显示原分/归一分或模型评分）：
 
 ```text
-排名  代码      名称      行业  开仓 / 原分       LLM
-  1   000001  平安银行  银行  观察 | +0.228483  -
+排名  代码       名称      行业  开仓 / 原分
+   1  000001.SZ  平安银行  银行  观察 | +0.228483
 ```
 
 - `排名` — 模型排序位置（1-based）
-- `开仓 / 原分` — 开仓评估及原始模型分；未配置开仓评估时显示模型评分
-- `LLM` — 短线符号：`↑` 看多、`→` 谨慎、`↓` 看空、`-` 未复盘
-
-### review / review-merge
-
-```bash
-stock-select-rs review --method b2 --pick-date 2026-06-05 --limit 5
-stock-select-rs review-merge --method b2 --pick-date 2026-06-05
-```
-
-- `review` 从 `display.json` 生成 `llm_tasks.json`，包含 `chart_path`、建议的 `raw_response_path`、`llm_report_path` 和游资/短线读图提示
-- `review-merge` 将填写的 `llm_annotations.json` 合并回 display，并生成 `llm_report.html`
-
-### chart
-
-```bash
-stock-select-rs chart --method b2 --pick-date 2026-06-05 --chart-workers 4
-```
-
-生成 K 线图（含 MA25、中道/中轨、MACD、成交量）到 `runtime/charts/<date>.<method>/`。
+- `开仓 / 原分` — 开仓评估及原始模型分；未配置开仓评估时显示 `原分 / 归一` 或模型评分
 
 ### 通用参数
 
@@ -150,13 +121,12 @@ CLI 参数  >  shell 环境变量  >  当前目录 .env
 
 ```mermaid
 flowchart TD
-    ROOT["runtime/"] --> CAND["candidates/&lt;date&gt;.&lt;method&gt;.json"]
-    ROOT --> FACT["factors/&lt;date&gt;.&lt;method&gt;/<br/>factors.json · manifest.json"]
-    ROOT --> SELECT["select/&lt;date&gt;.&lt;method&gt;/<br/>run · candidates · factors · ranked · display<br/>feature_vectors · llm_tasks · llm_annotations"]
-    ROOT --> CHART["charts/&lt;date&gt;.&lt;method&gt;/<br/>&lt;code&gt;_day.png"]
+    ROOT["runtime/"] --> CAND["candidates/&lt;key&gt;.&lt;method&gt;.json"]
+    ROOT --> FACT["factors/&lt;key&gt;.&lt;method&gt;/<br/>factors.json · manifest.json · runs/&lt;run_id&gt;.factors.json"]
+    ROOT --> SELECT["select/&lt;key&gt;.&lt;method&gt;/ (&lt; 50 KB, schema v2)<br/>run.json · candidates.json · ranked.json<br/>display.json · feature_vectors.json"]
     ROOT --> MODELS["models/b2 · scm · pbm/<br/>weights.json 或 model.txt · model_metadata.json<br/>（可选 model_routing.json）"]
     MODELS --> ARCHIVE["models/archive/&lt;method&gt;/&lt;version&gt;/"]
-    ROOT --> PREP["prepared/<br/>&lt;date&gt;.parquet · &lt;date&gt;.context.parquet · &lt;date&gt;.meta.json<br/>Parquet schema 21"]
+    ROOT --> PREP["prepared/（内部缓存）<br/>&lt;date&gt;.parquet · &lt;date&gt;.context.parquet · &lt;date&gt;.meta.json<br/>Parquet schema 21"]
     ROOT --> ENV["environment/daily/"]
 ```
 
@@ -168,10 +138,7 @@ flowchart TD
         CMD["Commands"]
         CMD --> SCREEN["screen"]
         CMD --> RUN["run<br/>(全流水线)"]
-        CMD --> REVIEW["review"]
-        CMD --> RL["review-list"]
-        CMD --> RM["review-merge"]
-        CMD --> CHART["chart"]
+        CMD --> SHOW["show<br/>(纯只读 5 列)"]
         CMD --> CI["clean-intraday"]
         CMD --> MP["model-predict"]
         CMD --> FM["factor-manifest"]
@@ -233,28 +200,18 @@ flowchart TD
             HIST --> ENRICH["registered_enrichers()<br/>cyq_perf → cyq_chips<br/>按模型特征与 post_rerank 按需触发"]
         end
 
-        ENRICH --> WRFACT["FactorArtifactWriter 写出因子产物<br/>→ runtime/factors/{date}.{method}/factors.json"]
+        ENRICH --> WRFACT["FactorArtifactWriter 原子写出<br/>factors.json + runs/{run_id}.factors.json"]
         WRFACT --> RANK["score_batch() 批量推理<br/>+ BatchPreprocessor (day_zscore/day_rank)"]
         RANK --> POST["MethodSpec::post_rerank<br/>（仅 B2 启用 CYQ 后置调整）"]
         POST --> SORT["sort by model_score ↓ → assign model_rank"]
         SORT --> ENTRY["EntryPolicy / score_entry_policy<br/>（基于 model_rank、model_score 与市场状态）<br/>CLI 覆盖 &gt; metadata 绑定 &gt; MethodSpec 默认"]
-        ENTRY --> DROW["display_rows()<br/>merge name/industry"]
+        ENTRY --> DROW["display_rows()<br/>merge name/industry + 盘中 today_bar"]
     end
 
-    DROW --> WART["ArtifactStore 原子写入 → runtime/select/{date}.{method}/<br/>run.json / candidates.json / factors.json<br/>ranked.json / display.json / feature_vectors.json"]
+    DROW --> WART["ArtifactStore 整批原子发布 → runtime/select/{key}.{method}/<br/>先写 candidates / ranked / display / feature_vectors<br/>末步原子提交 run.json（schema v2 + run_id + sha256）"]
 
-    WART --> CHARTBLK["ChartRenderer (src/charts/)"]
-    CHARTBLK --> CHIST["load_chart_histories()<br/>从 prepared cache 取日线"]
-    CHIST --> CREND["uv run scripts/render_charts.py<br/>→ runtime/charts/{date}.{method}/"]
-
-    CREND --> REVBLK["ReviewHtmlRenderer / llm_tasks.json<br/>src/review/"]
-    REVBLK --> LLMT["→ llm_tasks.json<br/>含 chart_path / 复盘提示"]
-
-    %% ── LLM 复盘回路 ──
-    LLMT -.-> SUBAGENT["子代理复盘<br/>逐票填 annotation"]
-    SUBAGENT -.-> LLMANN["→ llm_annotations.json"]
-    LLMANN -.-> RMERGE["review-merge"]
-    RMERGE -.-> HTML["生成 llm_report.html<br/>图文复盘报告"]
+    WART --> RECORD["可选 update_run_record() → record.csv"]
+    WART -. "只读选股契约 v2（严禁回写）" .-> DOWNSTREAM["stock-select-rs show<br/>或独立下游 stock-review"]
 
     %% ── Styles ──
     style CLI fill:#1a1a2e,stroke:#16213e,color:#eee
@@ -282,8 +239,8 @@ flowchart LR
     BF --> MOD["RankingModel::score_batch<br/>linear_json / lightgbm_text"]
     MOD --> POST["PostRerank + EntryPolicy"]
     POST --> SORT["sort by model_score ↓"]
-    SORT --> ART["ArtifactStore 原子写入<br/>ArtifactEnvelope + model_sha256"]
-    ART --> RL["display.json → review-list"]
+    SORT --> ART["ArtifactStore 原子发布 (schema v2)<br/>run_id 清单 + sha256 + model_sha256"]
+    ART --> SHOW["display.json → show (5 列只读)"]
 
     PIPE -.->|"Family 输出描述符"| MAN["stock-select-rs factor-manifest<br/>→ ml/contracts/factor_manifest.json"]
     MAN --> PYMAN["Python FactorManifest<br/>is_allowed_numeric()"]
@@ -349,8 +306,8 @@ flowchart LR
     RUN --> CAND["engine/candidates.rs<br/>通用候选解析与因子适配"]
     RUN --> INFER["engine/inference.rs<br/>ModelRegistry · RankingModel (linear_json / lightgbm_text)"]
     RUN --> METHOD["methods/<br/>MethodSpec · PostRerankPolicy · FactorEnricher"]
-    RUN --> ART["engine/artifacts.rs<br/>ArtifactEnvelope · ArtifactStore"]
-    MAIN --> PRES["charts/ · review/<br/>图表渲染 · HTML/表格展示"]
+    RUN --> ART["engine/artifacts.rs<br/>ArtifactEnvelope (v2) · ArtifactStore · 整批一致性校验"]
+    MAIN --> PRES["display/<br/>SelectionTableFormatter · 5 列只读榜单"]
     CAND --> FACTOR["factors/<br/>pipeline · profile · family · writer · history · manifest"]
     FACTOR -.-> PY["ml/contracts/factor_manifest.py<br/>Python 单一真源消费"]
 ```
@@ -369,7 +326,8 @@ flowchart LR
 - 因子产物使用 `rust-factor-library-v13`；`cyq_perf` 与 `cyq_chips` 是独立来源，分别按交易日或候选股票缓存并在 EOD 因子导出中 enrichment。`cyq_chips` 将逐价位分布聚合为集中度、支撑/套牢盘、主峰距离和离散度 5 个数值。模型 run 按 metadata 决定是否需要 CYQ；盘中和 Python 训练不请求 CYQ。缺数、部分覆盖和请求失败写入对应行诊断并输出汇总警告。
 - SCM/PBM 的共用语义因子统一为 `ma25_*`，不读取旧前缀。
 - 模型元数据必须明确声明类别编码；归档只读取 `models/archive/<method>/<version>/`。旧数据集、候选、因子和模型应按当前流程重新生成。
-- **方法策略与模型/产物边界**：`MethodSpec` 统一声明 `post_rerank`（仅 B2 启用 `B2CyqPostRerankPolicy`）与 `entry_policy_default`（SCM 默认在未校准时标注观察，B2/PBM 仅在模型元数据绑定 `score_entry_policy` 时启用，优先级为 CLI 显式模型路径覆盖 > 模型元数据绑定 > 方法默认行为）。`ModelRegistry` 仅分发 `lightgbm_text` 与 `linear_json`，兼容旧版缺省或 `null` 的 `model_format`/`model_file`/`preprocess` 字段，且在加载期从同一份内存字节计算 `model_sha256`（路由模型同步记录 `routing_manifest_sha256`、逐分支 `routed_model_sha256` 与确定性组合 `model_sha256`）。Selection 产物经 `ArtifactStore` 原子写入（含 `schema_version`、`factor_library_version`、`prepared_schema_version` 与模型溯源哈希），读取路径兼容旧版无信封产物并强制拒绝超上限或非法类型的 `schema_version`。
+- **只读选股产物契约 v2（`SELECTION_ARTIFACT_SCHEMA_VERSION = 2`）**：每次 `run` 生成全局唯一 `run_id`，将因子同时原子写入 `factors/<key>.<method>/factors.json` 与 `factors/<key>.<method>/runs/<run_id>.factors.json`，剥离 `select/*/candidates.json` 中的 243 天历史数组且不再双写 `select/*/factors.json`（单日 `select/<key>.<method>/` 体积 `< 50 KB`），空候选或无模型重跑自动清理陈旧 `feature_vectors.json`，最后一步原子发布 `run.json` 作为整批清单（记录 `factors_source` 与各产物 `sha256`）并清理过期历史快照；盘中 `display.json` 每行绑定选股时点实时快照 `today_bar`（`price_basis = "raw_live_asof_pick_date"`）。读取路径向后兼容旧版无信封与 v1（含已退役 `llm_*` 字段）产物，并强制拒绝超上限（`> 2`）或非法类型的 `schema_version`。
+- **方法策略与模型/产物边界**：`MethodSpec` 统一声明 `post_rerank`（仅 B2 启用 `B2CyqPostRerankPolicy`）与 `entry_policy_default`（SCM 默认在未校准时标注观察，B2/PBM 仅在模型元数据绑定 `score_entry_policy` 时启用，优先级为 CLI 显式模型路径覆盖 > 模型元数据绑定 > 方法默认行为）。`ModelRegistry` 仅分发 `lightgbm_text` 与 `linear_json`，兼容旧版缺省或 `null` 的 `model_format`/`model_file`/`preprocess` 字段，且在加载期从同一份内存字节计算 `model_sha256`（路由模型同步记录 `routing_manifest_sha256`、逐分支 `routed_model_sha256` 与确定性组合 `model_sha256`）。
 
 ### 因子与补数器注册约束
 

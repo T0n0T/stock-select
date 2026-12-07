@@ -12,7 +12,6 @@ from ml.db import query_rows
 from ml.dates import fetch_trade_dates
 from ml.dataset.intraday_proxy import load_previous_eod_czsc_lookup
 from ml.dataset.rank_dataset import fetch_price_rows
-from ml.review import recurring_candidates
 
 
 class DuckDbMigrationTests(unittest.TestCase):
@@ -44,9 +43,6 @@ class DuckDbMigrationTests(unittest.TestCase):
         self.assertEqual(query.call_args.kwargs["binary"], binary)
         with patch("ml.backfill.record.fetch_trade_dates", return_value=[]) as query:
             record.recent_trade_dates(days=2, duckdb_path="cache.duckdb", end_date=date(2026, 6, 2), binary=binary)
-        self.assertEqual(query.call_args.kwargs["binary"], binary)
-        with patch("ml.review.recurring_candidates.query_rows", return_value=[]) as query:
-            recurring_candidates.fetch_recent_trade_dates("cache.duckdb", "2026-06-02", 2, binary=binary)
         self.assertEqual(query.call_args.kwargs["binary"], binary)
 
     def test_backfill_subprocesses_receive_explicit_data_source(self):

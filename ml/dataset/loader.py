@@ -28,7 +28,7 @@ from .labels import as_float, round4
 
 
 ExternalFeatureKey = tuple[str, str]
-MAX_SELECTION_ARTIFACT_SCHEMA_VERSION = 1
+MAX_SELECTION_ARTIFACT_SCHEMA_VERSION = 2
 
 
 class CandidateFactorLoader:

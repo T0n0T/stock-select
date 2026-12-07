@@ -54,7 +54,8 @@ class DatasetLabelsAndLoaderTest(unittest.TestCase):
                 ("legacy_null_flattened", {"schema_version": None, **run}, {"schema_version": None, **display}),
                 ("legacy_null_nested", {"schema_version": None, "payload": run}, {"schema_version": None, "payload": display}),
                 ("nested", {"schema_version": 1, "payload": run}, {"schema_version": 1, "payload": display}),
-                ("flattened", {"schema_version": 1, **run}, {"schema_version": 1, **display}),
+                ("flattened_v1", {"schema_version": 1, **run}, {"schema_version": 1, **display}),
+                ("flattened_v2", {"schema_version": 2, **run}, {"schema_version": 2, **display}),
             ):
                 with self.subTest(name=name):
                     (select_dir / "run.json").write_text(json.dumps(run_artifact), encoding="utf-8")
@@ -94,7 +95,7 @@ class DatasetLabelsAndLoaderTest(unittest.TestCase):
                 "rows": [{"code": code, "factors": {"close_to_ma25_pct": 1.25}}],
             }), encoding="utf-8")
 
-            bad_versions: tuple[object, ...] = (99, 2, 0, -1, "1", 1.5, True, False)
+            bad_versions: tuple[object, ...] = (99, 3, 0, -1, "1", 1.5, True, False)
             for bad_version in bad_versions:
                 cases = (
                     ("flattened_run", {"schema_version": bad_version, "environment": {"state": "strong"}}, valid_display, "run.json"),
@@ -151,7 +152,7 @@ class DatasetLabelsAndLoaderTest(unittest.TestCase):
                 encoding="utf-8",
             )
             run_payload = {
-                "schema_version": 1,
+                "schema_version": 2,
                 "run_id": run_id,
                 "method": "pbm",
                 "artifact_key": pick_date,
@@ -159,7 +160,7 @@ class DatasetLabelsAndLoaderTest(unittest.TestCase):
                 "environment": {"state": "weak"},
             }
             display_payload = {
-                "schema_version": 1,
+                "schema_version": 2,
                 "run_id": run_id,
                 "method": "pbm",
                 "artifact_key": pick_date,

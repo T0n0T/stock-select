@@ -8,61 +8,45 @@ prepared 中间缓存统一使用 Parquet（`.parquet`，schema 21），动态�
 
 ## 场景一：每日常规 EOD 生产 run
 
-收盘后运行一次完整流程。
+收盘后运行一次完整选股排序流程。
 
 ```bash
-# 1. 完整 run（含图表和 LLM 复盘任务）
+# 1. 完整 run（筛选 → 环境评估 → 因子 → 模型推理排序 → 门控 → 原子发布）
 stock-select-rs run \
-  --method b2 \
-  --pick-date 2026-06-05 \
-  --llm-review-limit 5
-
-# 2. 查看排序结果
-stock-select-rs review-list \
-  --method b2 \
-  --pick-date 2026-06-05 \
-  --limit 20
-
-# 3. 多模态复盘（分配子代理读图并写 annotation）
-# 子代理按 llm_tasks.json 的 chart_path 读图，
-# 用 raw_response_path 写详细复盘，llm_annotations.json 只保留 action/flags/comment。
-
-# 4. 合并复盘结果
-stock-select-rs review-merge \
   --method b2 \
   --pick-date 2026-06-05
 
-# 5. 查看列表符号和 HTML 报告
-stock-select-rs review-list \
+# 2. 只读查看排序结果（5 列）
+stock-select-rs show \
   --method b2 \
   --pick-date 2026-06-05 \
   --limit 20
 ```
 
-SCM 的 `review-list` 第五列简写为 `开仓 | +0.123456`、`观察 | +0.228483` 或 `丢弃 | -0.300000`，原始分数保留正负号和六位小数。详细原因、门槛和试验状态保存在 `display.json` 的 `entry_assessment` 中。第六列仍为 LLM 的 ↑/→/↓，与开仓判断独立。门槛使用模型原始分数；原有按当日名次归一化的 `model_score` 不作为开仓门槛。
+SCM 的 `show` 第五列简写为 `开仓 | +0.123456`、`观察 | +0.228483` 或 `丢弃 | -0.300000`，原始分数保留正负号和六位小数。详细原因、门槛和试验状态保存在 `display.json` 的 `entry_assessment` 中。门槛使用模型原始分数；原有按当日名次归一化的 `model_score` 不作为开仓门槛。
 
-`review-list` 默认在终端显示带中文表头的对齐表格，按中文实际显示宽度排列股票名称和行业（`run` 写出 `display.json` 时自动补全名称/行业，命中旧缓存时也会 best-effort 查库补全）。当同目录存在 `run.json` 的市场状态摘要时，表格顶部自动显示 `市场状态`（环境分/5 档状态、情绪周期与涨跌停统计、候选数及门控汇总）和 `情绪说明`；管道或重定向输出（及 `--format tsv`）始终保持纯六列无表头 TSV，便于脚本读取。表格第五列表头按场景自动切换：
+`show` 为纯只读榜单查看器（产物缺失时提示先执行 `stock-select-rs run`，绝不触发补跑或写入 `record.csv`）。默认在终端显示带中文表头的 5 列对齐表格，按中文实际显示宽度排列股票名称和行业（`run` 写出 `display.json` 时自动补全名称/行业，命中旧缓存时也会 best-effort 查库补全）。当同目录存在 `run.json` 的市场状态摘要时，表格顶部自动显示 `市场状态`（环境分/5 档状态、情绪周期与涨跌停统计、候选数及门控汇总）和 `情绪说明`；管道或重定向输出（及 `--format tsv`）始终保持纯 5 列无表头 TSV，便于脚本读取。表格第五列表头按场景自动切换：
 - 绑定 `score_entry_policy`（或 `scm` 未校准）：`开仓 / 原分`（如 `开仓 | +1.283854`、`观察 | +1.526726`）；
 - 无开仓分档但有原始分：`原分 / 归一`（如 `+1.2839 (1.000)`）；
 - 老缓存仅有名次归一化分：`评分`（如 `0.700000`）。
-第六列固定为 LLM 复核符号（`↑/→/↓/-`），与开仓判断独立。
 
 策略随候选模型的 `model_metadata.json` 保存并绑定模型文件。旧 SCM 模型或旧缓存没有校准门槛且缺少原分时显示 `观察 | 缺失`，有原分时显示原分。历史日期不晚于校准结束日、盘中模式或模型不匹配时也只观察，具体原因保存在 `entry_assessment.reason`。更新二进制即可看到简写格式，无需重补因子或重跑排序；实际启用新候选门槛仍需发布对应模型并重新运行排序。研究候选的试验标记保存在 JSON 中。
 
-命令输出路径：
+命令输出路径（`schema_version = 2`，单日 `select/` `< 50 KB`）：
 
 ```text
 runtime/
 ├── candidates/2026-06-05.b2.json
 ├── select/2026-06-05.b2/
-│   ├── display.json        ← review-list 读取
-│   ├── llm_tasks.json      ← review 生成
-│   ├── llm_annotations.json ← 子代理/人工填写
-│   ├── llm_report.html     ← review-merge 生成
-│   ├── llm_raw/            ← 子代理详细复盘原文
-│   └── ...
-├── charts/2026-06-05.b2/   ← K 线图 PNG
+│   ├── run.json            ← 末步原子提交的整批清单（含 run_id / factors_source / sha256）
+│   ├── candidates.json     ← 精简候选（不含 243 天历史数组）
+│   ├── ranked.json         ← 模型排序结果
+│   ├── feature_vectors.json ← 特征向量诊断（空候选日自动清理）
+│   └── display.json        ← show 与下游只读工作台主输入
 └── factors/2026-06-05.b2/
+    ├── factors.json        ← 供训练加载的主因子文件
+    ├── manifest.json
+    └── runs/<run_id>.factors.json ← 本次 run 隔离因子快照
 ```
 
 ## 场景二：盘中运行
@@ -73,20 +57,20 @@ stock-select-rs run \
   --method b2 \
   --intraday
 
-# 带参数
+# 指定日期运行盘中排序
 stock-select-rs run \
   --method b2 \
   --intraday \
-  --llm-review-limit 3
+  --pick-date 2026-06-05
 
-# 查看盘中结果（也要带 --intraday）
-stock-select-rs review-list \
+# 只读查看盘中结果（也要带 --intraday）
+stock-select-rs show \
   --method b2 \
   --intraday \
   --limit 10
 ```
 
-盘中 artifact key 为 `<date>.intraday.b2`，与 EOD 隔离。
+盘中 artifact key 为 `<date>.intraday.<method>`，与 EOD 隔离；`display.json` 每行绑定选股时点实时行情 `today_bar`（`price_basis = "raw_live_asof_pick_date"`）。
 
 清理盘中运行产物：
 
@@ -98,7 +82,7 @@ stock-select-rs clean-intraday --dry-run
 stock-select-rs clean-intraday
 ```
 
-`clean-intraday` 只清理 `candidates/`、`prepared/`、`factors/`、`charts/`、`select/` 下文件名或目录名包含 `.intraday.` 的条目，不扫描或删除 `runtime/models/` 下的模型产物。
+`clean-intraday` 只清理 `candidates/`、`prepared/`、`factors/`、`select/` 下文件名或目录名包含 `.intraday.` 的条目，不扫描或删除 `runtime/models/` 下的模型产物。
 
 EOD prepared cache 默认只保留最近 30 个交易日 artifact，以减少 `runtime/prepared/` 的磁盘占用；可在当前目录 `.env` 或 shell 环境中设置 `STOCK_SELECT_PREPARED_CACHE_LIMIT=<正整数>` 调整。这个限制只作用于 EOD cache，盘中 `.intraday.` cache 不计入也不会被自动删除。
 
@@ -219,40 +203,27 @@ stock-select-rs run \
   --pick-date 2026-06-05 \
   --pool-source custom \
   --pool-file /tmp/custom-pool.txt
-
-# 仅生成 K 线图（需要先有 run artifact）
-stock-select-rs chart \
-  --method b2 \
-  --pick-date 2026-06-05 \
-  --chart-workers 4
 ```
 
-## 场景六：复盘
+## 场景六：只读查看榜单与下游复盘契约
 
 ```bash
-# 查看当天排序
-stock-select-rs review-list \
+# 终端对齐 5 列表格（带市场状态、情绪周期与门控摘要）
+stock-select-rs show \
   --method b2 \
   --pick-date 2026-06-05 \
-  --limit 10
+  --format table \
+  --limit 20
 
-# 生成本日 LLM 复盘任务
-stock-select-rs review \
+# 管道/脚本消费（纯 5 列 TSV）
+stock-select-rs show \
   --method b2 \
   --pick-date 2026-06-05 \
-  --limit 5
-
-# 查看生成的 task
-cat runtime/select/2026-06-05.b2/llm_tasks.json
-
-# 填写 annotation 后合并
-stock-select-rs review-merge \
-  --method b2 \
-  --pick-date 2026-06-05
-
-# review-list 会显示 ↑/→/↓ 短线符号，详细图文复盘见：
-# runtime/select/2026-06-05.b2/llm_report.html
+  --format tsv \
+  --limit 20
 ```
+
+画图、多模态复盘与图文报告已从 `stock-select` 退役，由下游独立工作台只读消费 `runtime/select/<artifact_key>.<method>/run.json` 批次清单（按 `run_id` 与 `sha256` 校验 `display.json`、`ranked.json`、`feature_vectors.json` 与 `factors_source` 快照），严禁回写 `stock-select` 的 `runtime/` 目录。
 
 ## 场景七：AKQuant 排名回测
 
@@ -380,7 +351,7 @@ run record 相关环境变量：
 
 - `STOCK_SELECT_RECORD_METHODS`：开启自动写 `record.csv` 的方法列表，例如 `b2,scm,pbm`。
 - `STOCK_SELECT_RECORD_WINDOW_TRADING_DAYS`：`record.csv` 保留最近 N 个入选交易日，默认 10。
-- `STOCK_SELECT_RECORD_LIMIT`：每次 `update_run_record` 最多写入排名前 N 条，默认 30；`run --record` 和 `review-list --record` 自动补跑都会使用。
+- `STOCK_SELECT_RECORD_LIMIT`：每次 `update_run_record` 最多写入排名前 N 条，默认 30；`run --record` 与 `STOCK_SELECT_RECORD_METHODS` 自动记录均使用此上限。
 
 盘中模式：
 
@@ -431,17 +402,11 @@ stock-select-rs run \
   --pick-date 2026-06-05 \
   --candidates-path runtime/candidates/2026-06-05.b2.json
 
-# 步骤 4: 单独生成图表
-stock-select-rs chart \
+# 步骤 4: 只读查看结果
+stock-select-rs show \
   --method b2 \
   --pick-date 2026-06-05 \
-  --chart-workers 4
-
-# 步骤 5: 单独生成 LLM 复盘任务
-stock-select-rs review \
-  --method b2 \
-  --pick-date 2026-06-05 \
-  --limit 5
+  --limit 20
 ```
 
 ## 验证

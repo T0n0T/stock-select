@@ -1,6 +1,6 @@
 # 后续计划
 
-截至 2026-12-06，开发分支 `refactor/training-inference-pipeline` 已落地短窗滚动线性排序流水线（`train rolling`、`linear_json`、`day_zscore`/`day_rank` 批量预处理）、统一 `market-regime` 市场状态与情绪周期门控、固定槽位回测（`--max-positions`）及新版 `review-list`，因子库版本为 `rust-factor-library-v13`（方法论与 3 年基准见 `docs/modeling-playbook-and-benchmarks.md`）。线上 `main` 仍保持隔离，待新样本验证与重构收口后再决定切换。
+截至 2026-12-08，`stock-select` 已落地短窗滚动线性排序流水线（`train rolling`、`linear_json`、`day_zscore`/`day_rank` 批量预处理）、统一 `market-regime` 市场状态与情绪周期门控、固定槽位回测（`--max-positions`）、只读选股产物契约 v2（整批 `run_id` 清单、单日 `select/` `< 50 KB`、盘中 `today_bar`）以及纯只读 5 列 `show` 命令，并完成旧画图/HTML/LLM 复盘功能退役；因子库版本为 `rust-factor-library-v13`（方法论与 3 年基准见 `docs/modeling-playbook-and-benchmarks.md`）。
 
 ## 已完成
 
@@ -17,7 +17,8 @@
 - [x] 收口 `ml/` 目录分层与命名语义债务：公共基础设施收敛进 `ml/core/`，跨层交易契约（`rule_exit`/`exit_indicators`/`score_gate`/`signal_bundle`）上提到 `ml/policy/` 消除 `training`/`model_ops` 对 `backtest` 的反向依赖，旧版 LightGBM 单轨隔离至 `ml/training/legacy/`，`training/labels.py` 语义重命名为 `training/target_utils.py`，`promote.py` 校验拆分至 `validate.py`，`native_parity.py` 升级为 `parity.py` 并提供 `model parity` CLI 别名；所有旧路径保留 `sys.modules` 兼容别名并新增 `tests/test_ml_architecture.py` 守护分层约束。
 - [x] 完成 [Python 与 Rust 架构改进计划](superpowers/plans/2026-12-06-python-rust-architecture-improvement-plan.md) 阶段一至阶段五：补齐 `FactorFamily` 静态描述符与 `FactorManifest` 契约闭环、`FactorWriter` 4 类显式覆盖规则与补数合并守卫、固定日期真实 Rust 产物到 Python 的跨语言 parity golden、Python 特征筛选与外部因子加载统一收口至 `FactorManifest.is_allowed_numeric`、静态 `FactorFamily`/`FactorProfile`/`FactorEnricher` 注册目录校验，以及 `MethodSpec` 开仓/后置策略边界、LightGBM/`linear_json` 同输入分发与旧版 metadata 兼容、selection artifact 兼容性与原子写验证。
 - [x] 完成 [Python 与 Rust 架构改进计划](superpowers/plans/2026-12-06-python-rust-architecture-improvement-plan.md) 阶段六（按基准决定数据路径优化）：基于 `2026-12-03` 生产默认 `TurnoverTop(5000)` 池真实单日基线落地候选作用域流式 Parquet 读取（`PreparedSelectionCache` + 并发快照句柄绑定）、单遍分组历史注入（`history_payloads_by_code`）与 `StockHistoryView` 借用零拷贝及 `ma25_semantic` 去重；独立 `run_selection` 提速 `9.49×–13.39×`、峰值 RSS 下降 `94.6%–95.4%`，全部产物保持 100% 逐字节 SHA-256 一致，非瓶颈项保持现状，完整报告见 [单日数据路径性能基准报告](benchmarks/2026-12-07-single-day-data-path-benchmark.md)。
-- [x] 完成 [Python 与 Rust 架构改进计划](superpowers/plans/2026-12-06-python-rust-architecture-improvement-plan.md) 阶段七（标签口径独立决策与架构文档同步）及全阶段独立复审收口：固化固定期限 `label_scheme` 兼容策略并在 `grid` / `optuna` / `akquant` / `train lgbm-rank` 全路径落地透传与校验；同步更新 [architecture.md](architecture.md)、[model.md](model.md) 与历史设计稿归档状态，补齐 `train rolling` 生产导出 Manifest 校验、`FactorManifest` 缓存与外部 CSV 性能恢复、`review-merge` provenance 保留、Python selection `schema_version` 上限校验与 `pyproject.toml` wheel 清单打包。
+- [x] 完成 [Python 与 Rust 架构改进计划](superpowers/plans/2026-12-06-python-rust-architecture-improvement-plan.md) 阶段七（标签口径独立决策与架构文档同步）及全阶段独立复审收口：固化固定期限 `label_scheme` 兼容策略并在 `grid` / `optuna` / `akquant` / `train lgbm-rank` 全路径落地透传与校验；同步更新 [architecture.md](architecture.md)、[model.md](model.md) 与历史设计稿归档状态，补齐 `train rolling` 生产导出 Manifest 校验、`FactorManifest` 缓存与外部 CSV 性能恢复、Python selection `schema_version` 上限校验与 `pyproject.toml` wheel 清单打包。
+- [x] 完成 [stock-select 复盘与画图功能拆除方案](superpowers/plans/2026-12-07-stock-select-review-decommission-plan.md)（Phase 1 + Phase 3a + Phase 3b）：落地整批 `run_id` 原子清单、因子原子写与 `runs/<run_id>.factors.json` 快照隔离、盘中 `today_bar` 绑定、历史注入下沉至部分命中回退分支与 `select/` 减负（`< 50 KB/天`）；退役 `src/charts/`、`src/review/html.rs`、`src/engine/llm.rs`、`scripts/render_charts.py`、`ml/review/` 及 `chart`/`review`/`review-merge`/`review-list` 子命令；将 `src/review/` 重命名为 `src/display/`，推出纯只读 5 列 `show` 命令，并将选股产物契约升级至 `schema_version = 2`（Python `--source select` 与 Rust 均向后兼容 v1）。
 
 ## 近期
 
@@ -29,4 +30,4 @@
 ## 按变更需要推进
 
 - [ ] 新增缓存类型时再独立 Parquet 编解码；新增因子族时再拆数据库字段映射，避免只按文件长度拆出转发模块。
-- [ ] 依据实际维护成本，把 `main.rs` 中的命令编排、图表执行和 HTML 报告逐步拆入私有模块。
+- [ ] 依据实际维护成本，把 `main.rs` 中的命令编排逐步拆入私有模块。

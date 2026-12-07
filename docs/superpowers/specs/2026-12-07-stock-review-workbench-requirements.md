@@ -1,7 +1,7 @@
 # `stock-review` 需求清单（本地投资人 Agent 工作台）
 
 日期：2026-12-07（修订版 v2）  
-状态：待审阅（Draft）  
+状态：上游只读契约 v2 已冻结并交付；工作台设计已由独立平台方案细化（见 [Phase 2 主观技术分析平台架构](t3-thread://v2/b08e69d5-59c6-437c-9909-f61b6e3e0f2d/699c9604-1534-4d00-b567-74b01921417a)，采用 Vue 3 + Lightweight Charts + DuckDB + DeepAgents 盲审隔离 + 方法级记忆 + T+5 观察池与可插拔出场状态机）  
 项目定位：遵守数据应用契约的独立 Agent 复盘与研判工作台（候补作为 `stock-desk` 的本地投资人 Agent）  
 关联文档：[stock-select 复盘与画图功能拆除方案](../plans/2026-12-07-stock-select-review-decommission-plan.md)
 
