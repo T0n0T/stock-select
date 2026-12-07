@@ -1,4 +1,6 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::NaiveDate;
 use serde::de::DeserializeOwned;
@@ -18,6 +20,10 @@ pub struct ArtifactProvenance {
     pub prepared_schema_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_manifest_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub routed_model_sha256: BTreeMap<String, String>,
 }
 
 impl ArtifactProvenance {
@@ -26,6 +32,23 @@ impl ArtifactProvenance {
             factor_library_version: FACTOR_LIBRARY_VERSION.to_string(),
             prepared_schema_version: PREPARED_CACHE_SCHEMA_VERSION,
             model_sha256,
+            routing_manifest_sha256: None,
+            routed_model_sha256: BTreeMap::new(),
+        }
+    }
+
+    pub fn for_routed(
+        routing_manifest_sha256: String,
+        routed_model_sha256: BTreeMap<String, String>,
+    ) -> Self {
+        let model_sha256 =
+            compute_routed_model_sha256(&routing_manifest_sha256, &routed_model_sha256);
+        Self {
+            factor_library_version: FACTOR_LIBRARY_VERSION.to_string(),
+            prepared_schema_version: PREPARED_CACHE_SCHEMA_VERSION,
+            model_sha256: Some(model_sha256),
+            routing_manifest_sha256: Some(routing_manifest_sha256),
+            routed_model_sha256,
         }
     }
 }
@@ -57,9 +80,32 @@ impl<T> ArtifactEnvelope<T> {
     }
 }
 
+pub fn sha256_bytes_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
 pub fn sha256_file_hex(path: &Path) -> anyhow::Result<String> {
     let bytes = std::fs::read(path)?;
-    Ok(format!("{:x}", Sha256::digest(bytes)))
+    Ok(sha256_bytes_hex(&bytes))
+}
+
+/// 按规范顺序把路由清单哈希与各路由子模型哈希聚合为确定性的 64 位 SHA-256 摘要。
+pub fn compute_routed_model_sha256(
+    routing_manifest_sha256: &str,
+    routed_model_sha256: &BTreeMap<String, String>,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"routing_manifest:");
+    hasher.update(routing_manifest_sha256.as_bytes());
+    hasher.update(b"\n");
+    for (model_key, model_sha256) in routed_model_sha256 {
+        hasher.update(b"model:");
+        hasher.update(model_key.as_bytes());
+        hasher.update(b":");
+        hasher.update(model_sha256.as_bytes());
+        hasher.update(b"\n");
+    }
+    format!("{:x}", hasher.finalize())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,14 +145,30 @@ impl ArtifactStore {
         path: &Path,
         expected_max_schema: u32,
     ) -> anyhow::Result<T> {
+        Self::read_validated_path(path, expected_max_schema)
+    }
+
+    pub fn read_validated_path<T: DeserializeOwned>(
+        path: &Path,
+        expected_max_schema: u32,
+    ) -> anyhow::Result<T> {
         let value = read_selection_json(path)?;
-        if let Some(version) = value.get("schema_version").and_then(Value::as_u64)
-            && version > u64::from(expected_max_schema)
+        if let Some(version_value) = value.get("schema_version")
+            && !version_value.is_null()
         {
-            anyhow::bail!(
-                "unsupported artifact schema_version {version} (max supported {expected_max_schema}) in {}",
-                path.display()
-            );
+            let version = version_value.as_u64().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "invalid artifact schema_version {} in {}",
+                    version_value,
+                    path.display()
+                )
+            })?;
+            if version > u64::from(expected_max_schema) {
+                anyhow::bail!(
+                    "unsupported artifact schema_version {version} (max supported {expected_max_schema}) in {}",
+                    path.display()
+                );
+            }
         }
         Ok(serde_json::from_value(value)?)
     }
@@ -161,13 +223,46 @@ impl SelectionRunPaths {
     }
 }
 
+static TEMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
 pub fn write_selection_json<T: Serialize>(path: &Path, payload: &T) -> anyhow::Result<()> {
+    let bytes = serde_json::to_vec_pretty(payload)?;
+    write_atomic_bytes_with_ops(
+        path,
+        &bytes,
+        |temp_path, data| std::fs::write(temp_path, data),
+        |from, to| std::fs::rename(from, to),
+    )
+}
+
+fn write_atomic_bytes_with_ops<W, R>(
+    path: &Path,
+    bytes: &[u8],
+    mut write_fn: W,
+    mut rename_fn: R,
+) -> anyhow::Result<()>
+where
+    W: FnMut(&Path, &[u8]) -> std::io::Result<()>,
+    R: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let temp_path = path.with_extension("json.tmp");
-    std::fs::write(&temp_path, serde_json::to_vec_pretty(payload)?)?;
-    std::fs::rename(temp_path, path)?;
+    let seq = TEMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("artifact");
+    let temp_name = format!(".{file_name}.{}.{}.tmp", std::process::id(), seq);
+    let temp_path = path.with_file_name(temp_name);
+    if let Err(err) = write_fn(&temp_path, bytes) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(err.into());
+    }
+    if let Err(err) = rename_fn(&temp_path, path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -181,5 +276,94 @@ pub fn artifact_key_for_run(pick_date: NaiveDate, intraday: bool) -> String {
         format!("{}.intraday", pick_date.format("%Y-%m-%d"))
     } else {
         pick_date.format("%Y-%m-%d").to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn atomic_write_cleans_up_temp_file_and_preserves_target_on_partial_write_error() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("ranked.json");
+        std::fs::write(&target, b"original-v1").unwrap();
+
+        let mut observed_temp = None;
+        let rename_called = AtomicBool::new(false);
+        let err = write_atomic_bytes_with_ops(
+            &target,
+            b"new-v2",
+            |temp_path, _bytes| {
+                std::fs::write(temp_path, b"partial-corrupt")?;
+                assert!(temp_path.exists());
+                observed_temp = Some(temp_path.to_path_buf());
+                Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "simulated disk full",
+                ))
+            },
+            |_from, _to| {
+                rename_called.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("simulated disk full"));
+        assert!(!rename_called.load(Ordering::SeqCst));
+        let temp_path = observed_temp.expect("temp file path should be passed to write_fn");
+        assert!(
+            !temp_path.exists(),
+            "temp file must be removed after write error"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"original-v1");
+        let entries: Vec<String> = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["ranked.json"]);
+    }
+
+    #[test]
+    fn atomic_write_cleans_up_temp_file_and_preserves_target_on_rename_error() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("ranked.json");
+        std::fs::write(&target, b"original-v1").unwrap();
+
+        let mut observed_temp = None;
+        let err = write_atomic_bytes_with_ops(
+            &target,
+            b"new-v2",
+            |temp_path, bytes| {
+                std::fs::write(temp_path, bytes)?;
+                observed_temp = Some(temp_path.to_path_buf());
+                Ok(())
+            },
+            |from, _to| {
+                assert!(from.exists());
+                assert_eq!(std::fs::read(from)?, b"new-v2");
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "simulated rename failure",
+                ))
+            },
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("simulated rename failure"));
+        let temp_path = observed_temp.expect("temp file path should be created before rename");
+        assert!(
+            !temp_path.exists(),
+            "temp file must be removed after rename error"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"original-v1");
+        let entries: Vec<String> = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["ranked.json"]);
     }
 }

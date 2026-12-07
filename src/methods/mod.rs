@@ -178,10 +178,35 @@ pub(crate) fn validate_enricher_catalog(enrichers: &[&dyn FactorEnricher]) -> Ve
     errors
 }
 
+/// 模型元数据未绑定 `score_entry_policy` 时，各方法的默认开仓评估行为。
+///
+/// 生效优先级：用户显式 CLI 模型路径覆盖（`--model-path` / `--model-feature-metadata-path`）
+/// 决定加载的模型与元数据 -> `model_metadata.json` 中的 `score_entry_policy`（校验方法与模型哈希）
+/// -> 若缺失则回退至本枚举定义的方法默认行为。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryPolicyDefault {
+    /// 仅当模型元数据显式绑定 `score_entry_policy` 时执行开仓评估（B2、PBM）。
+    MetadataOnly,
+    /// 即使模型元数据未绑定 `score_entry_policy`，仍显式标注 `观察: 模型未校准开仓门槛`（SCM）。
+    ObserveWhenUncalibrated,
+}
+
 pub struct MethodSpec {
     pub method: Method,
     pub factor_profile: FactorProfile,
     pub post_rerank: Option<&'static dyn PostRerankPolicy>,
+    pub entry_policy_default: EntryPolicyDefault,
+}
+
+impl MethodSpec {
+    pub fn should_assess_entry(&self, has_metadata_policy: bool) -> bool {
+        has_metadata_policy
+            || self.entry_policy_default == EntryPolicyDefault::ObserveWhenUncalibrated
+    }
+
+    pub fn marks_uncalibrated_display(&self) -> bool {
+        self.entry_policy_default == EntryPolicyDefault::ObserveWhenUncalibrated
+    }
 }
 
 pub fn method_spec(method: Method) -> MethodSpec {
@@ -189,11 +214,16 @@ pub fn method_spec(method: Method) -> MethodSpec {
         Method::B2 => Some(&B2_CYQ_POST_RERANK),
         Method::Scm | Method::Pbm => None,
     };
+    let entry_policy_default = match method {
+        Method::Scm => EntryPolicyDefault::ObserveWhenUncalibrated,
+        Method::B2 | Method::Pbm => EntryPolicyDefault::MetadataOnly,
+    };
 
     MethodSpec {
         method,
         factor_profile: factor_profile_for_method(method),
         post_rerank,
+        entry_policy_default,
     }
 }
 
@@ -265,6 +295,33 @@ mod tests {
         row.factors
             .insert("cyq_winner_rate".to_string(), FactorValue::Number(100.0));
         assert_eq!(policy.adjust(0.8, &row), 0.8 - 0.14);
+    }
+
+    #[test]
+    fn method_spec_declares_entry_policy_default_and_post_rerank_boundaries() {
+        let b2 = method_spec(Method::B2);
+        assert_eq!(b2.entry_policy_default, EntryPolicyDefault::MetadataOnly);
+        assert!(!b2.should_assess_entry(false));
+        assert!(b2.should_assess_entry(true));
+        assert!(!b2.marks_uncalibrated_display());
+        assert_eq!(b2.post_rerank.unwrap().id(), "b2_cyq_post_rerank");
+
+        let scm = method_spec(Method::Scm);
+        assert_eq!(
+            scm.entry_policy_default,
+            EntryPolicyDefault::ObserveWhenUncalibrated
+        );
+        assert!(scm.should_assess_entry(false));
+        assert!(scm.should_assess_entry(true));
+        assert!(scm.marks_uncalibrated_display());
+        assert!(scm.post_rerank.is_none());
+
+        let pbm = method_spec(Method::Pbm);
+        assert_eq!(pbm.entry_policy_default, EntryPolicyDefault::MetadataOnly);
+        assert!(!pbm.should_assess_entry(false));
+        assert!(pbm.should_assess_entry(true));
+        assert!(!pbm.marks_uncalibrated_display());
+        assert!(pbm.post_rerank.is_none());
     }
 
     #[test]

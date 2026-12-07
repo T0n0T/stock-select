@@ -1,7 +1,7 @@
 # Python 与 Rust 架构改进计划
 
 日期：2026-12-06  
-状态：2026-12-06 审查基线。阶段一至阶段四已于 2026-12-07 完成验收，待推进阶段五。
+状态：2026-12-06 审查基线。阶段一至阶段五已于 2026-12-07 完成验收，待推进阶段六与阶段七。
 
 ## 目标
 
@@ -13,7 +13,7 @@
 
 当前分层总体可继续沿用：Rust 负责行情读取、候选筛选、因子计算和生产推理；Python 负责数据集构建、训练、验证和回测。DuckDB 数据访问已拆为 `client`、`sql`、`mapper`、`repository` 等模块。Rust 因子路径已有 `StockHistoryView`、`FactorProfile`、`FactorFamily`、`FactorPipeline` 和 `FactorWriter`，模型侧已有批量 `RankingModel::score_batch` 与格式分发。Python 已有共享 `FactorManifest`、`RankDatasetBuilder`、`RankModelAdapter` 和折内预处理协议。Selection 产物也已有 `ArtifactEnvelope` 与 `ArtifactStore`。
 
-建议保持这些边界，不再按旧设计稿整体重建对象架构。阶段一已完成因子计算声明与 `FactorManifest` 闭环及 `FactorWriter` 覆盖规则；接下来优先推进阶段二（真实 Rust 产物到 Python 的 parity golden）和阶段三（Python 特征筛选统一走 Manifest）。`src/main.rs` 和 `src/factors/registry.rs` 仍较大，但单凭文件行数不足以支持机械拆分；应按命令职责和可测试边界逐步整理。
+建议保持这些边界，不再按旧设计稿整体重建对象架构。截至 2026-12-07，阶段一至阶段五已完成：因子计算声明与 `FactorManifest` 已形成可验证闭环，真实 Rust 产物到 Python 的跨语言 parity golden 已落地，Python 训练与数据集选列已统一收口至 `FactorManifest`，静态 `FactorFamily` / `FactorProfile` / `FactorEnricher` 注册目录与 `FactorWriter` 覆盖边界已通过契约测试固化，方法策略边界（`MethodSpec::entry_policy_default` 与 `post_rerank`）、LightGBM/`linear_json` 格式分发与旧版 metadata 兼容、以及 selection artifact 的旧版读取/schema 上限/SHA-256 溯源/原子写均已收口验证。接下来重点推进阶段六（按基准决定数据路径优化）和阶段七（标签口径独立决策与架构文档同步）。`src/main.rs` 和 `src/factors/registry.rs` 仍较大，但单凭文件行数不足以支持机械拆分；应按命令职责和可测试边界逐步整理。
 
 ### 因子注册边界
 
@@ -46,16 +46,15 @@ flowchart LR
 
 ## 已落地基线
 
-以下事项已存在或已在阶段一完成收口，不作为后续阶段的从零建设任务：
+以下事项已存在或已在阶段一至阶段五完成收口，不作为后续阶段的从零建设任务：
 
 - Rust `FactorPipeline`、`FactorFamily`、`FactorProfile`、`FactorWriter`、`StockHistoryView` 已形成因子计算对象边界；`FactorWriter` 普通写入严格检查重名，4 类跨/同 Family 显式覆盖与保留规则（`family_collision_policy`）以及后置补数合并守卫（`FactorWriter::merge_enricher_factors`）均已有对应契约测试。
 - Rust `factor-manifest` 命令、已提交的 `ml/contracts/factor_manifest.json`、Python Manifest 解析器、JSON 字节一致性测试及 Family 描述符到 Manifest 的静态契约校验均已落地。
 - 指数/申万上下文动态列已被 Manifest 描述；Python 数据集 schema、特征选择与外部因子加载路径均已统一收口到 `FactorManifest.is_allowed_numeric(method, column)`。
 - `StockCacheMapper::stream_prepared_cache_factor_keys()` 已集中流式缓存字段清单，相关映射测试已存在。
-- Rust `RankingModel`、`ModelRegistry` 已支持批量评分与 LightGBM/线性模型格式；Python 已有对应 Adapter 和训练预处理接口。
-- Selection 产物已有版本、因子库版本、prepared schema 与可选模型哈希的信封结构。
+- Rust `RankingModel`、`ModelRegistry` 已支持批量评分与 LightGBM/`linear_json` 格式分发，同输入契约与旧版缺省/`null` metadata 兼容已在阶段五补齐验证；Python 已有对应 Adapter 和训练预处理接口。
+- Selection 产物已有版本、因子库版本、prepared schema 与可选模型 SHA-256 哈希的信封结构，阶段五已补齐旧版无信封读取、schema 上限与非法类型拒绝、以及唯一临时文件原子写验证并接入 CLI 读取路径。
 - `src/db.rs` 已不存在，数据库职责已拆到 `src/db/` 子模块。不得继续把旧的 4,116 行 `db.rs` 当作当前结构。
-
 - 原 `tests/test_factor_manifest_contract.py` 中手工构造字典用例已改名为 `test_synthetic_factors_json_loader_and_dataset_row_preservation` 专测 Python loader；真实 Rust 因子产物到 Python 的跨语言 parity golden 已由 `tests/factor_parity_golden.rs` 与 `RealRustFactorParityGoldenTest` 覆盖。
 
 ## 任务拆分
@@ -140,7 +139,7 @@ flowchart LR
 - 在 [family.rs](../../../src/factors/family.rs) 与 [profile.rs](../../../src/factors/profile.rs) 新增编译期静态全量目录 `ALL_FACTOR_FAMILIES`（15 个静态 Family）及测试期目录校验器 `validate_family_catalog`、`validate_profile_composition`、`validate_registered_profiles`，固化“因子 Family 编译期静态组合”约束并验证 ID 唯一性、可达性、三方法组合稳定性以及异常目录检测；保持 `FactorProfile` 作为显式方法映射，未引入全局可变注册表或插件机制。
 - 在 [writer.rs](../../../src/factors/writer.rs) 完整审计并覆盖测试 `family_collision_policy` 的全部 4 类批准规则（`earlier -> ma25_semantic` 12 键 `Replace`、`db_extras -> stk_factor_pro` 72 列 `Replace`、`db_extras` 公开数据库字段兼容 `Replace`、`db_extras / ma25_semantic -> schema_alias` `KeepExisting`）及未批准组合拒绝；新增 `FactorWriter::merge_enricher_factors` 并将 [cyq.rs](../../../src/factors/cyq.rs)（导出 `CYQ_FACTOR_NAMES`）与 [cyq_chips.rs](../../../src/factors/cyq_chips.rs) 统一接入，确保补数阶段允许按当日数据覆盖行内已有同名声明字段，同时在开发/测试严格模式下拦截任意越权写入。
 - 在 [methods/mod.rs](../../../src/methods/mod.rs) 为 `FactorEnricher` 增加 `output_features()` 声明与测试期校验器 `validate_enricher_catalog`，固化“Enricher 静态注册、按需求动态执行”约束，验证 `cyq_perf -> cyq_chips` ID 唯一、执行顺序稳定、与全量 Manifest 列及 `b2_cyq_post_rerank` 需求无歧义匹配、以及两补数器依次合并互不覆盖且更新陈旧 CYQ 字段；同时将上述稳定架构约束同步记录至 [architecture.md](../../architecture.md#因子与补数器注册约束)。
-- TDD 验证记录：按 3 步先红后绿执行——（1）先加 `factors::profile` 目录与组合测试触发未定义符号编译红灯，补齐 `ALL_FACTOR_FAMILIES` 与校验器转绿；（2）先加 `factors::writer` 4 类覆盖规则与 `merge_enricher_factors` 测试触发编译红灯，实现并接入 `cyq.rs` / `cyq_chips.rs` 转绿；（3）先加 `methods` 目录校验与离线合并测试先触发编译红灯、再触发 `scm` 排除 `cyq_cost_85_to_close_pct` 的契约校验红灯，对齐契约后全绿。
+- TDD 验证记录：按 3 步先红后绿执行——（1）先加 `factors::profile` 目录与组合测试触发未定义符号编译红灯，补齐 `ALL_FACTOR_FAMILIES` 与校验器转绿；（2）先加 `factors::writer` 4 类覆盖规则与 `merge_enricher_factors` 测试触发编译红灯，实现并接入 `cyq.rs` / `cyq_chips.rs` 转绿；（3）先加 `methods` 目录校验与离线合并测试先触发编译红灯、再触发 `scm` 排除 `cyq_cost_85_to_close_pct` 的契约校验红灯，对齐契约后全绿。阶段一改动在本次会话前已存在于未提交工作区，若需从 Git 历史核验分阶段收口，建议将当前改动按阶段拆分提交。
 
 ### 阶段五：方法行为与模型/产物边界验证
 
@@ -153,6 +152,16 @@ flowchart LR
 - 不为尚未使用的 ONNX、CatBoost 或其他模型格式增加接口或实现。
 
 **验收标准：** 三种方法现有行为和分数不变；模型格式/旧 metadata 有明确测试；产物兼容性边界可复现；新增方法分歧能落到清楚的策略接口，而非散布在计算细节中。
+
+**阶段五实现记录（2026-12-07）**
+
+- **方法分支盘点与策略边界收口**：盘点 `src/screening/`、`src/engine/`、`src/methods/` 与 `ml/` 全部方法分支；保留简单穷举分发（`run_screen_strategy`、`turnover_top_pool_row_allowed`、`default_model_dir`、`Method::as_str/from_str`）为显式 `match`，在 [methods/mod.rs](../../../src/methods/mod.rs) 新增 `EntryPolicyDefault`（`MetadataOnly` / `ObserveWhenUncalibrated`）挂入 `MethodSpec`，将 [run.rs](../../../src/engine/run.rs) 与 [entry.rs](../../../src/engine/entry.rs) 两处分散的 `Method::Scm` 未校准兜底判断统一收口至 `spec.should_assess_entry(...)` 与 `spec.marks_uncalibrated_display()`。
+- **启用来源与优先级验证**：在 [score_entry_policy.rs](../../../tests/score_entry_policy.rs) 与 [cli_run.rs](../../../tests/cli_run.rs) 补齐端到端优先级回归，明确并验证：（1）开仓策略优先级为「用户显式 `--model-path`/`--model-feature-metadata-path` 覆盖 > `model_metadata.json` 的 `score_entry_policy`（校验方法、SHA-256、盘后与校准截止日）> `MethodSpec::entry_policy_default`（SCM 默认标注未校准观察，B2/PBM 默认 `MetadataOnly`）」；（2）B2 CYQ 后置调整由 `MethodSpec::post_rerank` 默认启用（盘后即使模型 metadata 未声明 CYQ 特征也触发 `cyq_perf` 补数，盘中跳过），仅调整 `model_score` 不改 `raw_model_score` 并响应 `--environment-state` 覆盖，SCM/PBM 不启用。
+- **模型格式分发与旧 metadata 兼容**：在 [engine_inference.rs](../../../tests/engine_inference.rs) 新增 LightGBM 与 `linear_json` 同输入批次分发契约及旧版 metadata 缺省/`null` 字段回归；复现并修复 [inference.rs](../../../src/engine/inference.rs) 中 `ModelRegistry::resolve_model_file` 将 `"model_file": null` 误判为错误及未拦截纯空白路径的问题；保持仅支持 `lightgbm_text` 与 `linear_json`，显式拒绝 `onnx` / `catboost` 等未接入格式。
+- **Selection 产物兼容性与原子写**：在 [artifacts.rs](../../../src/engine/artifacts.rs) 新增 `ArtifactStore::read_validated_path`（兼容旧版无 `schema_version` / `null` 产物，拒绝超上限及非整数类型 `schema_version`）、`sha256_bytes_hex`、`compute_routed_model_sha256` 与 `ArtifactProvenance::for_routed`，加固 `write_selection_json`（经 `write_atomic_bytes_with_ops` 先序列化再写进程+序号唯一临时文件并在写入或重命名失败时清理不破坏原文件）；同步接入 [main.rs](../../../src/main.rs)、[renderer.rs](../../../src/charts/renderer.rs) 与 [html.rs](../../../src/review/html.rs) 读取路径。
+- **加载期与路由模型 SHA-256 溯源补闭环**：在 [inference.rs](../../../src/engine/inference.rs) 让 `LightGbmModel`（经 `LightGbmRuntimeModel::from_bytes`）与 `LinearRankModel` 从同一份内存字节加载并计算 `RankingModel::model_sha256()`，在 [run.rs](../../../src/engine/run.rs) 与 [entry.rs](../../../src/engine/entry.rs) 改用加载期哈希校验开仓策略与生成产物溯源、移除 `.ok()` 静默吞错；路由模型加载时同步捕获 `model_routing.json` 与全部子模型哈希，生成确定性组合 `model_sha256` 并记录 `routing_manifest_sha256` 与 `routed_model_sha256`。
+- **原子写失败分支与路由溯源验证**：在 [engine_artifacts.rs](../../../tests/engine_artifacts.rs)、[engine_inference.rs](../../../tests/engine_inference.rs)、[cli_run.rs](../../../tests/cli_run.rs) 与 [cli_review_list.rs](../../../tests/cli_review_list.rs) 补齐旧版读取、schema 上限/非法类型拒绝、单模型加载后替换文件免疫、缺失哈希显式报错、路由模型组合与子模型 SHA-256 变更联动，以及真实操作系统目录重命名失败/只读目录写入失败和注入部分写/重命名失败的临时文件清理测试。
+- TDD 验证记录：按 5 步严格先红后绿执行——（1）先加 `MethodSpec` `EntryPolicyDefault` 与开仓优先级测试触发编译红灯，实现并收口 `run.rs`/`entry.rs` 转绿；（2）先加 LightGBM/`linear_json` 同输入及旧版 metadata 测试复现 `resolve_model_file` 拒收 `"model_file": null` 红灯，修复后转绿；（3）先加 `engine_artifacts` 与 `cli_review_list` schema 上限/非法版本测试复现编译及 `review-list` 放行 `schema_version: 99` 红灯，实现并接入读取链路转绿；（4）先加加载期单模型/路由模型 SHA-256 溯源测试触发编译红灯，前移哈希至加载期并补齐路由组合哈希转绿；（5）先加部分写/重命名失败与真实文件系统失败测试触发编译红灯，提取 `write_atomic_bytes_with_ops` 验证两类清理分支转绿。
 
 ### 阶段六：按基准决定数据路径优化
 

@@ -1,5 +1,5 @@
 use stock_select::engine::entry::{
-    load_score_entry_policy, EntryAction, ScoreEntryGate, ScoreEntryPolicy,
+    EntryAction, ScoreEntryGate, ScoreEntryPolicy, load_score_entry_policy,
 };
 
 fn gate() -> ScoreEntryGate {
@@ -61,10 +61,12 @@ fn non_finite_raw_score_cannot_open_when_score_thresholds_are_disabled() {
 fn invalid_thresholds_and_unknown_fields_are_rejected() {
     let mut value = serde_json::to_value(gate()).unwrap();
     value["open_min_score"] = serde_json::json!(-0.3);
-    assert!(serde_json::from_value::<ScoreEntryGate>(value)
-        .unwrap()
-        .validate()
-        .is_err());
+    assert!(
+        serde_json::from_value::<ScoreEntryGate>(value)
+            .unwrap()
+            .validate()
+            .is_err()
+    );
     let mut value = serde_json::to_value(gate()).unwrap();
     value["typo"] = serde_json::json!(1);
     assert!(serde_json::from_value::<ScoreEntryGate>(value).is_err());
@@ -79,18 +81,24 @@ fn policy_is_bound_to_model_date_and_eod_mode() {
     .unwrap();
     let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
     assert!(policy.applicability(&"a".repeat(64), day, false).is_none());
-    assert!(policy
-        .applicability(&"b".repeat(64), day, false)
-        .unwrap()
-        .contains("不匹配"));
-    assert!(policy
-        .applicability(&"a".repeat(64), day, true)
-        .unwrap()
-        .contains("盘后"));
-    assert!(policy
-        .applicability(&"a".repeat(64), day.with_day(1).unwrap(), false)
-        .unwrap()
-        .contains("校准"));
+    assert!(
+        policy
+            .applicability(&"b".repeat(64), day, false)
+            .unwrap()
+            .contains("不匹配")
+    );
+    assert!(
+        policy
+            .applicability(&"a".repeat(64), day, true)
+            .unwrap()
+            .contains("盘后")
+    );
+    assert!(
+        policy
+            .applicability(&"a".repeat(64), day.with_day(1).unwrap(), false)
+            .unwrap()
+            .contains("校准")
+    );
 }
 
 #[test]
@@ -288,23 +296,154 @@ fn load_score_entry_policy_for_method_rejects_mismatched_method_binding() {
     )
     .unwrap();
 
-    let (_, matched_scm) = load_score_entry_policy_for_method(
-        Some(&model_path),
-        Some(&metadata_path),
-        Method::Scm,
-    )
-    .unwrap()
-    .unwrap();
+    let (_, matched_scm) =
+        load_score_entry_policy_for_method(Some(&model_path), Some(&metadata_path), Method::Scm)
+            .unwrap()
+            .unwrap();
     assert!(matched_scm);
 
-    let (_, matched_pbm) = load_score_entry_policy_for_method(
-        Some(&model_path),
-        Some(&metadata_path),
-        Method::Pbm,
-    )
-    .unwrap()
-    .unwrap();
+    let (_, matched_pbm) =
+        load_score_entry_policy_for_method(Some(&model_path), Some(&metadata_path), Method::Pbm)
+            .unwrap()
+            .unwrap();
     assert!(!matched_pbm);
+}
+
+#[test]
+fn entry_policy_precedence_respects_method_default_and_metadata_binding() {
+    use chrono::NaiveDate;
+    use stock_select::engine::entry::{
+        EntryAssessment, EntryContext, assess_ranked_entries_with_context,
+        mark_uncalibrated_display,
+    };
+    use stock_select::engine::types::{DisplayRow, RankedCandidate};
+    use stock_select::model::Method;
+
+    let ranked = RankedCandidate {
+        code: "000001.SZ".to_string(),
+        model_score: 1.0,
+        raw_model_score: Some(0.5),
+        entry_assessment: None,
+        model_rank: 1,
+        feature_vector_path: None,
+    };
+
+    // 方法默认行为：仅 SCM 在缺失 entry_assessment 时补齐未校准提示，且不覆盖已有校准结果。
+    let mut scm_rows = vec![
+        DisplayRow::from_ranked(&ranked, None, None),
+        DisplayRow {
+            entry_assessment: Some(EntryAssessment {
+                action: EntryAction::Open,
+                reason: "分数与环境通过".to_string(),
+                research: false,
+                gate: Some(gate()),
+            }),
+            ..DisplayRow::from_ranked(&ranked, None, None)
+        },
+    ];
+    mark_uncalibrated_display(&mut scm_rows, Method::Scm);
+    assert_eq!(
+        scm_rows[0].entry_assessment.as_ref().map(|a| a.action),
+        Some(EntryAction::Observe)
+    );
+    assert_eq!(
+        scm_rows[0]
+            .entry_assessment
+            .as_ref()
+            .map(|a| a.reason.as_str()),
+        Some("模型未校准开仓门槛")
+    );
+    assert_eq!(
+        scm_rows[1].entry_assessment.as_ref().map(|a| a.action),
+        Some(EntryAction::Open)
+    );
+
+    for method in [Method::B2, Method::Pbm] {
+        let mut rows = vec![DisplayRow::from_ranked(&ranked, None, None)];
+        mark_uncalibrated_display(&mut rows, method);
+        assert!(rows[0].entry_assessment.is_none());
+    }
+
+    // 绑定优先级：未绑定 -> 哈希/方法不匹配 -> 盘中 -> 校准日及之前 -> 盘后正式生效。
+    let policy: ScoreEntryPolicy = serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "method": "scm",
+        "model_sha256": "a".repeat(64),
+        "calibration_end_date": "2026-11-16",
+        "status": "validated",
+        "gate": gate()
+    }))
+    .unwrap();
+    let eod_ctx = EntryContext {
+        pick_date: NaiveDate::from_ymd_opt(2026, 11, 20).unwrap(),
+        candidate_count: 5,
+        environment_state: Some("strong"),
+        sentiment_phase: None,
+        market_score: None,
+        intraday: false,
+    };
+
+    let mut uncalibrated = vec![ranked.clone()];
+    assess_ranked_entries_with_context(&mut uncalibrated, None, &eod_ctx);
+    assert_eq!(
+        uncalibrated[0]
+            .entry_assessment
+            .as_ref()
+            .map(|a| (a.action, a.reason.as_str())),
+        Some((EntryAction::Observe, "模型未校准开仓门槛"))
+    );
+
+    let mut mismatched = vec![ranked.clone()];
+    assess_ranked_entries_with_context(&mut mismatched, Some(&(policy.clone(), false)), &eod_ctx);
+    assert_eq!(
+        mismatched[0]
+            .entry_assessment
+            .as_ref()
+            .map(|a| (a.action, a.reason.as_str())),
+        Some((EntryAction::Observe, "模型与门槛不匹配"))
+    );
+
+    let mut intraday_rows = vec![ranked.clone()];
+    let intraday_ctx = EntryContext {
+        intraday: true,
+        ..eod_ctx.clone()
+    };
+    assess_ranked_entries_with_context(
+        &mut intraday_rows,
+        Some(&(policy.clone(), true)),
+        &intraday_ctx,
+    );
+    assert_eq!(
+        intraday_rows[0]
+            .entry_assessment
+            .as_ref()
+            .map(|a| (a.action, a.reason.as_str())),
+        Some((EntryAction::Observe, "门槛仅经盘后校准"))
+    );
+
+    let mut pre_cal_rows = vec![ranked.clone()];
+    let pre_cal_ctx = EntryContext {
+        pick_date: NaiveDate::from_ymd_opt(2026, 11, 16).unwrap(),
+        ..eod_ctx.clone()
+    };
+    assess_ranked_entries_with_context(
+        &mut pre_cal_rows,
+        Some(&(policy.clone(), true)),
+        &pre_cal_ctx,
+    );
+    assert_eq!(
+        pre_cal_rows[0]
+            .entry_assessment
+            .as_ref()
+            .map(|a| (a.action, a.reason.as_str())),
+        Some((EntryAction::Observe, "日期早于校准完成"))
+    );
+
+    let mut active_rows = vec![ranked];
+    assess_ranked_entries_with_context(&mut active_rows, Some(&(policy, true)), &eod_ctx);
+    let active = active_rows[0].entry_assessment.as_ref().unwrap();
+    assert_eq!(active.action, EntryAction::Open);
+    assert!(!active.research);
 }
 
 use chrono::Datelike;

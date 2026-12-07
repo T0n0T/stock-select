@@ -15,9 +15,11 @@
 - [x] 升级 `review-list`：终端表格顶部展示市场状态/情绪/门控摘要，第五列显示 `开仓 / 原分` 或 `原分 / 归一`，补齐 `run` 与缓存路径的股票名称/行业；管道 TSV 保持纯六列兼容。
 - [x] 完成 `src/factors/b2_scoring.rs` 阶段一清理（移除零调用 verdict/watch 与死计算 `score_b2_volume_behavior`）、消除 `src/cache.rs` 6 条 `dead_code` 告警，并修复 `scripts/render_charts.py` 缺失 `six` 依赖。
 - [x] 收口 `ml/` 目录分层与命名语义债务：公共基础设施收敛进 `ml/core/`，跨层交易契约（`rule_exit`/`exit_indicators`/`score_gate`/`signal_bundle`）上提到 `ml/policy/` 消除 `training`/`model_ops` 对 `backtest` 的反向依赖，旧版 LightGBM 单轨隔离至 `ml/training/legacy/`，`training/labels.py` 语义重命名为 `training/target_utils.py`，`promote.py` 校验拆分至 `validate.py`，`native_parity.py` 升级为 `parity.py` 并提供 `model parity` CLI 别名；所有旧路径保留 `sys.modules` 兼容别名并新增 `tests/test_ml_architecture.py` 守护分层约束。
+- [x] 完成 [Python 与 Rust 架构改进计划](superpowers/plans/2026-12-06-python-rust-architecture-improvement-plan.md) 阶段一至阶段五：补齐 `FactorFamily` 静态描述符与 `FactorManifest` 契约闭环、`FactorWriter` 4 类显式覆盖规则与补数合并守卫、固定日期真实 Rust 产物到 Python 的跨语言 parity golden、Python 特征筛选与外部因子加载统一收口至 `FactorManifest.is_allowed_numeric`、静态 `FactorFamily`/`FactorProfile`/`FactorEnricher` 注册目录校验，以及 `MethodSpec` 开仓/后置策略边界、LightGBM/`linear_json` 同输入分发与旧版 metadata 兼容、selection artifact 兼容性与原子写验证。
 
 ## 近期
 
+- [ ] 按 [Python 与 Rust 架构改进计划](superpowers/plans/2026-12-06-python-rust-architecture-improvement-plan.md)推进剩余阶段：阶段六（按基准决定数据路径优化）与阶段七（标签口径独立决策与架构文档同步）；运行时因子计算继续使用静态目录。
 - [ ] 用校准结束日（`2026-11-30`）之后的新样本持续前推验证 PBM `P2 + G7 + Slot6` 与 SCM `S1 + G3b + Slot9` 的独立样本外表现。
 - [ ] 为 B2 补齐 `v13` dataset → `train rolling` → AKQuant 固定槽位验证，并评估 `b2_scoring.rs` 阶段二（消融移除 `signal_type` 与 `adjust_b2_bottom_repair_macd_phase` 后彻底删除 `b2_scoring.rs`）。
 - [ ] 构建统一的 `stock-select-ml dataset audit` 四层数据清洗体检 CLI。

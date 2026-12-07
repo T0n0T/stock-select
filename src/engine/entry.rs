@@ -267,6 +267,25 @@ pub fn load_score_entry_policy_for_method(
     load_score_entry_policy_with_method(model, metadata, Some(expected_method))
 }
 
+pub fn load_score_entry_policy_for_method_with_sha256(
+    loaded_model_sha256: Option<&str>,
+    metadata: Option<&Path>,
+    expected_method: crate::model::Method,
+) -> anyhow::Result<Option<(ScoreEntryPolicy, bool)>> {
+    let Some(metadata) = metadata else {
+        return Ok(None);
+    };
+    let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(metadata)?)?;
+    let Some(value) = raw.get("score_entry_policy") else {
+        return Ok(None);
+    };
+    let policy: ScoreEntryPolicy = serde_json::from_value(value.clone())?;
+    policy.validate()?;
+    let matches = policy.method == expected_method.as_str()
+        && loaded_model_sha256.is_some_and(|digest| digest == policy.model_sha256);
+    Ok(Some((policy, matches)))
+}
+
 fn load_score_entry_policy_with_method(
     model: Option<&Path>,
     metadata: Option<&Path>,
@@ -345,7 +364,7 @@ pub fn mark_uncalibrated_display(
     rows: &mut [crate::engine::types::DisplayRow],
     method: crate::model::Method,
 ) {
-    if method != crate::model::Method::Scm {
+    if !crate::methods::method_spec(method).marks_uncalibrated_display() {
         return;
     }
     for row in rows {

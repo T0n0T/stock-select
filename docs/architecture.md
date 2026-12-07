@@ -361,6 +361,7 @@ flowchart LR
 - 因子产物使用 `rust-factor-library-v13`；`cyq_perf` 与 `cyq_chips` 是独立来源，分别按交易日或候选股票缓存并在 EOD 因子导出中 enrichment。`cyq_chips` 将逐价位分布聚合为集中度、支撑/套牢盘、主峰距离和离散度 5 个数值。模型 run 按 metadata 决定是否需要 CYQ；盘中和 Python 训练不请求 CYQ。缺数、部分覆盖和请求失败写入对应行诊断并输出汇总警告。
 - SCM/PBM 的共用语义因子统一为 `ma25_*`，不读取旧前缀。
 - 模型元数据必须明确声明类别编码；归档只读取 `models/archive/<method>/<version>/`。旧数据集、候选、因子和模型应按当前流程重新生成。
+- **方法策略与模型/产物边界**：`MethodSpec` 统一声明 `post_rerank`（仅 B2 启用 `B2CyqPostRerankPolicy`）与 `entry_policy_default`（SCM 默认在未校准时标注观察，B2/PBM 仅在模型元数据绑定 `score_entry_policy` 时启用，优先级为 CLI 显式模型路径覆盖 > 模型元数据绑定 > 方法默认行为）。`ModelRegistry` 仅分发 `lightgbm_text` 与 `linear_json`，兼容旧版缺省或 `null` 的 `model_format`/`model_file`/`preprocess` 字段，且在加载期从同一份内存字节计算 `model_sha256`（路由模型同步记录 `routing_manifest_sha256`、逐分支 `routed_model_sha256` 与确定性组合 `model_sha256`）。Selection 产物经 `ArtifactStore` 原子写入（含 `schema_version`、`factor_library_version`、`prepared_schema_version` 与模型溯源哈希），读取路径兼容旧版无信封产物并强制拒绝超上限或非法类型的 `schema_version`。
 
 ### 因子与补数器注册约束
 

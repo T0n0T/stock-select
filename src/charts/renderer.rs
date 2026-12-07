@@ -7,7 +7,9 @@ use serde::Serialize;
 
 use crate::cache::{load_prepared_cache_for_mode, prepared_cache_start_date};
 use crate::context::RuntimeLayout;
-use crate::engine::artifacts::{SelectionRunPaths, read_selection_json, write_selection_json};
+use crate::engine::artifacts::{
+    ArtifactStore, SELECTION_ARTIFACT_SCHEMA_VERSION, SelectionRunPaths, write_selection_json,
+};
 use crate::engine::types::DisplayRow;
 use crate::model::{Method, PreparedRow};
 use crate::review::table::limit_display_rows;
@@ -284,7 +286,10 @@ fn load_chart_histories(
 }
 
 pub fn read_display_rows(paths: &SelectionRunPaths) -> anyhow::Result<Vec<DisplayRow>> {
-    let payload = read_selection_json(&paths.display_path())?;
+    let payload: serde_json::Value = ArtifactStore::read_validated_path(
+        &paths.display_path(),
+        SELECTION_ARTIFACT_SCHEMA_VERSION,
+    )?;
     Ok(serde_json::from_value(
         payload
             .get("rows")
@@ -296,6 +301,7 @@ pub fn read_display_rows(paths: &SelectionRunPaths) -> anyhow::Result<Vec<Displa
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::artifacts::read_selection_json;
     use serde_json::json;
 
     fn chart(code: &str) -> ChartItem {

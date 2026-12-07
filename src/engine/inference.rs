@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::engine::artifacts::sha256_bytes_hex;
 use crate::engine::preprocess::BatchPreprocessor;
 use crate::engine::types::{FactorRow, FactorValue};
 use crate::model::Method;
@@ -16,6 +17,18 @@ impl LightGbmRuntimeModel {
     pub fn from_file(path: &str) -> anyhow::Result<Self> {
         Ok(Self {
             booster: lightgbm3::Booster::from_file(path)?,
+        })
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
+        let model_text = std::str::from_utf8(bytes)
+            .map_err(|err| anyhow::anyhow!("LightGBM model file is not valid UTF-8: {err}"))?;
+        anyhow::ensure!(
+            !model_text.as_bytes().contains(&0),
+            "LightGBM model text contains an interior NUL byte"
+        );
+        Ok(Self {
+            booster: lightgbm3::Booster::from_string(model_text)?,
         })
     }
 
@@ -44,13 +57,15 @@ pub struct ScoredRow {
     pub feature_vector: Option<BuiltFeatureVector>,
 }
 
-/// Batch ranking model abstraction allowing cross-sectional preprocessing or
-/// alternative learner implementations (LightGBM, Linear, ONNX, etc.) without
-/// touching `engine/run.rs`.
+/// 批量排序模型抽象：统一隔离横截面预处理与模型格式实现（当前仅支持
+/// `lightgbm_text` 与 `linear_json`，不引入未使用格式接口），避免 `engine/run.rs` 感知格式细节。
 pub trait RankingModel {
     fn model_format(&self) -> &'static str;
     fn required_features(&self) -> &[String];
     fn metadata(&self) -> Option<&ModelFeatureMetadata> {
+        None
+    }
+    fn model_sha256(&self) -> Option<&str> {
         None
     }
     fn score_batch(&self, rows: &[FactorRow]) -> anyhow::Result<Vec<ScoredRow>>;
@@ -90,6 +105,7 @@ pub struct LightGbmModel {
     runtime_model: LightGbmRuntimeModel,
     metadata: ModelFeatureMetadata,
     preprocessor: BatchPreprocessor,
+    model_sha256: String,
 }
 
 impl LightGbmModel {
@@ -104,13 +120,14 @@ impl LightGbmModel {
         metadata: ModelFeatureMetadata,
     ) -> anyhow::Result<Self> {
         let preprocessor = BatchPreprocessor::from_name(&metadata.preprocess)?;
-        let model_path_text = model_path.to_str().ok_or_else(|| {
-            anyhow::anyhow!("model path is not valid UTF-8: {}", model_path.display())
-        })?;
+        let bytes = std::fs::read(model_path)?;
+        let model_sha256 = sha256_bytes_hex(&bytes);
+        let runtime_model = LightGbmRuntimeModel::from_bytes(&bytes)?;
         Ok(Self {
-            runtime_model: LightGbmRuntimeModel::from_file(model_path_text)?,
+            runtime_model,
             metadata,
             preprocessor,
+            model_sha256,
         })
     }
 
@@ -130,6 +147,10 @@ impl RankingModel for LightGbmModel {
 
     fn metadata(&self) -> Option<&ModelFeatureMetadata> {
         Some(&self.metadata)
+    }
+
+    fn model_sha256(&self) -> Option<&str> {
+        Some(&self.model_sha256)
     }
 
     fn score_batch(&self, rows: &[FactorRow]) -> anyhow::Result<Vec<ScoredRow>> {
@@ -214,6 +235,7 @@ pub struct LinearRankModel {
     spec: LinearModelSpec,
     metadata: ModelFeatureMetadata,
     preprocessor: BatchPreprocessor,
+    model_sha256: String,
 }
 
 impl LinearRankModel {
@@ -228,12 +250,15 @@ impl LinearRankModel {
         metadata: ModelFeatureMetadata,
     ) -> anyhow::Result<Self> {
         let preprocessor = BatchPreprocessor::from_name(&metadata.preprocess)?;
-        let spec: LinearModelSpec = serde_json::from_slice(&std::fs::read(model_path)?)?;
+        let bytes = std::fs::read(model_path)?;
+        let model_sha256 = sha256_bytes_hex(&bytes);
+        let spec: LinearModelSpec = serde_json::from_slice(&bytes)?;
         spec.validate(&metadata)?;
         Ok(Self {
             spec,
             metadata,
             preprocessor,
+            model_sha256,
         })
     }
 
@@ -270,6 +295,10 @@ impl RankingModel for LinearRankModel {
 
     fn metadata(&self) -> Option<&ModelFeatureMetadata> {
         Some(&self.metadata)
+    }
+
+    fn model_sha256(&self) -> Option<&str> {
+        Some(&self.model_sha256)
     }
 
     fn score_batch(&self, rows: &[FactorRow]) -> anyhow::Result<Vec<ScoredRow>> {
@@ -335,6 +364,7 @@ impl ModelRegistry {
         let metadata: Value = serde_json::from_slice(&std::fs::read(&metadata_path)?)?;
         let model_file = metadata
             .get("model_file")
+            .and_then(|value| (!value.is_null()).then_some(value))
             .map(|value| {
                 value.as_str().ok_or_else(|| {
                     anyhow::anyhow!("model_metadata.json model_file must be a string")
@@ -344,7 +374,7 @@ impl ModelRegistry {
             .unwrap_or(DEFAULT_MODEL_FILE);
         let relative = Path::new(model_file);
         anyhow::ensure!(
-            !model_file.is_empty(),
+            !model_file.trim().is_empty(),
             "model_metadata.json model_file cannot be empty"
         );
         anyhow::ensure!(
@@ -612,8 +642,8 @@ pub struct ModelRouteManifest {
     pub model: String,
 }
 
-pub fn read_model_routing_manifest(path: &Path) -> anyhow::Result<ModelRoutingManifest> {
-    let manifest: ModelRoutingManifest = serde_json::from_slice(&std::fs::read(path)?)?;
+pub fn parse_model_routing_manifest(bytes: &[u8]) -> anyhow::Result<ModelRoutingManifest> {
+    let manifest: ModelRoutingManifest = serde_json::from_slice(bytes)?;
     if manifest.default_model.is_empty() {
         anyhow::bail!("model_routing.json default_model cannot be empty");
     }
@@ -632,6 +662,10 @@ pub fn read_model_routing_manifest(path: &Path) -> anyhow::Result<ModelRoutingMa
         }
     }
     Ok(manifest)
+}
+
+pub fn read_model_routing_manifest(path: &Path) -> anyhow::Result<ModelRoutingManifest> {
+    parse_model_routing_manifest(&std::fs::read(path)?)
 }
 
 pub fn select_routed_model_key<'a>(

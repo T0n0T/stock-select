@@ -2142,3 +2142,600 @@ fn b2_run_skips_prepared_cache_when_metadata_is_missing() {
             .is_none()
     );
 }
+
+#[test]
+fn entry_policy_and_b2_post_rerank_precedence_across_override_metadata_and_method_default() {
+    use sha2::{Digest, Sha256};
+
+    let temp = tempfile::tempdir().unwrap();
+    copy_fixture_model_artifacts(temp.path(), "scm");
+    copy_fixture_model_artifacts(temp.path(), "pbm");
+    copy_fixture_model_artifacts(temp.path(), "b2");
+
+    // 1. 方法默认行为：未绑定 score_entry_policy 时，SCM 标注未校准观察，PBM 不生成 entry_assessment。
+    let scm_candidates = temp.path().join("scm_candidates.json");
+    std::fs::write(
+        &scm_candidates,
+        serde_json::to_vec(&json!({
+            "method": "scm",
+            "pick_date": "2026-05-25",
+            "candidates": [
+                {"code": "000001.SZ", "name": "测试一", "close": 10.0, "turnover_n": 1000.0, "signal": "SCM",
+                 "factors": {"close_to_zxdkx_pct": 1.0}}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let pbm_candidates = temp.path().join("pbm_candidates.json");
+    std::fs::write(
+        &pbm_candidates,
+        serde_json::to_vec(&json!({
+            "method": "pbm",
+            "pick_date": "2026-05-25",
+            "candidates": [
+                {"code": "000001.SZ", "name": "测试一", "close": 10.0, "turnover_n": 1000.0, "signal": "PBM",
+                 "factors": {"close_to_zxdkx_pct": 1.0}}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    Command::cargo_bin("stock-select-rs")
+        .unwrap()
+        .current_dir(temp.path())
+        .env_remove("DUCKDB_PATH")
+        .args([
+            "run",
+            "--runtime-root",
+            temp.path().to_str().unwrap(),
+            "--pick-date",
+            "2026-05-25",
+            "--method",
+            "scm",
+            "--environment-state",
+            "strong",
+            "--candidates-path",
+            scm_candidates.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let scm_default_display: Value = serde_json::from_slice(
+        &std::fs::read(temp.path().join("select/2026-05-25.scm/display.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        scm_default_display["rows"][0]["entry_assessment"]["action"],
+        "observe"
+    );
+    assert_eq!(
+        scm_default_display["rows"][0]["entry_assessment"]["reason"],
+        "模型未校准开仓门槛"
+    );
+
+    Command::cargo_bin("stock-select-rs")
+        .unwrap()
+        .current_dir(temp.path())
+        .env_remove("DUCKDB_PATH")
+        .args([
+            "run",
+            "--runtime-root",
+            temp.path().to_str().unwrap(),
+            "--pick-date",
+            "2026-05-25",
+            "--method",
+            "pbm",
+            "--environment-state",
+            "strong",
+            "--candidates-path",
+            pbm_candidates.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let pbm_default_display: Value = serde_json::from_slice(
+        &std::fs::read(temp.path().join("select/2026-05-25.pbm/display.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(pbm_default_display["rows"][0]["entry_assessment"].is_null());
+
+    // 2. 用户显式 CLI 模型路径覆盖优先于默认 models/scm/，激活覆盖目录中的 score_entry_policy 并写入其 SHA-256 溯源。
+    let override_dir = temp.path().join("custom_scm_linear");
+    std::fs::create_dir_all(&override_dir).unwrap();
+    let override_model = override_dir.join("weights.json");
+    let override_metadata = override_dir.join("model_metadata.json");
+    std::fs::write(
+        &override_model,
+        serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "intercept": 0.25,
+            "feature_names": ["close_to_zxdkx_pct"],
+            "weights": [0.5]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let override_sha = format!(
+        "{:x}",
+        Sha256::digest(std::fs::read(&override_model).unwrap())
+    );
+    std::fs::write(
+        &override_metadata,
+        serde_json::to_vec(&json!({
+            "model_format": "linear_json",
+            "model_file": "weights.json",
+            "preprocess": "none",
+            "numeric_columns": ["close_to_zxdkx_pct"],
+            "categorical_columns": [],
+            "categorical_levels": {},
+            "categorical_encoding": "one_hot",
+            "feature_names": ["close_to_zxdkx_pct"],
+            "score_entry_policy": {
+                "schema_version": 1,
+                "method": "scm",
+                "model_sha256": override_sha,
+                "calibration_end_date": "2026-05-22",
+                "status": "validated",
+                "gate": {
+                    "open_min_score": 0.5,
+                    "discard_below_score": 0.0,
+                    "top_n": 3
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    Command::cargo_bin("stock-select-rs")
+        .unwrap()
+        .current_dir(temp.path())
+        .env_remove("DUCKDB_PATH")
+        .args([
+            "run",
+            "--runtime-root",
+            temp.path().to_str().unwrap(),
+            "--pick-date",
+            "2026-05-25",
+            "--method",
+            "scm",
+            "--environment-state",
+            "strong",
+            "--candidates-path",
+            scm_candidates.to_str().unwrap(),
+            "--model-path",
+            override_model.to_str().unwrap(),
+            "--model-feature-metadata-path",
+            override_metadata.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    let scm_override_dir = temp.path().join("select/2026-05-25.scm");
+    let scm_override_run: Value =
+        serde_json::from_slice(&std::fs::read(scm_override_dir.join("run.json")).unwrap()).unwrap();
+    let scm_override_display: Value =
+        serde_json::from_slice(&std::fs::read(scm_override_dir.join("display.json")).unwrap())
+            .unwrap();
+    let scm_override_ranked: Value =
+        serde_json::from_slice(&std::fs::read(scm_override_dir.join("ranked.json")).unwrap())
+            .unwrap();
+    assert_eq!(scm_override_run["provenance"]["model_sha256"], override_sha);
+    assert_eq!(
+        scm_override_display["provenance"]["model_sha256"],
+        override_sha
+    );
+    assert_eq!(
+        scm_override_ranked["provenance"]["model_sha256"],
+        override_sha
+    );
+    assert_eq!(scm_override_ranked["rows"][0]["raw_model_score"], 0.75);
+    assert_eq!(
+        scm_override_display["rows"][0]["entry_assessment"]["action"],
+        "open"
+    );
+    assert_eq!(
+        scm_override_display["rows"][0]["entry_assessment"]["research"],
+        false
+    );
+
+    // 3. PBM 元数据显式绑定 score_entry_policy 时激活开仓门控（覆盖 MetadataOnly 默认行为）。
+    let pbm_dir = temp.path().join("models/pbm");
+    let pbm_meta_path = pbm_dir.join("model_metadata.json");
+    let mut pbm_meta: Value =
+        serde_json::from_slice(&std::fs::read(&pbm_meta_path).unwrap()).unwrap();
+    let pbm_sha = format!(
+        "{:x}",
+        Sha256::digest(std::fs::read(pbm_dir.join("model.txt")).unwrap())
+    );
+    pbm_meta["score_entry_policy"] = json!({
+        "schema_version": 1,
+        "method": "pbm",
+        "model_sha256": pbm_sha,
+        "calibration_end_date": "2026-05-22",
+        "status": "validated",
+        "gate": {
+            "open_min_score": -999.0,
+            "discard_below_score": -1000.0,
+            "top_n": 3
+        }
+    });
+    std::fs::write(&pbm_meta_path, serde_json::to_vec(&pbm_meta).unwrap()).unwrap();
+    Command::cargo_bin("stock-select-rs")
+        .unwrap()
+        .current_dir(temp.path())
+        .env_remove("DUCKDB_PATH")
+        .args([
+            "run",
+            "--runtime-root",
+            temp.path().to_str().unwrap(),
+            "--pick-date",
+            "2026-05-25",
+            "--method",
+            "pbm",
+            "--environment-state",
+            "strong",
+            "--candidates-path",
+            pbm_candidates.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let pbm_bound_display: Value = serde_json::from_slice(
+        &std::fs::read(temp.path().join("select/2026-05-25.pbm/display.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        pbm_bound_display["rows"][0]["entry_assessment"]["action"],
+        "open"
+    );
+
+    // 4. B2 CYQ 后置调整由方法默认策略启用（即使模型 metadata 未声明 CYQ 特征），仅修改 model_score 不改 raw_model_score，且受 --environment-state 影响；PBM 不启用。
+    let cyq_dir = temp.path().join("cyq_perf");
+    std::fs::create_dir_all(&cyq_dir).unwrap();
+    std::fs::write(
+        cyq_dir.join("2026-05-25.json"),
+        serde_json::to_vec(&json!({
+            "trade_date": "2026-05-25",
+            "fetched_complete": true,
+            "rows": {
+                "000001.SZ": {
+                    "ts_code": "000001.SZ",
+                    "cost_5pct": 8.0,
+                    "cost_15pct": 9.0,
+                    "cost_50pct": 9.5,
+                    "cost_85pct": 11.0,
+                    "cost_95pct": 12.0,
+                    "weight_avg": 10.0,
+                    "winner_rate": 100.0
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let b2_candidates = temp.path().join("b2_candidates.json");
+    std::fs::write(
+        &b2_candidates,
+        serde_json::to_vec(&json!({
+            "method": "b2",
+            "pick_date": "2026-05-25",
+            "candidates": [
+                {"code": "000001.SZ", "name": "测试一", "close": 10.0, "turnover_n": 1000.0, "signal": "B2",
+                 "factors": {"close_to_zxdkx_pct": 1.0}}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    Command::cargo_bin("stock-select-rs")
+        .unwrap()
+        .current_dir(temp.path())
+        .env_remove("DUCKDB_PATH")
+        .args([
+            "run",
+            "--runtime-root",
+            temp.path().to_str().unwrap(),
+            "--pick-date",
+            "2026-05-25",
+            "--method",
+            "b2",
+            "--environment-state",
+            "neutral",
+            "--candidates-path",
+            b2_candidates.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let b2_neutral_ranked: Value = serde_json::from_slice(
+        &std::fs::read(temp.path().join("select/2026-05-25.b2/ranked.json")).unwrap(),
+    )
+    .unwrap();
+    let neutral_raw = b2_neutral_ranked["rows"][0]["raw_model_score"]
+        .as_f64()
+        .unwrap();
+    let neutral_score = b2_neutral_ranked["rows"][0]["model_score"]
+        .as_f64()
+        .unwrap();
+    assert!((neutral_score - 0.86).abs() < 1e-9);
+
+    Command::cargo_bin("stock-select-rs")
+        .unwrap()
+        .current_dir(temp.path())
+        .env_remove("DUCKDB_PATH")
+        .args([
+            "run",
+            "--runtime-root",
+            temp.path().to_str().unwrap(),
+            "--pick-date",
+            "2026-05-25",
+            "--method",
+            "b2",
+            "--environment-state",
+            "weak",
+            "--candidates-path",
+            b2_candidates.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let b2_weak_ranked: Value = serde_json::from_slice(
+        &std::fs::read(temp.path().join("select/2026-05-25.b2/ranked.json")).unwrap(),
+    )
+    .unwrap();
+    let weak_score = b2_weak_ranked["rows"][0]["model_score"].as_f64().unwrap();
+    assert!((weak_score - 1.0).abs() < 1e-9);
+    assert!(neutral_raw.is_finite());
+
+    // PBM 在同样缓存存在且 --environment-state neutral 下不触发 CYQ 补数与后置惩罚。
+    Command::cargo_bin("stock-select-rs")
+        .unwrap()
+        .current_dir(temp.path())
+        .env_remove("DUCKDB_PATH")
+        .args([
+            "run",
+            "--runtime-root",
+            temp.path().to_str().unwrap(),
+            "--pick-date",
+            "2026-05-25",
+            "--method",
+            "pbm",
+            "--environment-state",
+            "neutral",
+            "--candidates-path",
+            pbm_candidates.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let pbm_neutral_ranked: Value = serde_json::from_slice(
+        &std::fs::read(temp.path().join("select/2026-05-25.pbm/ranked.json")).unwrap(),
+    )
+    .unwrap();
+    let pbm_neutral_factors: Value = serde_json::from_slice(
+        &std::fs::read(temp.path().join("select/2026-05-25.pbm/factors.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pbm_neutral_ranked["rows"][0]["model_score"], 1.0);
+    assert!(
+        pbm_neutral_factors["rows"][0]["factors"]
+            .get("cyq_winner_rate")
+            .is_none()
+    );
+}
+
+#[test]
+fn routed_model_run_records_deterministic_bundle_and_child_sha256_provenance() {
+    use std::collections::BTreeMap;
+    use stock_select::engine::artifacts::{compute_routed_model_sha256, sha256_file_hex};
+
+    let temp = tempfile::tempdir().unwrap();
+    let scm_root = temp.path().join("models/scm");
+    let strong_dir = scm_root.join("models/strong_linear");
+    let fallback_dir = scm_root.join("models/fallback_lgbm");
+    std::fs::create_dir_all(&strong_dir).unwrap();
+    std::fs::create_dir_all(&fallback_dir).unwrap();
+
+    // strong 分支使用 linear_json，fallback 分支使用 lightgbm_text。
+    let strong_weights = strong_dir.join("weights.json");
+    std::fs::write(
+        &strong_weights,
+        serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "intercept": 0.2,
+            "feature_names": ["close_to_zxdkx_pct"],
+            "weights": [0.8]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        strong_dir.join("model_metadata.json"),
+        serde_json::to_vec(&json!({
+            "model_format": "linear_json",
+            "model_file": "weights.json",
+            "preprocess": "none",
+            "numeric_columns": ["close_to_zxdkx_pct"],
+            "categorical_columns": [],
+            "categorical_levels": {},
+            "categorical_encoding": "one_hot",
+            "feature_names": ["close_to_zxdkx_pct"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let fixture_dir = std::path::Path::new("tests/fixtures/b2_model");
+    let fallback_model = fallback_dir.join("model.txt");
+    std::fs::copy(fixture_dir.join("model.txt"), &fallback_model).unwrap();
+    std::fs::copy(
+        fixture_dir.join("model_metadata.json"),
+        fallback_dir.join("model_metadata.json"),
+    )
+    .unwrap();
+
+    let routing_path = scm_root.join("model_routing.json");
+    std::fs::write(
+        &routing_path,
+        serde_json::to_vec_pretty(&json!({
+            "version": 1,
+            "default_model": "fallback_lgbm",
+            "models": {
+                "strong_linear": "models/strong_linear",
+                "fallback_lgbm": "models/fallback_lgbm"
+            },
+            "routes": [
+                {"when": {"env": "strong"}, "model": "strong_linear"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let candidates = temp.path().join("scm_routed_candidates.json");
+    std::fs::write(
+        &candidates,
+        serde_json::to_vec(&json!({
+            "method": "scm",
+            "pick_date": "2026-05-25",
+            "candidates": [
+                {"code": "000001.SZ", "name": "测试一", "close": 10.0, "turnover_n": 1000.0, "signal": "SCM",
+                 "factors": {"close_to_zxdkx_pct": 1.0}}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let run_once = || {
+        Command::cargo_bin("stock-select-rs")
+            .unwrap()
+            .current_dir(temp.path())
+            .env_remove("DUCKDB_PATH")
+            .args([
+                "run",
+                "--runtime-root",
+                temp.path().to_str().unwrap(),
+                "--pick-date",
+                "2026-05-25",
+                "--method",
+                "scm",
+                "--environment-state",
+                "strong",
+                "--candidates-path",
+                candidates.to_str().unwrap(),
+            ])
+            .assert()
+            .success();
+    };
+
+    let routing_sha_v1 = sha256_file_hex(&routing_path).unwrap();
+    let strong_sha_v1 = sha256_file_hex(&strong_weights).unwrap();
+    let fallback_sha = sha256_file_hex(&fallback_model).unwrap();
+    let expected_bundle_v1 = compute_routed_model_sha256(
+        &routing_sha_v1,
+        &BTreeMap::from([
+            ("fallback_lgbm".to_string(), fallback_sha.clone()),
+            ("strong_linear".to_string(), strong_sha_v1.clone()),
+        ]),
+    );
+
+    run_once();
+    let select_dir = temp.path().join("select/2026-05-25.scm");
+    for artifact in ["run.json", "ranked.json", "display.json"] {
+        let payload: Value =
+            serde_json::from_slice(&std::fs::read(select_dir.join(artifact)).unwrap()).unwrap();
+        assert_eq!(
+            payload["provenance"]["model_sha256"], expected_bundle_v1,
+            "{artifact} bundle model_sha256"
+        );
+        assert_eq!(
+            payload["provenance"]["routing_manifest_sha256"], routing_sha_v1,
+            "{artifact} routing_manifest_sha256"
+        );
+        assert_eq!(
+            payload["provenance"]["routed_model_sha256"]["strong_linear"], strong_sha_v1,
+            "{artifact} strong_linear child sha"
+        );
+        assert_eq!(
+            payload["provenance"]["routed_model_sha256"]["fallback_lgbm"], fallback_sha,
+            "{artifact} fallback_lgbm child sha"
+        );
+    }
+
+    // 修改子模型权重文件后重跑：组合哈希与 strong_linear 子哈希更新，fallback 与路由清单哈希保持不变。
+    std::fs::write(
+        &strong_weights,
+        serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "intercept": 0.3,
+            "feature_names": ["close_to_zxdkx_pct"],
+            "weights": [0.9]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let strong_sha_v2 = sha256_file_hex(&strong_weights).unwrap();
+    assert_ne!(strong_sha_v2, strong_sha_v1);
+    let expected_bundle_v2 = compute_routed_model_sha256(
+        &routing_sha_v1,
+        &BTreeMap::from([
+            ("fallback_lgbm".to_string(), fallback_sha.clone()),
+            ("strong_linear".to_string(), strong_sha_v2.clone()),
+        ]),
+    );
+    assert_ne!(expected_bundle_v2, expected_bundle_v1);
+
+    run_once();
+    let run_v2: Value =
+        serde_json::from_slice(&std::fs::read(select_dir.join("run.json")).unwrap()).unwrap();
+    assert_eq!(run_v2["provenance"]["model_sha256"], expected_bundle_v2);
+    assert_eq!(
+        run_v2["provenance"]["routing_manifest_sha256"],
+        routing_sha_v1
+    );
+    assert_eq!(
+        run_v2["provenance"]["routed_model_sha256"]["strong_linear"],
+        strong_sha_v2
+    );
+    assert_eq!(
+        run_v2["provenance"]["routed_model_sha256"]["fallback_lgbm"],
+        fallback_sha
+    );
+
+    // 修改 model_routing.json 后重跑：routing_manifest_sha256 与组合 model_sha256 同步更新。
+    std::fs::write(
+        &routing_path,
+        serde_json::to_vec_pretty(&json!({
+            "version": 1,
+            "default_model": "fallback_lgbm",
+            "models": {
+                "strong_linear": "models/strong_linear",
+                "fallback_lgbm": "models/fallback_lgbm"
+            },
+            "routes": [
+                {"when": {"env": "strong"}, "model": "strong_linear"},
+                {"when": {"env": "neutral"}, "model": "strong_linear"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let routing_sha_v2 = sha256_file_hex(&routing_path).unwrap();
+    assert_ne!(routing_sha_v2, routing_sha_v1);
+    let expected_bundle_v3 = compute_routed_model_sha256(
+        &routing_sha_v2,
+        &BTreeMap::from([
+            ("fallback_lgbm".to_string(), fallback_sha),
+            ("strong_linear".to_string(), strong_sha_v2),
+        ]),
+    );
+    assert_ne!(expected_bundle_v3, expected_bundle_v2);
+
+    run_once();
+    let run_v3: Value =
+        serde_json::from_slice(&std::fs::read(select_dir.join("run.json")).unwrap()).unwrap();
+    assert_eq!(run_v3["provenance"]["model_sha256"], expected_bundle_v3);
+    assert_eq!(
+        run_v3["provenance"]["routing_manifest_sha256"],
+        routing_sha_v2
+    );
+}

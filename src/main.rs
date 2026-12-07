@@ -4,40 +4,40 @@ use std::path::{Path, PathBuf};
 
 use chrono::{Local, NaiveDate};
 use clap::{Args, CommandFactory, Parser, Subcommand};
-use clap_complete::{generate, Shell};
+use clap_complete::{Shell, generate};
 use serde_json::json;
 use stock_select::cache::{load_prepared_cache_for_mode, prepared_cache_start_date};
-use stock_select::charts::renderer::{deterministic_chart_path, ChartRenderer};
+use stock_select::charts::renderer::{ChartRenderer, deterministic_chart_path};
 use stock_select::config::{resolve_config_value, resolve_runtime_root};
 use stock_select::db::{
-    fetch_db_native_daily_dataset, fetch_db_native_daily_rows_stream,
+    MarketDataSource, fetch_db_native_daily_dataset, fetch_db_native_daily_rows_stream,
     fetch_db_native_daily_rows_unordered_stream, fetch_db_native_daily_window, fetch_index_history,
     fetch_instrument_info, fetch_stock_period_macd_states, resolve_previous_trade_date,
-    MarketDataSource,
 };
-use stock_select::engine::artifacts::artifact_key_for_run;
 use stock_select::engine::artifacts::{
-    read_selection_json, write_selection_json, SelectionRunPaths,
+    ArtifactStore, SELECTION_ARTIFACT_SCHEMA_VERSION, SelectionRunPaths, artifact_key_for_run,
+    write_selection_json,
 };
 use stock_select::engine::inference::ModelRegistry;
-use stock_select::engine::run::{run_selection, SelectionRunRequest};
+use stock_select::engine::run::{SelectionRunRequest, run_selection};
 use stock_select::engine::types::{DisplayRow, LlmAnnotation};
 use stock_select::environment::{
-    ensure_market_environment, normalize_environment_state, persist_prepared_market_environment,
-    prepared_market_state, resolve_intraday_market_environment, resolve_market_environment,
-    resolve_window_environment_with_loader, ResolvedEnvironment,
+    ResolvedEnvironment, ensure_market_environment, normalize_environment_state,
+    persist_prepared_market_environment, prepared_market_state,
+    resolve_intraday_market_environment, resolve_market_environment,
+    resolve_window_environment_with_loader,
 };
 use stock_select::intraday::TushareRestProvider;
 use stock_select::model::{InstrumentInfo, MarketDataset, Method};
-use stock_select::record::{update_run_record, RunRecordConfig};
+use stock_select::record::{RunRecordConfig, update_run_record};
 use stock_select::review::html::ReviewHtmlRenderer;
 use stock_select::review::table::{
-    fill_missing_display_instrument_info, limit_display_rows, ReviewContextSummary,
-    ReviewOutputFormat, ReviewTableFormatter,
+    ReviewContextSummary, ReviewOutputFormat, ReviewTableFormatter,
+    fill_missing_display_instrument_info, limit_display_rows,
 };
 use stock_select::screening::{
-    run_db_native_screen_with_dataset_loader, run_db_native_screen_with_stream_loader, PoolSource,
-    ScreenRequest, ScreeningPipeline, StreamOrder,
+    PoolSource, ScreenRequest, ScreeningPipeline, StreamOrder,
+    run_db_native_screen_with_dataset_loader, run_db_native_screen_with_stream_loader,
 };
 
 #[derive(Debug, Parser)]
@@ -382,10 +382,8 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn run_model_predict_command(args: ModelPredictArgs) -> anyhow::Result<()> {
-    let model = ModelRegistry::load_from_paths(
-        &args.model_path,
-        &args.model_feature_metadata_path,
-    )?;
+    let model =
+        ModelRegistry::load_from_paths(&args.model_path, &args.model_feature_metadata_path)?;
     let rows: Vec<stock_select::engine::types::FactorRow> =
         serde_json::from_slice(&std::fs::read(&args.rows)?)?;
     let scored = model.score_batch(&rows)?;
@@ -1086,7 +1084,10 @@ fn resolve_artifact_command_paths(
 }
 
 fn read_display_rows(paths: &SelectionRunPaths) -> anyhow::Result<Vec<DisplayRow>> {
-    let payload = read_selection_json(&paths.display_path())?;
+    let payload: serde_json::Value = ArtifactStore::read_validated_path(
+        &paths.display_path(),
+        SELECTION_ARTIFACT_SCHEMA_VERSION,
+    )?;
     Ok(serde_json::from_value(
         payload
             .get("rows")
@@ -1096,7 +1097,10 @@ fn read_display_rows(paths: &SelectionRunPaths) -> anyhow::Result<Vec<DisplayRow
 }
 
 fn read_annotations(paths: &SelectionRunPaths) -> anyhow::Result<Vec<LlmAnnotation>> {
-    let payload = read_selection_json(&paths.llm_annotations_path())?;
+    let payload: serde_json::Value = ArtifactStore::read_validated_path(
+        &paths.llm_annotations_path(),
+        SELECTION_ARTIFACT_SCHEMA_VERSION,
+    )?;
     Ok(serde_json::from_value(
         payload
             .get("rows")
@@ -1235,7 +1239,10 @@ fn render_review_list_display<F>(
 where
     F: FnOnce(&str, &[String]) -> anyhow::Result<BTreeMap<String, InstrumentInfo>>,
 {
-    let payload = read_selection_json(&paths.display_path())?;
+    let payload: serde_json::Value = ArtifactStore::read_validated_path(
+        &paths.display_path(),
+        SELECTION_ARTIFACT_SCHEMA_VERSION,
+    )?;
     let mut all_rows: Vec<DisplayRow> = serde_json::from_value(
         payload
             .get("rows")
@@ -1251,7 +1258,8 @@ where
         fill_review_list_names(&mut rows, duckdb_path, name_loader)?;
     }
     let formatter = ReviewTableFormatter::new(format);
-    for line in formatter.format_with_context(&rows, context.as_ref(), std::io::stdout().is_terminal())
+    for line in
+        formatter.format_with_context(&rows, context.as_ref(), std::io::stdout().is_terminal())
     {
         println!("{line}");
     }
@@ -1266,7 +1274,8 @@ fn load_review_context_summary(
     if !run_path.exists() {
         return None;
     }
-    let run_payload = read_selection_json(&run_path).ok()?;
+    let run_payload: serde_json::Value =
+        ArtifactStore::read_validated_path(&run_path, SELECTION_ARTIFACT_SCHEMA_VERSION).ok()?;
     ReviewContextSummary::from_run_json(&run_payload, rows)
 }
 
@@ -1613,7 +1622,10 @@ mod tests {
             )]))
         })
         .unwrap();
-        assert!(called, "cached review-list should try to fill missing instrument info");
+        assert!(
+            called,
+            "cached review-list should try to fill missing instrument info"
+        );
 
         // Loader errors on cached display must degrade gracefully without failing review-list
         run_review_list_with_name_loader(make_args(), |_duckdb_path, _codes| {

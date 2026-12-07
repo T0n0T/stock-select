@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 
 use chrono::Local;
 
-use crate::engine::artifacts::{SelectionRunPaths, read_selection_json};
+use crate::engine::artifacts::{
+    ArtifactStore, SELECTION_ARTIFACT_SCHEMA_VERSION, SelectionRunPaths,
+};
 use crate::engine::types::{DisplayRow, LlmAnnotation};
 use crate::model::Method;
 use crate::review::table::review_signal_symbol;
@@ -164,7 +166,10 @@ impl ReviewHtmlRenderer {
 fn read_review_task_rows(
     paths: &SelectionRunPaths,
 ) -> anyhow::Result<BTreeMap<String, serde_json::Value>> {
-    let payload = read_selection_json(&paths.llm_tasks_path())?;
+    let payload: serde_json::Value = ArtifactStore::read_validated_path(
+        &paths.llm_tasks_path(),
+        SELECTION_ARTIFACT_SCHEMA_VERSION,
+    )?;
     let rows = payload
         .get("rows")
         .and_then(|value| value.as_array())

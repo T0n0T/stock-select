@@ -389,7 +389,98 @@ fn review_list_table_displays_market_context_and_raw_score_while_tsv_stays_clean
     let tsv = run_fmt("tsv");
     let lines: Vec<&str> = tsv.lines().collect();
     assert_eq!(lines.len(), 2);
-    assert_eq!(lines[0], "1\t601139.SH\t深圳燃气\t供气供热\t+1.5267 (1.000)\t-");
-    assert_eq!(lines[1], "2\t603855.SH\t华荣股份\t专用机械\t+1.3952 (0.938)\t↑");
+    assert_eq!(
+        lines[0],
+        "1\t601139.SH\t深圳燃气\t供气供热\t+1.5267 (1.000)\t-"
+    );
+    assert_eq!(
+        lines[1],
+        "2\t603855.SH\t华荣股份\t专用机械\t+1.3952 (0.938)\t↑"
+    );
     assert_eq!(run_fmt("auto"), tsv);
+}
+
+#[test]
+fn review_list_reads_legacy_display_artifact_and_rejects_future_schema_version() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("select/2026-12-01.b2");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 旧版无 schema_version 的 display.json 可正常读取。
+    std::fs::write(
+        dir.join("display.json"),
+        serde_json::to_vec_pretty(&json!({
+            "rows": [
+                {
+                    "code": "000001.SZ",
+                    "name": "平安银行",
+                    "industry": "银行",
+                    "model_rank": 1,
+                    "model_score": 0.9123,
+                    "llm_action": null,
+                    "llm_risk_flags": []
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let output = Command::cargo_bin("stock-select-rs")
+        .unwrap()
+        .current_dir(temp.path())
+        .env_remove("DUCKDB_PATH")
+        .args([
+            "review-list",
+            "--method",
+            "b2",
+            "--pick-date",
+            "2026-12-01",
+            "--runtime-root",
+            temp.path().to_str().unwrap(),
+            "--format",
+            "tsv",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    assert!(String::from_utf8(output).unwrap().contains("000001.SZ"));
+
+    // 超出支持上限的 schema_version 必须显式拒绝。
+    std::fs::write(
+        dir.join("display.json"),
+        serde_json::to_vec_pretty(&json!({
+            "schema_version": 99,
+            "rows": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let err = Command::cargo_bin("stock-select-rs")
+        .unwrap()
+        .current_dir(temp.path())
+        .env_remove("DUCKDB_PATH")
+        .args([
+            "review-list",
+            "--method",
+            "b2",
+            "--pick-date",
+            "2026-12-01",
+            "--runtime-root",
+            temp.path().to_str().unwrap(),
+            "--format",
+            "tsv",
+        ])
+        .assert()
+        .failure()
+        .get_output()
+        .stderr
+        .clone();
+    assert!(
+        String::from_utf8_lossy(&err).contains("unsupported artifact schema_version"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&err)
+    );
 }

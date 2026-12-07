@@ -3,24 +3,25 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use chrono::NaiveDate;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::cache::{
     history_payload_for_code, load_prepared_dataset_for_mode, prepared_cache_start_date,
 };
 use crate::db::fetch_instrument_info;
 use crate::engine::artifacts::{
-    artifact_key_for_run, sha256_file_hex, ArtifactProvenance, ArtifactStore, SelectionRunPaths,
+    ArtifactProvenance, ArtifactStore, SelectionRunPaths, artifact_key_for_run, sha256_bytes_hex,
 };
 use crate::engine::candidates::{
-    candidate_from_json, CandidateFactorProvider, CandidatePayloadFactorProvider,
+    CandidateFactorProvider, CandidatePayloadFactorProvider, candidate_from_json,
 };
 use crate::engine::entry::{
-    assess_ranked_entries_with_context, load_score_entry_policy_for_method, EntryContext,
+    EntryContext, assess_ranked_entries_with_context,
+    load_score_entry_policy_for_method_with_sha256,
 };
 use crate::engine::inference::{
-    read_model_routing_manifest, resolve_method_model_artifacts_for_mode_with_overrides,
-    select_routed_model_key, ModelRegistry, ModelRoutingManifest, RankingModel,
+    ModelRegistry, ModelRoutingManifest, RankingModel, parse_model_routing_manifest,
+    resolve_method_model_artifacts_for_mode_with_overrides, select_routed_model_key,
 };
 use crate::engine::types::{
     DisplayRow, FactorRow, FactorValue, RankedCandidate, SelectionCandidate,
@@ -29,7 +30,7 @@ use crate::environment::ResolvedEnvironment;
 use crate::factors::registry::{
     build_candidate_factor_rows_from_refs, write_factor_artifact_with_db_data_gaps,
 };
-use crate::methods::{enrichers_for_required_features, method_spec, EnrichContext};
+use crate::methods::{EnrichContext, enrichers_for_required_features, method_spec};
 use crate::model::{Candidate, Method, PreparedDataset, PreparedRow};
 use crate::review::fill_missing_display_instrument_info;
 use crate::screening::load_db_native_prepared_window;
@@ -76,8 +77,10 @@ pub fn run_selection(request: SelectionRunRequest) -> anyhow::Result<SelectionRu
     )?;
     let spec = method_spec(request.method);
     let model = load_runtime_model_bundle(&model_artifacts)?;
-    let entry_binding = load_score_entry_policy_for_method(
-        model_artifacts.model_path.as_deref(),
+    let entry_binding = load_score_entry_policy_for_method_with_sha256(
+        model
+            .as_ref()
+            .and_then(RuntimeModelBundle::single_model_sha256),
         model_artifacts.metadata_path.as_deref(),
         request.method,
     )?;
@@ -189,7 +192,7 @@ pub fn run_selection(request: SelectionRunRequest) -> anyhow::Result<SelectionRu
     let sentiment_cycle = market_regime
         .as_ref()
         .and_then(|regime| regime.sentiment_cycle.clone());
-    if entry_binding.is_some() || request.method == Method::Scm {
+    if spec.should_assess_entry(entry_binding.is_some()) {
         let entry_ctx = EntryContext {
             pick_date: request.pick_date,
             candidate_count: ranked.len(),
@@ -210,11 +213,10 @@ pub fn run_selection(request: SelectionRunRequest) -> anyhow::Result<SelectionRu
     let mut display = display_rows(&candidates, &ranked);
     fill_display_instrument_info_best_effort(&mut display, &request.duckdb_path);
 
-    let model_sha256 = model_artifacts
-        .model_path
-        .as_deref()
-        .and_then(|path| sha256_file_hex(path).ok());
-    let provenance = ArtifactProvenance::current(model_sha256);
+    let provenance = match model.as_ref() {
+        Some(bundle) => bundle.artifact_provenance()?,
+        None => ArtifactProvenance::current(None),
+    };
     let store = ArtifactStore::new(&request.runtime_root);
     let mut run_payload = json!({
         "intraday": request.intraday,
@@ -511,6 +513,33 @@ enum RuntimeModelBundle {
     Routed(RoutedModelBundle),
 }
 
+impl RuntimeModelBundle {
+    fn single_model_sha256(&self) -> Option<&str> {
+        match self {
+            Self::Single(model) => model.model_sha256(),
+            Self::Routed(_) => None,
+        }
+    }
+
+    fn artifact_provenance(&self) -> anyhow::Result<ArtifactProvenance> {
+        match self {
+            Self::Single(model) => {
+                let sha256 = model.model_sha256().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "loaded ranking model ({}) is missing load-time model_sha256",
+                        model.model_format()
+                    )
+                })?;
+                Ok(ArtifactProvenance::current(Some(sha256.to_string())))
+            }
+            Self::Routed(bundle) => Ok(ArtifactProvenance::for_routed(
+                bundle.routing_manifest_sha256.clone(),
+                bundle.routed_model_sha256.clone(),
+            )),
+        }
+    }
+}
+
 fn model_bundle_required_features<'a>(model: Option<&'a RuntimeModelBundle>) -> Vec<&'a str> {
     let collect_from_model = |m: &'a dyn RankingModel, out: &mut Vec<&'a str>| {
         if let Some(meta) = m.metadata() {
@@ -540,6 +569,8 @@ fn model_bundle_required_features<'a>(model: Option<&'a RuntimeModelBundle>) -> 
 struct RoutedModelBundle {
     manifest: ModelRoutingManifest,
     models: BTreeMap<String, RuntimeRouteModel>,
+    routing_manifest_sha256: String,
+    routed_model_sha256: BTreeMap<String, String>,
 }
 
 enum RuntimeRouteModel {
@@ -585,6 +616,8 @@ impl RoutedModelBundle {
                 routes: route_manifests,
             },
             models,
+            routing_manifest_sha256: String::new(),
+            routed_model_sha256: BTreeMap::new(),
         }
     }
 }
@@ -622,16 +655,32 @@ fn load_routed_model_bundle(
     model_dir: &Path,
     routing_path: &Path,
 ) -> anyhow::Result<RoutedModelBundle> {
-    let manifest = read_model_routing_manifest(routing_path)?;
+    let routing_bytes = std::fs::read(routing_path)?;
+    let routing_manifest_sha256 = sha256_bytes_hex(&routing_bytes);
+    let manifest = parse_model_routing_manifest(&routing_bytes)?;
     let mut models = BTreeMap::new();
+    let mut routed_model_sha256 = BTreeMap::new();
     for (model_key, relative_dir) in &manifest.models {
         let child_dir = model_dir.join(relative_dir);
-        models.insert(
-            model_key.clone(),
-            RuntimeRouteModel::Ranking(ModelRegistry::load_dir(&child_dir)?),
-        );
+        let child_model = ModelRegistry::load_dir(&child_dir)?;
+        let child_sha = child_model
+            .model_sha256()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "routed model '{model_key}' ({}) is missing load-time model_sha256",
+                    child_model.model_format()
+                )
+            })?
+            .to_string();
+        routed_model_sha256.insert(model_key.clone(), child_sha);
+        models.insert(model_key.clone(), RuntimeRouteModel::Ranking(child_model));
     }
-    Ok(RoutedModelBundle { manifest, models })
+    Ok(RoutedModelBundle {
+        manifest,
+        models,
+        routing_manifest_sha256,
+        routed_model_sha256,
+    })
 }
 
 fn rank_candidates(
@@ -1009,5 +1058,78 @@ mod tests {
         let (ranked, _) = rank_candidates(&candidates, &factors, None, Method::B2, false).unwrap();
         assert_eq!(ranked[0].code, "000002.SZ");
         assert_eq!(ranked[1].code, "000001.SZ");
+    }
+
+    #[test]
+    fn runtime_model_bundle_provenance_uses_load_time_hash_and_rejects_missing_hash() {
+        use crate::engine::artifacts::sha256_file_hex;
+        struct UnhashedStubModel;
+        impl RankingModel for UnhashedStubModel {
+            fn model_format(&self) -> &'static str {
+                "stub"
+            }
+            fn required_features(&self) -> &[String] {
+                &[]
+            }
+            fn score_batch(
+                &self,
+                _rows: &[FactorRow],
+            ) -> anyhow::Result<Vec<crate::engine::inference::ScoredRow>> {
+                Ok(Vec::new())
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let model_dir = temp.path().join("models/scm");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        let weights_path = model_dir.join("weights.json");
+        let meta_path = model_dir.join("model_metadata.json");
+        std::fs::write(
+            &weights_path,
+            json!({
+                "schema_version": 1,
+                "intercept": 0.0,
+                "feature_names": ["close_to_zxdkx_pct"],
+                "weights": [1.0]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            &meta_path,
+            json!({
+                "model_format": "linear_json",
+                "model_file": "weights.json",
+                "preprocess": "none",
+                "numeric_columns": ["close_to_zxdkx_pct"],
+                "categorical_columns": [],
+                "categorical_levels": {},
+                "categorical_encoding": "one_hot",
+                "feature_names": ["close_to_zxdkx_pct"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let original_sha = sha256_file_hex(&weights_path).unwrap();
+        let artifacts = crate::engine::inference::ResolvedMethodModelArtifacts {
+            model_path: Some(weights_path.clone()),
+            metadata_path: Some(meta_path),
+            model_dir: Some(model_dir),
+            routing_path: None,
+        };
+        let bundle = load_runtime_model_bundle(&artifacts).unwrap().unwrap();
+        // 加载后篡改磁盘模型文件，产物溯源仍记录实际加载评分的哈希。
+        std::fs::write(&weights_path, b"tampered-after-load").unwrap();
+        let provenance = bundle.artifact_provenance().unwrap();
+        assert_eq!(
+            provenance.model_sha256.as_deref(),
+            Some(original_sha.as_str())
+        );
+
+        // 若单模型未携带 load-time 哈希，必须显式报错而不能静默生成 None。
+        let unhashed = RuntimeModelBundle::Single(Box::new(UnhashedStubModel));
+        let err = unhashed.artifact_provenance().unwrap_err();
+        assert!(err.to_string().contains("model_sha256"));
     }
 }
