@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
@@ -12,7 +15,9 @@ use chrono::{Datelike, NaiveDate};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::{ArrowWriter, ProjectionMask};
 use parquet::basic::Compression;
+use parquet::file::metadata::KeyValue;
 use parquet::file::properties::WriterProperties;
+use parquet::file::reader::{FileReader, SerializedFileReader};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -34,9 +39,12 @@ const DB_NATIVE_CZSC_CALC_VERSION: &str = "czsc_structure_qfq_min6_r7_v1";
 const DB_NATIVE_PRICE_BASIS_VERSION: &str = "asof_qfq_v1";
 const DB_NATIVE_MONTHLY_MACD_HISTORY_VERSION: &str = "previous_completed_month_v1";
 const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
+const PREPARED_CACHE_SNAPSHOT_ID_KEY: &str = "stock_select_snapshot_id";
 const PREPARED_CACHE_BATCH_SIZE: usize = 4096;
+const MAX_SNAPSHOT_OPEN_ATTEMPTS: usize = 3;
 
 static WARNED_PREPARED_CACHE_GAPS: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
+static TEMP_JSON_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub fn prepared_cache_start_date(end_date: NaiveDate) -> NaiveDate {
     date_years_before(end_date, 1)
@@ -109,6 +117,10 @@ pub struct PreparedCacheMetadata {
     pub membership_sources: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub db_data_gaps: BTreeMap<String, DbDataGap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_context_file: Option<bool>,
 }
 
 pub fn prepared_cache_data_path(runtime_root: &Path, pick_date: NaiveDate) -> PathBuf {
@@ -214,19 +226,26 @@ fn write_db_native_prepared_cache_parts(
     db_data_gaps: &BTreeMap<String, DbDataGap>,
 ) -> anyhow::Result<()> {
     let paths = prepared_cache_paths(runtime_root, pick_date, false);
-    write_prepared_cache_files(&paths.data_path, &paths.context_data_path, end_date, rows)?;
-    write_json(
-        &paths.meta_path,
-        &build_db_native_metadata(
-            method,
-            pick_date,
-            start_date,
-            end_date,
-            window_trading_days,
-            rows,
-            db_data_gaps,
-        ),
+    let snapshot_id = next_prepared_cache_snapshot_id();
+    let has_context_file = write_prepared_cache_files(
+        &paths.data_path,
+        &paths.context_data_path,
+        end_date,
+        rows,
+        &snapshot_id,
     )?;
+    let mut metadata = build_db_native_metadata(
+        method,
+        pick_date,
+        start_date,
+        end_date,
+        window_trading_days,
+        rows,
+        db_data_gaps,
+    );
+    metadata.snapshot_id = Some(snapshot_id);
+    metadata.has_context_file = Some(has_context_file);
+    write_json(&paths.meta_path, &metadata)?;
     prune_eod_prepared_cache_to_limit(runtime_root, prepared_cache_retention_limit()?)?;
     Ok(())
 }
@@ -245,6 +264,8 @@ pub(crate) struct DbNativePreparedCacheStreamWriter {
     context_data_path: PathBuf,
     temp_context_data_path: PathBuf,
     meta_path: PathBuf,
+    snapshot_id: String,
+    wrote_context_values: bool,
     method: Method,
     pick_date: NaiveDate,
     start_date: NaiveDate,
@@ -268,28 +289,12 @@ impl DbNativePreparedCacheStreamWriter {
         if let Some(parent) = paths.data_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let temp_data_path = paths.data_path.with_file_name(format!(
-            ".{}.{}.tmp",
-            paths
-                .data_path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("prepared.parquet"),
-            std::process::id()
-        ));
-        let temp_context_data_path = paths.context_data_path.with_file_name(format!(
-            ".{}.{}.tmp",
-            paths
-                .context_data_path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("prepared.context.parquet"),
-            std::process::id()
-        ));
+        let snapshot_id = next_prepared_cache_snapshot_id();
+        let temp_data_path = atomic_temp_file_path(&paths.data_path, "prepared.parquet");
+        let temp_context_data_path =
+            atomic_temp_file_path(&paths.context_data_path, "prepared.context.parquet");
         let file = std::fs::File::create(&temp_data_path)?;
-        let properties = WriterProperties::builder()
-            .set_compression(Compression::ZSTD(Default::default()))
-            .build();
+        let properties = prepared_cache_writer_properties(Some(&snapshot_id));
         factor_keys.sort_unstable();
         factor_keys.dedup();
         let history_factor_keys = factor_keys
@@ -326,6 +331,8 @@ impl DbNativePreparedCacheStreamWriter {
             context_data_path: paths.context_data_path,
             temp_context_data_path,
             meta_path: paths.meta_path,
+            snapshot_id,
+            wrote_context_values: false,
             method,
             pick_date,
             start_date,
@@ -358,7 +365,15 @@ impl DbNativePreparedCacheStreamWriter {
             let context_rows = rows
                 .iter()
                 .filter(|row| row.trade_date == self.end_date)
+                .filter(|row| {
+                    row.db_factors
+                        .keys()
+                        .any(|key| is_pick_date_context_factor(key))
+                })
                 .collect::<Vec<_>>();
+            if !context_rows.is_empty() {
+                self.wrote_context_values = true;
+            }
             for chunk in context_rows.chunks(PREPARED_CACHE_BATCH_SIZE) {
                 writer.write(&prepared_row_refs_record_batch_optimized(
                     chunk,
@@ -385,31 +400,40 @@ impl DbNativePreparedCacheStreamWriter {
             .expect("prepared cache stream writer is open")
             .close()?;
         std::fs::rename(&self.temp_data_path, &self.data_path)?;
-        if let Some(writer) = self.context_writer.take() {
-            writer.close()?;
-            std::fs::rename(&self.temp_context_data_path, &self.context_data_path)?;
+        let has_context_file = if let Some(writer) = self.context_writer.take() {
+            if self.wrote_context_values {
+                writer.close()?;
+                std::fs::rename(&self.temp_context_data_path, &self.context_data_path)?;
+                true
+            } else {
+                drop(writer);
+                let _ = std::fs::remove_file(&self.temp_context_data_path);
+                remove_file_if_exists(&self.context_data_path)?;
+                false
+            }
         } else {
             remove_file_if_exists(&self.context_data_path)?;
-        }
+            false
+        };
         let prepared_window = Some((
             *trade_dates.first().unwrap_or(&self.start_date),
             *trade_dates.last().unwrap_or(&self.end_date),
             u32::try_from(trade_dates.len()).unwrap_or(self.requested_window_trading_days),
         ));
-        write_json(
-            &self.meta_path,
-            &build_db_native_metadata_from_counts(
-                self.method,
-                self.pick_date,
-                self.start_date,
-                self.end_date,
-                row_count,
-                symbol_count,
-                prepared_window,
-                self.requested_window_trading_days,
-                &self.db_data_gaps,
-            ),
-        )?;
+        let mut metadata = build_db_native_metadata_from_counts(
+            self.method,
+            self.pick_date,
+            self.start_date,
+            self.end_date,
+            row_count,
+            symbol_count,
+            prepared_window,
+            self.requested_window_trading_days,
+            &self.db_data_gaps,
+        );
+        metadata.snapshot_id = Some(self.snapshot_id.clone());
+        metadata.has_context_file = Some(has_context_file);
+        write_json(&self.meta_path, &metadata)?;
         prune_eod_prepared_cache_to_limit(&self.runtime_root, prepared_cache_retention_limit()?)?;
         Ok(())
     }
@@ -482,19 +506,26 @@ fn write_prepared_cache_parts(
         Some(prepared_cache_retention_limit()?)
     };
     let paths = prepared_cache_paths(runtime_root, pick_date, intraday);
-    write_prepared_cache_files(&paths.data_path, &paths.context_data_path, end_date, rows)?;
-    write_json(
-        &paths.meta_path,
-        &build_metadata(
-            method,
-            pick_date,
-            start_date,
-            end_date,
-            intraday,
-            rows,
-            db_data_gaps,
-        ),
+    let snapshot_id = next_prepared_cache_snapshot_id();
+    let has_context_file = write_prepared_cache_files(
+        &paths.data_path,
+        &paths.context_data_path,
+        end_date,
+        rows,
+        &snapshot_id,
     )?;
+    let mut metadata = build_metadata(
+        method,
+        pick_date,
+        start_date,
+        end_date,
+        intraday,
+        rows,
+        db_data_gaps,
+    );
+    metadata.snapshot_id = Some(snapshot_id);
+    metadata.has_context_file = Some(has_context_file);
+    write_json(&paths.meta_path, &metadata)?;
     if let Some(limit) = retention_limit {
         prune_eod_prepared_cache_to_limit(runtime_root, limit)?;
     }
@@ -649,6 +680,8 @@ fn build_metadata_from_counts(
         calc_versions: BTreeMap::new(),
         membership_sources: BTreeMap::new(),
         db_data_gaps: db_data_gaps.clone(),
+        snapshot_id: None,
+        has_context_file: None,
     }
 }
 
@@ -746,10 +779,43 @@ fn prepared_row_window(rows: &[PreparedRow]) -> Option<(NaiveDate, NaiveDate, u3
     Some((start_date, end_date, trading_days))
 }
 
+fn next_prepared_cache_snapshot_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let seq = TEMP_JSON_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{nanos}-{}-{seq}", std::process::id())
+}
+
+fn atomic_temp_file_path(path: &Path, fallback_name: &str) -> PathBuf {
+    let seq = TEMP_JSON_SEQ.fetch_add(1, Ordering::Relaxed);
+    path.with_file_name(format!(
+        ".{}.{}.{}.tmp",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(fallback_name),
+        std::process::id(),
+        seq
+    ))
+}
+
+fn prepared_cache_writer_properties(snapshot_id: Option<&str>) -> WriterProperties {
+    let mut builder =
+        WriterProperties::builder().set_compression(Compression::ZSTD(Default::default()));
+    if let Some(id) = snapshot_id {
+        builder = builder.set_key_value_metadata(Some(vec![KeyValue::new(
+            PREPARED_CACHE_SNAPSHOT_ID_KEY.to_string(),
+            id.to_string(),
+        )]));
+    }
+    builder.build()
+}
+
 #[cfg(test)]
 fn write_prepared_cache_rows_file(path: &Path, rows: &[PreparedRow]) -> anyhow::Result<()> {
     let factor_keys = prepared_cache_factor_keys(rows);
-    write_prepared_cache_rows_file_with_keys(path, rows, &factor_keys)
+    write_prepared_cache_rows_file_with_keys(path, rows, &factor_keys, None)
 }
 
 fn write_prepared_cache_files(
@@ -757,7 +823,8 @@ fn write_prepared_cache_files(
     context_data_path: &Path,
     context_date: NaiveDate,
     rows: &[PreparedRow],
-) -> anyhow::Result<()> {
+    snapshot_id: &str,
+) -> anyhow::Result<bool> {
     let history_factor_keys = rows
         .iter()
         .flat_map(|row| row.db_factors.keys())
@@ -766,7 +833,12 @@ fn write_prepared_cache_files(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    write_prepared_cache_rows_file_with_keys(data_path, rows, &history_factor_keys)?;
+    write_prepared_cache_rows_file_with_keys(
+        data_path,
+        rows,
+        &history_factor_keys,
+        Some(snapshot_id),
+    )?;
 
     let context_rows = rows
         .iter()
@@ -787,60 +859,80 @@ fn write_prepared_cache_files(
         .collect::<Vec<_>>();
     if context_factor_keys.is_empty() {
         remove_file_if_exists(context_data_path)?;
+        Ok(false)
     } else {
-        write_prepared_cache_row_refs_file(context_data_path, &context_rows, &context_factor_keys)?;
+        write_prepared_cache_row_refs_file(
+            context_data_path,
+            &context_rows,
+            &context_factor_keys,
+            Some(snapshot_id),
+        )?;
+        Ok(true)
     }
-    Ok(())
 }
 
 fn write_prepared_cache_rows_file_with_keys(
     path: &Path,
     rows: &[PreparedRow],
     factor_keys: &[String],
+    snapshot_id: Option<&str>,
 ) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let file = std::fs::File::create(path)?;
-    let properties = WriterProperties::builder()
-        .set_compression(Compression::ZSTD(Default::default()))
-        .build();
-    let schema = prepared_cache_schema(factor_keys);
-    let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(properties))?;
-    for chunk in rows.chunks(PREPARED_CACHE_BATCH_SIZE) {
-        writer.write(&prepared_rows_record_batch_optimized(
-            chunk,
-            factor_keys,
-            schema.clone(),
-        )?)?;
+    let temp_path = atomic_temp_file_path(path, "prepared.parquet");
+    let write_result = (|| -> anyhow::Result<()> {
+        let file = std::fs::File::create(&temp_path)?;
+        let properties = prepared_cache_writer_properties(snapshot_id);
+        let schema = prepared_cache_schema(factor_keys);
+        let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(properties))?;
+        for chunk in rows.chunks(PREPARED_CACHE_BATCH_SIZE) {
+            writer.write(&prepared_rows_record_batch_optimized(
+                chunk,
+                factor_keys,
+                schema.clone(),
+            )?)?;
+        }
+        writer.close()?;
+        std::fs::rename(&temp_path, path)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
     }
-    writer.close()?;
-    Ok(())
+    write_result
 }
 
 fn write_prepared_cache_row_refs_file(
     path: &Path,
     rows: &[&PreparedRow],
     factor_keys: &[String],
+    snapshot_id: Option<&str>,
 ) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let file = std::fs::File::create(path)?;
-    let properties = WriterProperties::builder()
-        .set_compression(Compression::ZSTD(Default::default()))
-        .build();
-    let schema = prepared_cache_schema(factor_keys);
-    let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(properties))?;
-    for chunk in rows.chunks(PREPARED_CACHE_BATCH_SIZE) {
-        writer.write(&prepared_row_refs_record_batch_optimized(
-            chunk,
-            factor_keys,
-            schema.clone(),
-        )?)?;
+    let temp_path = atomic_temp_file_path(path, "prepared.context.parquet");
+    let write_result = (|| -> anyhow::Result<()> {
+        let file = std::fs::File::create(&temp_path)?;
+        let properties = prepared_cache_writer_properties(snapshot_id);
+        let schema = prepared_cache_schema(factor_keys);
+        let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(properties))?;
+        for chunk in rows.chunks(PREPARED_CACHE_BATCH_SIZE) {
+            writer.write(&prepared_row_refs_record_batch_optimized(
+                chunk,
+                factor_keys,
+                schema.clone(),
+            )?)?;
+        }
+        writer.close()?;
+        std::fs::rename(&temp_path, path)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
     }
-    writer.close()?;
-    Ok(())
+    write_result
 }
 
 #[cfg(test)]
@@ -1029,41 +1121,6 @@ pub fn decode_prepared_cache_rows(bytes: &[u8]) -> anyhow::Result<Vec<PreparedRo
         anyhow::bail!("binary prepared caches are no longer supported; expected Parquet")
     }
     decode_prepared_cache_rows_from_parquet(Bytes::copy_from_slice(bytes), None)
-}
-
-fn is_parquet_cache_file(path: &Path) -> anyhow::Result<bool> {
-    let mut file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error.into()),
-    };
-    let mut magic = [0_u8; 4];
-    Ok(file.read_exact(&mut magic).is_ok() && &magic == PARQUET_MAGIC)
-}
-
-fn decode_prepared_cache_parquet_file(path: &Path) -> anyhow::Result<Vec<PreparedRow>> {
-    decode_prepared_cache_parquet_file_with_context_date(path, None)
-}
-
-fn decode_prepared_cache_parquet_file_for_context_date(
-    path: &Path,
-    context_date: NaiveDate,
-) -> anyhow::Result<Vec<PreparedRow>> {
-    decode_prepared_cache_parquet_file_with_context_date(path, Some(context_date))
-}
-
-fn decode_prepared_cache_parquet_file_with_context_date(
-    path: &Path,
-    context_date: Option<NaiveDate>,
-) -> anyhow::Result<Vec<PreparedRow>> {
-    let mut file = std::fs::File::open(path)?;
-    let mut magic = [0_u8; 4];
-    file.read_exact(&mut magic)?;
-    if &magic != PARQUET_MAGIC {
-        anyhow::bail!("binary prepared caches are no longer supported; expected Parquet")
-    }
-    file.seek(SeekFrom::Start(0))?;
-    decode_prepared_cache_rows_from_parquet(file, context_date)
 }
 
 fn decode_prepared_cache_rows_from_parquet<R: parquet::file::reader::ChunkReader + 'static>(
@@ -1257,42 +1314,38 @@ pub fn load_prepared_dataset_for_mode(
     intraday: bool,
 ) -> anyhow::Result<Option<PreparedDataset>> {
     let paths = prepared_cache_paths(runtime_root, pick_date, intraday);
-    if !paths.meta_path.exists() {
+    let Some(snapshot) = open_consistent_prepared_cache_snapshot(
+        &paths,
+        method,
+        pick_date,
+        start_date,
+        end_date,
+        || {},
+    )?
+    else {
+        return Ok(None);
+    };
+    let mut rows = decode_prepared_cache_rows_from_parquet(snapshot.data_file, Some(end_date))?;
+    if rows.len() != snapshot.metadata.row_count {
         return Ok(None);
     }
-    if !paths.data_path.exists() {
-        return Ok(None);
-    }
-
-    let metadata: PreparedCacheMetadata =
-        serde_json::from_slice(&std::fs::read(&paths.meta_path)?)?;
-    if !metadata_matches(&metadata, method, pick_date, start_date, end_date) {
-        return Ok(None);
-    }
-    if !is_parquet_cache_file(&paths.data_path)? {
-        return Ok(None);
-    }
-    let mut rows = decode_prepared_cache_parquet_file_for_context_date(&paths.data_path, end_date)?;
-    if rows.len() != metadata.row_count {
-        return Ok(None);
-    }
-    if paths.context_data_path.exists() {
-        let context_rows = decode_prepared_cache_parquet_file(&paths.context_data_path)?;
+    if let Some(context_file) = snapshot.context_file {
+        let context_rows = decode_prepared_cache_rows_from_parquet(context_file, None)?;
         if !merge_pick_date_context_rows(&mut rows, context_rows, end_date) {
             return Ok(None);
         }
     }
-    if !decoded_rows_match_db_native_window(&metadata, start_date, end_date, &rows) {
+    if !decoded_rows_match_db_native_window(&snapshot.metadata, start_date, end_date, &rows) {
         return Ok(None);
     }
     if !rows.iter().any(|row| row.trade_date == end_date) {
         return Ok(None);
     }
 
-    warn_prepared_cache_gaps_once(&paths.meta_path, pick_date, &metadata.db_data_gaps);
+    warn_prepared_cache_gaps_once(&paths.meta_path, pick_date, &snapshot.metadata.db_data_gaps);
     Ok(Some(PreparedDataset {
         rows,
-        db_data_gaps: metadata.db_data_gaps,
+        db_data_gaps: snapshot.metadata.db_data_gaps,
     }))
 }
 
@@ -1300,7 +1353,8 @@ pub fn load_prepared_dataset_for_mode(
 ///
 /// 相比 [`load_prepared_dataset_for_mode`]，本接口跳过对非候选股票构建
 /// `PreparedRow` 和 `BTreeMap<String, f64>`，同时保留全部文件头、行数、日期窗口和
-/// `.context.parquet` 完整性校验。
+/// `.context.parquet` 完整性校验；两遍主文件读取与上下文读取均绑定到同一份已打开的
+/// 快照文件句柄，避免并发 `screen --recompute` 替换缓存时产生混合数据。
 pub fn load_prepared_selection_cache_for_mode(
     runtime_root: &Path,
     method: Method,
@@ -1310,32 +1364,59 @@ pub fn load_prepared_selection_cache_for_mode(
     intraday: bool,
     candidate_codes: &BTreeSet<String>,
 ) -> anyhow::Result<Option<PreparedSelectionCache>> {
+    load_prepared_selection_cache_for_mode_with_hooks(
+        runtime_root,
+        method,
+        pick_date,
+        start_date,
+        end_date,
+        intraday,
+        candidate_codes,
+        || {},
+        || {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_prepared_selection_cache_for_mode_with_hooks(
+    runtime_root: &Path,
+    method: Method,
+    pick_date: NaiveDate,
+    start_date: NaiveDate,
+    end_date: NaiveDate,
+    intraday: bool,
+    candidate_codes: &BTreeSet<String>,
+    on_after_data_open: impl FnMut(),
+    mut on_after_scan: impl FnMut(),
+) -> anyhow::Result<Option<PreparedSelectionCache>> {
     let paths = prepared_cache_paths(runtime_root, pick_date, intraday);
-    if !paths.meta_path.exists() || !paths.data_path.exists() {
+    let Some(mut snapshot) = open_consistent_prepared_cache_snapshot(
+        &paths,
+        method,
+        pick_date,
+        start_date,
+        end_date,
+        on_after_data_open,
+    )?
+    else {
         return Ok(None);
-    }
+    };
 
-    let metadata: PreparedCacheMetadata =
-        serde_json::from_slice(&std::fs::read(&paths.meta_path)?)?;
-    if !metadata_matches(&metadata, method, pick_date, start_date, end_date) {
-        return Ok(None);
-    }
-    if !is_parquet_cache_file(&paths.data_path)? {
-        return Ok(None);
-    }
-
-    let has_context_file = paths.context_data_path.exists();
-    let scan = scan_prepared_parquet_market_state(
-        &paths.data_path,
+    let has_context_file = snapshot.context_file.is_some();
+    snapshot.data_file.seek(SeekFrom::Start(0))?;
+    let scan = scan_prepared_parquet_market_state_from_file(
+        snapshot.data_file.try_clone()?,
         end_date,
         candidate_codes,
         has_context_file,
     )?;
-    if scan.total_rows != metadata.row_count {
+    on_after_scan();
+
+    if scan.total_rows != snapshot.metadata.row_count {
         return Ok(None);
     }
     if !decoded_trade_dates_match_db_native_window(
-        &metadata,
+        &snapshot.metadata,
         start_date,
         end_date,
         &scan.trade_dates,
@@ -1346,15 +1427,16 @@ pub fn load_prepared_selection_cache_for_mode(
         return Ok(None);
     }
 
-    let mut candidate_rows = decode_prepared_cache_rows_for_codes_from_parquet(
-        &paths.data_path,
+    snapshot.data_file.seek(SeekFrom::Start(0))?;
+    let mut candidate_rows = decode_prepared_cache_rows_for_codes_from_file(
+        snapshot.data_file,
         Some(end_date),
         candidate_codes,
         &scan.matching_row_groups,
     )?;
-    if has_context_file
-        && !validate_and_merge_pick_date_context_for_codes(
-            &paths.context_data_path,
+    if let Some(context_file) = snapshot.context_file
+        && !validate_and_merge_pick_date_context_from_file(
+            context_file,
             &mut candidate_rows,
             end_date,
             &scan.end_date_codes,
@@ -1364,7 +1446,7 @@ pub fn load_prepared_selection_cache_for_mode(
         return Ok(None);
     }
 
-    warn_prepared_cache_gaps_once(&paths.meta_path, pick_date, &metadata.db_data_gaps);
+    warn_prepared_cache_gaps_once(&paths.meta_path, pick_date, &snapshot.metadata.db_data_gaps);
     let market_state_by_date = scan.market_state_accumulator.finish();
     let pick_date_market_state = scan
         .market_state_accumulator
@@ -1373,8 +1455,157 @@ pub fn load_prepared_selection_cache_for_mode(
         candidate_rows,
         market_state_by_date,
         pick_date_market_state,
-        db_data_gaps: metadata.db_data_gaps,
+        db_data_gaps: snapshot.metadata.db_data_gaps,
     }))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl FileIdentity {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        Self {
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        }
+    }
+
+    fn from_path(path: &Path) -> Option<Self> {
+        std::fs::metadata(path)
+            .ok()
+            .map(|meta| Self::from_metadata(&meta))
+    }
+}
+
+struct OpenedPreparedCacheSnapshot {
+    metadata: PreparedCacheMetadata,
+    data_file: std::fs::File,
+    context_file: Option<std::fs::File>,
+}
+
+fn open_consistent_prepared_cache_snapshot(
+    paths: &PreparedCachePaths,
+    method: Method,
+    pick_date: NaiveDate,
+    start_date: NaiveDate,
+    end_date: NaiveDate,
+    mut on_after_data_open: impl FnMut(),
+) -> anyhow::Result<Option<OpenedPreparedCacheSnapshot>> {
+    for _ in 0..MAX_SNAPSHOT_OPEN_ATTEMPTS {
+        let meta_bytes_before = match std::fs::read(&paths.meta_path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let metadata: PreparedCacheMetadata = serde_json::from_slice(&meta_bytes_before)?;
+        if !metadata_matches(&metadata, method, pick_date, start_date, end_date) {
+            return Ok(None);
+        }
+
+        let Some(mut data_file) = open_parquet_file_if_valid(&paths.data_path)? else {
+            return Ok(None);
+        };
+        let data_id = FileIdentity::from_metadata(&data_file.metadata()?);
+
+        on_after_data_open();
+
+        let mut context_file = open_optional_verified_parquet_file(&paths.context_data_path)?;
+        let context_id = context_file
+            .as_ref()
+            .map(|file| {
+                file.metadata()
+                    .map(|meta| FileIdentity::from_metadata(&meta))
+            })
+            .transpose()?;
+
+        let meta_bytes_after = std::fs::read(&paths.meta_path).ok();
+        let current_data_id = FileIdentity::from_path(&paths.data_path);
+        let current_context_id = FileIdentity::from_path(&paths.context_data_path);
+        if meta_bytes_after.as_deref() != Some(meta_bytes_before.as_slice())
+            || current_data_id.as_ref() != Some(&data_id)
+            || current_context_id != context_id
+        {
+            continue;
+        }
+
+        if let Some(expected_has_context) = metadata.has_context_file
+            && expected_has_context != context_file.is_some()
+        {
+            continue;
+        }
+        let data_snapshot_id = read_parquet_snapshot_id(&mut data_file)?;
+        if data_snapshot_id != metadata.snapshot_id {
+            continue;
+        }
+        if let Some(file) = context_file.as_mut() {
+            let context_snapshot_id = read_parquet_snapshot_id(file)?;
+            if context_snapshot_id != metadata.snapshot_id {
+                continue;
+            }
+        }
+        return Ok(Some(OpenedPreparedCacheSnapshot {
+            metadata,
+            data_file,
+            context_file,
+        }));
+    }
+    Ok(None)
+}
+
+fn read_parquet_snapshot_id(file: &mut std::fs::File) -> anyhow::Result<Option<String>> {
+    let reader = SerializedFileReader::new(file.try_clone()?)?;
+    let snapshot_id = reader
+        .metadata()
+        .file_metadata()
+        .key_value_metadata()
+        .and_then(|entries| {
+            entries
+                .iter()
+                .find(|entry| entry.key == PREPARED_CACHE_SNAPSHOT_ID_KEY)
+                .and_then(|entry| entry.value.clone())
+        });
+    file.seek(SeekFrom::Start(0))?;
+    Ok(snapshot_id)
+}
+
+fn open_parquet_file_if_valid(path: &Path) -> anyhow::Result<Option<std::fs::File>> {
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut magic = [0_u8; 4];
+    if file.read_exact(&mut magic).is_err() || &magic != PARQUET_MAGIC {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(0))?;
+    Ok(Some(file))
+}
+
+fn open_optional_verified_parquet_file(path: &Path) -> anyhow::Result<Option<std::fs::File>> {
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut magic = [0_u8; 4];
+    file.read_exact(&mut magic)?;
+    if &magic != PARQUET_MAGIC {
+        anyhow::bail!("binary prepared caches are no longer supported; expected Parquet")
+    }
+    file.seek(SeekFrom::Start(0))?;
+    Ok(Some(file))
 }
 
 struct PreparedParquetMarketStateScan {
@@ -1416,24 +1647,12 @@ fn validate_prepared_parquet_schema(schema: &Schema) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn open_verified_parquet_file(path: &Path) -> anyhow::Result<std::fs::File> {
-    let mut file = std::fs::File::open(path)?;
-    let mut magic = [0_u8; 4];
-    file.read_exact(&mut magic)?;
-    if &magic != PARQUET_MAGIC {
-        anyhow::bail!("binary prepared caches are no longer supported; expected Parquet")
-    }
-    file.seek(SeekFrom::Start(0))?;
-    Ok(file)
-}
-
-fn scan_prepared_parquet_market_state(
-    path: &Path,
+fn scan_prepared_parquet_market_state_from_file(
+    file: std::fs::File,
     end_date: NaiveDate,
     candidate_codes: &BTreeSet<String>,
     collect_end_date_codes: bool,
 ) -> anyhow::Result<PreparedParquetMarketStateScan> {
-    let file = open_verified_parquet_file(path)?;
     let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
     let schema = builder.schema().clone();
     validate_prepared_parquet_schema(&schema)?;
@@ -1537,8 +1756,8 @@ fn optional_float_column_by_name<'a>(
     }
 }
 
-fn decode_prepared_cache_rows_for_codes_from_parquet(
-    path: &Path,
+fn decode_prepared_cache_rows_for_codes_from_file(
+    file: std::fs::File,
     context_date: Option<NaiveDate>,
     candidate_codes: &BTreeSet<String>,
     matching_row_groups: &[usize],
@@ -1546,7 +1765,6 @@ fn decode_prepared_cache_rows_for_codes_from_parquet(
     if candidate_codes.is_empty() || matching_row_groups.is_empty() {
         return Ok(Vec::new());
     }
-    let file = open_verified_parquet_file(path)?;
     let mut batches = ParquetRecordBatchReaderBuilder::try_new(file)?
         .with_row_groups(matching_row_groups.to_vec())
         .build()?;
@@ -1633,14 +1851,13 @@ fn decode_prepared_cache_rows_for_codes_from_parquet(
     Ok(rows)
 }
 
-fn validate_and_merge_pick_date_context_for_codes(
-    context_path: &Path,
+fn validate_and_merge_pick_date_context_from_file(
+    file: std::fs::File,
     candidate_rows: &mut [PreparedRow],
     context_date: NaiveDate,
     end_date_codes: &HashSet<String>,
     candidate_codes: &BTreeSet<String>,
 ) -> anyhow::Result<bool> {
-    let file = open_verified_parquet_file(context_path)?;
     let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
     let schema = builder.schema().clone();
     validate_prepared_parquet_schema(&schema)?;
@@ -1926,7 +2143,24 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, serde_json::to_vec_pretty(value)?)?;
+    let bytes = serde_json::to_vec_pretty(value)?;
+    let seq = TEMP_JSON_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_path = path.with_file_name(format!(
+        ".{}.{}.{}.tmp",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("meta.json"),
+        std::process::id(),
+        seq
+    ));
+    if let Err(error) = std::fs::write(&temp_path, bytes) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(error.into());
+    }
+    if let Err(error) = std::fs::rename(&temp_path, path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(error.into());
+    }
     Ok(())
 }
 
@@ -1949,7 +2183,13 @@ mod tests {
 
         write_prepared_cache_rows_file(&path, &rows).unwrap();
 
-        assert_eq!(decode_prepared_cache_parquet_file(&path).unwrap(), rows);
+        let file = open_optional_verified_parquet_file(&path)
+            .unwrap()
+            .expect("parquet file should open");
+        assert_eq!(
+            decode_prepared_cache_rows_from_parquet(file, None).unwrap(),
+            rows
+        );
     }
 
     #[test]
@@ -2182,5 +2422,431 @@ mod tests {
                 .map(|(key, value)| ((*key).to_string(), *value))
                 .collect::<BTreeMap<_, _>>(),
         }
+    }
+
+    fn db_native_concurrent_fixture(
+        start_date: NaiveDate,
+        pick_date: NaiveDate,
+        chg_d: f64,
+        wr_qfq: f64,
+        sse50_close: f64,
+    ) -> PreparedDataset {
+        let mut rows = (0..234)
+            .map(|offset| {
+                let mut row = prepared_row_with_factors(
+                    "000001.SZ",
+                    start_date + chrono::Duration::days(offset),
+                    10.0 + offset as f64 * 0.01,
+                    &[("wr_qfq", wr_qfq)],
+                );
+                row.chg_d = Some(chg_d);
+                row
+            })
+            .collect::<Vec<_>>();
+        let mut latest = prepared_row_with_factors(
+            "000001.SZ",
+            pick_date,
+            12.0,
+            &[
+                ("wr_qfq", wr_qfq),
+                ("market_index_sse50_idx_close", sse50_close),
+            ],
+        );
+        latest.chg_d = Some(chg_d);
+        rows.push(latest);
+        PreparedDataset {
+            rows,
+            db_data_gaps: BTreeMap::new(),
+        }
+    }
+
+    fn market_up_ratio_for(cache: &PreparedSelectionCache, pick_date: NaiveDate) -> f64 {
+        cache
+            .market_state_by_date
+            .get(&pick_date)
+            .and_then(|factors| {
+                factors.iter().find_map(|(k, v)| match v {
+                    crate::factors::types::FactorValue::Number(n) if k == "market_up_ratio" => {
+                        Some(*n)
+                    }
+                    _ => None,
+                })
+            })
+            .expect("market_up_ratio present")
+    }
+
+    fn latest_factor(cache: &PreparedSelectionCache, pick_date: NaiveDate, key: &str) -> f64 {
+        cache
+            .candidate_rows
+            .iter()
+            .find(|row| row.trade_date == pick_date)
+            .and_then(|row| row.db_factors.get(key).copied())
+            .unwrap_or_else(|| panic!("missing pick_date factor {key}"))
+    }
+
+    fn atomically_publish_cache_copy(src_root: &Path, dst_root: &Path, pick_date: NaiveDate) {
+        let src = prepared_cache_paths(src_root, pick_date, false);
+        let dst = prepared_cache_paths(dst_root, pick_date, false);
+        for (src_file, dst_file) in [
+            (&src.data_path, &dst.data_path),
+            (&src.context_data_path, &dst.context_data_path),
+            (&src.meta_path, &dst.meta_path),
+        ] {
+            let tmp = dst_file.with_extension("swap.tmp");
+            std::fs::copy(src_file, &tmp).unwrap();
+            std::fs::rename(&tmp, dst_file).unwrap();
+        }
+    }
+
+    #[test]
+    fn selection_cache_stays_consistent_when_cache_is_replaced_between_passes() {
+        let root_a = tempfile::tempdir().unwrap();
+        let root_b = tempfile::tempdir().unwrap();
+        let pick_date = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+        let start_date = NaiveDate::from_ymd_opt(2025, 6, 13).unwrap();
+
+        let ds_a = db_native_concurrent_fixture(start_date, pick_date, 5.0, 20.0, 3000.0);
+        let ds_b = db_native_concurrent_fixture(start_date, pick_date, -5.0, 60.0, 4000.0);
+        write_db_native_prepared_dataset(
+            root_a.path(),
+            Method::Pbm,
+            pick_date,
+            start_date,
+            pick_date,
+            235,
+            &ds_a,
+        )
+        .unwrap();
+        write_db_native_prepared_dataset(
+            root_b.path(),
+            Method::Pbm,
+            pick_date,
+            start_date,
+            pick_date,
+            235,
+            &ds_b,
+        )
+        .unwrap();
+
+        let codes = BTreeSet::from(["000001.SZ".to_string()]);
+        let mut swapped = false;
+        let cache = load_prepared_selection_cache_for_mode_with_hooks(
+            root_a.path(),
+            Method::Pbm,
+            pick_date,
+            start_date,
+            pick_date,
+            false,
+            &codes,
+            || {},
+            || {
+                if !swapped {
+                    swapped = true;
+                    atomically_publish_cache_copy(root_b.path(), root_a.path(), pick_date);
+                }
+            },
+        )
+        .unwrap()
+        .expect("consistent snapshot from bound handle");
+
+        assert!(swapped);
+        // 绝不允许把缓存 A 的 market_up_ratio=1.0 与缓存 B 的 wr_qfq=60.0 / sse50=4000.0 混拼
+        assert_eq!(market_up_ratio_for(&cache, pick_date), 1.0);
+        assert_eq!(latest_factor(&cache, pick_date, "wr_qfq"), 20.0);
+        assert_eq!(
+            latest_factor(&cache, pick_date, "market_index_sse50_idx_close"),
+            3000.0
+        );
+    }
+
+    #[test]
+    fn selection_cache_retries_cleanly_when_cache_is_replaced_during_snapshot_open() {
+        let root_a = tempfile::tempdir().unwrap();
+        let root_b = tempfile::tempdir().unwrap();
+        let pick_date = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+        let start_date = NaiveDate::from_ymd_opt(2025, 6, 13).unwrap();
+
+        let ds_a = db_native_concurrent_fixture(start_date, pick_date, 5.0, 20.0, 3000.0);
+        let ds_b = db_native_concurrent_fixture(start_date, pick_date, -5.0, 60.0, 4000.0);
+        write_db_native_prepared_dataset(
+            root_a.path(),
+            Method::Pbm,
+            pick_date,
+            start_date,
+            pick_date,
+            235,
+            &ds_a,
+        )
+        .unwrap();
+        write_db_native_prepared_dataset(
+            root_b.path(),
+            Method::Pbm,
+            pick_date,
+            start_date,
+            pick_date,
+            235,
+            &ds_b,
+        )
+        .unwrap();
+
+        let codes = BTreeSet::from(["000001.SZ".to_string()]);
+        let mut swapped = false;
+        let cache = load_prepared_selection_cache_for_mode_with_hooks(
+            root_a.path(),
+            Method::Pbm,
+            pick_date,
+            start_date,
+            pick_date,
+            false,
+            &codes,
+            || {
+                if !swapped {
+                    swapped = true;
+                    atomically_publish_cache_copy(root_b.path(), root_a.path(), pick_date);
+                }
+            },
+            || {},
+        )
+        .unwrap()
+        .expect("retried snapshot should succeed with consistent cache B");
+
+        assert!(swapped);
+        assert_eq!(market_up_ratio_for(&cache, pick_date), 0.0);
+        assert_eq!(latest_factor(&cache, pick_date, "wr_qfq"), 60.0);
+        assert_eq!(
+            latest_factor(&cache, pick_date, "market_index_sse50_idx_close"),
+            4000.0
+        );
+    }
+
+    #[test]
+    fn selection_cache_rejects_partial_publish_when_only_data_or_context_is_replaced() {
+        let root_a = tempfile::tempdir().unwrap();
+        let root_b = tempfile::tempdir().unwrap();
+        let pick_date = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+        let start_date = NaiveDate::from_ymd_opt(2025, 6, 13).unwrap();
+
+        let ds_a = db_native_concurrent_fixture(start_date, pick_date, 5.0, 20.0, 3000.0);
+        let ds_b = db_native_concurrent_fixture(start_date, pick_date, -5.0, 60.0, 4000.0);
+        write_db_native_prepared_dataset(
+            root_a.path(),
+            Method::Pbm,
+            pick_date,
+            start_date,
+            pick_date,
+            235,
+            &ds_a,
+        )
+        .unwrap();
+        write_db_native_prepared_dataset(
+            root_b.path(),
+            Method::Pbm,
+            pick_date,
+            start_date,
+            pick_date,
+            235,
+            &ds_b,
+        )
+        .unwrap();
+
+        let src_b = prepared_cache_paths(root_b.path(), pick_date, false);
+        let dst_a = prepared_cache_paths(root_a.path(), pick_date, false);
+        let codes = BTreeSet::from(["000001.SZ".to_string()]);
+
+        // 阶段 1：写方刚完成主 Parquet 替换，context.parquet 与 meta.json 仍为 A 代。
+        std::fs::copy(&src_b.data_path, &dst_a.data_path).unwrap();
+        assert!(
+            load_prepared_selection_cache_for_mode(
+                root_a.path(),
+                Method::Pbm,
+                pick_date,
+                start_date,
+                pick_date,
+                false,
+                &codes,
+            )
+            .unwrap()
+            .is_none(),
+            "must never mix B-gen main parquet with A-gen context/meta"
+        );
+        assert!(
+            load_prepared_dataset_for_mode(
+                root_a.path(),
+                Method::Pbm,
+                pick_date,
+                start_date,
+                pick_date,
+                false,
+            )
+            .unwrap()
+            .is_none(),
+            "full dataset loader must also reject partial B-gen main parquet"
+        );
+
+        // 阶段 2：写方完成主 Parquet + context.parquet 替换，meta.json 仍为 A 代。
+        std::fs::copy(&src_b.context_data_path, &dst_a.context_data_path).unwrap();
+        assert!(
+            load_prepared_selection_cache_for_mode(
+                root_a.path(),
+                Method::Pbm,
+                pick_date,
+                start_date,
+                pick_date,
+                false,
+                &codes,
+            )
+            .unwrap()
+            .is_none(),
+            "must reject B-gen data+context while meta.json is still A-gen"
+        );
+
+        // 阶段 3：写方最后发布 meta.json，三文件代际一致后应正常返回完整 B 代。
+        std::fs::copy(&src_b.meta_path, &dst_a.meta_path).unwrap();
+        let cache = load_prepared_selection_cache_for_mode(
+            root_a.path(),
+            Method::Pbm,
+            pick_date,
+            start_date,
+            pick_date,
+            false,
+            &codes,
+        )
+        .unwrap()
+        .expect("complete B-gen snapshot should load cleanly");
+        assert_eq!(market_up_ratio_for(&cache, pick_date), 0.0);
+        assert_eq!(latest_factor(&cache, pick_date, "wr_qfq"), 60.0);
+        assert_eq!(
+            latest_factor(&cache, pick_date, "market_index_sse50_idx_close"),
+            4000.0
+        );
+
+        // 阶段 4：若声明存在 context.parquet 但文件丢失（如替换中被删除），必须拒绝。
+        std::fs::remove_file(&dst_a.context_data_path).unwrap();
+        assert!(
+            load_prepared_selection_cache_for_mode(
+                root_a.path(),
+                Method::Pbm,
+                pick_date,
+                start_date,
+                pick_date,
+                false,
+                &codes,
+            )
+            .unwrap()
+            .is_none(),
+            "missing expected context parquet must not silently return partial factors"
+        );
+    }
+
+    #[test]
+    fn stream_writer_stamps_snapshot_id_and_legacy_caches_remain_compatible() {
+        let root_stream = tempfile::tempdir().unwrap();
+        let root_legacy = tempfile::tempdir().unwrap();
+        let pick_date = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+        let start_date = NaiveDate::from_ymd_opt(2025, 6, 13).unwrap();
+
+        let ds_stream = db_native_concurrent_fixture(start_date, pick_date, -5.0, 60.0, 4000.0);
+        let ds_legacy = db_native_concurrent_fixture(start_date, pick_date, 5.0, 20.0, 3000.0);
+
+        // 1. 流式写入器写出完整一代并带 snapshot_id / has_context_file。
+        let factor_keys = vec![
+            "wr_qfq".to_string(),
+            "market_index_sse50_idx_close".to_string(),
+        ];
+        let mut writer = DbNativePreparedCacheStreamWriter::new(
+            root_stream.path(),
+            Method::Pbm,
+            pick_date,
+            start_date,
+            pick_date,
+            235,
+            factor_keys,
+            BTreeMap::new(),
+        )
+        .unwrap();
+        writer.write_rows(&ds_stream.rows).unwrap();
+        let trade_dates = ds_stream
+            .rows
+            .iter()
+            .map(|row| row.trade_date)
+            .collect::<BTreeSet<_>>();
+        writer
+            .finish(ds_stream.rows.len(), 1, &trade_dates)
+            .unwrap();
+
+        let stream_paths = prepared_cache_paths(root_stream.path(), pick_date, false);
+        let stream_meta: PreparedCacheMetadata =
+            serde_json::from_slice(&std::fs::read(&stream_paths.meta_path).unwrap()).unwrap();
+        assert!(stream_meta.snapshot_id.is_some());
+        assert_eq!(stream_meta.has_context_file, Some(true));
+
+        // 2. 旧版缓存（无 snapshot_id / has_context_file）可正常读取。
+        let legacy_paths = prepared_cache_paths(root_legacy.path(), pick_date, false);
+        write_prepared_cache_rows_file_with_keys(
+            &legacy_paths.data_path,
+            &ds_legacy.rows,
+            &["wr_qfq".to_string()],
+            None,
+        )
+        .unwrap();
+        let context_rows = ds_legacy
+            .rows
+            .iter()
+            .filter(|row| row.trade_date == pick_date)
+            .collect::<Vec<_>>();
+        write_prepared_cache_row_refs_file(
+            &legacy_paths.context_data_path,
+            &context_rows,
+            &["market_index_sse50_idx_close".to_string()],
+            None,
+        )
+        .unwrap();
+        let legacy_meta = build_db_native_metadata(
+            Method::Pbm,
+            pick_date,
+            start_date,
+            pick_date,
+            235,
+            &ds_legacy.rows,
+            &BTreeMap::new(),
+        );
+        assert!(legacy_meta.snapshot_id.is_none());
+        write_json(&legacy_paths.meta_path, &legacy_meta).unwrap();
+
+        let codes = BTreeSet::from(["000001.SZ".to_string()]);
+        let loaded_legacy = load_prepared_selection_cache_for_mode(
+            root_legacy.path(),
+            Method::Pbm,
+            pick_date,
+            start_date,
+            pick_date,
+            false,
+            &codes,
+        )
+        .unwrap()
+        .expect("legacy cache without snapshot_id must remain readable");
+        assert_eq!(market_up_ratio_for(&loaded_legacy, pick_date), 1.0);
+        assert_eq!(latest_factor(&loaded_legacy, pick_date, "wr_qfq"), 20.0);
+        assert_eq!(
+            latest_factor(&loaded_legacy, pick_date, "market_index_sse50_idx_close"),
+            3000.0
+        );
+
+        // 3. 新版流式写入器若仅替换了旧版缓存的主 Parquet，立即被拒绝而非混读。
+        std::fs::copy(&stream_paths.data_path, &legacy_paths.data_path).unwrap();
+        assert!(
+            load_prepared_selection_cache_for_mode(
+                root_legacy.path(),
+                Method::Pbm,
+                pick_date,
+                start_date,
+                pick_date,
+                false,
+                &codes,
+            )
+            .unwrap()
+            .is_none(),
+            "new-gen data.parquet must not mix with legacy context/meta"
+        );
     }
 }

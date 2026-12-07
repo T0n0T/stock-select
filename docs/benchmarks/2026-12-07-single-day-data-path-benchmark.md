@@ -21,10 +21,10 @@
 - 主缓存文件 `2026-12-03.parquet`：`261.94 MiB`，`1,337,183` 行，`5,609` 只股票，`243` 个交易日，`5,367` 条选股日行，`2` 个 Row Group（`rg0 = 1,048,576` 行，`rg1 = 288,607` 行），`263` 列（`26` 个基础列 + `237` 个非空扩展 `db_factors` 列，其中 `36` 列为高密列 `> 10,000` 非空值）。
 - 选股日上下文文件 `2026-12-03.context.parquet`：`3.18 MiB`，`5,367` 行，`1` 个 Row Group，`2,057` 列（`26` 个基础列 + `2,031` 个指数与申万二级行业上下文列）。
 - 全量解码后的 `db_factors` 键值总数：`58,243,993` 条（单行历史平均约 `43.5` 个键，另含选股日 `5,367 × 2,031` 上下文键）。
-- 当日策略真实筛出候选与模型：
-  - `pbm`：`29` 只候选股（`7,045` 行候选历史），加载已发布的真实 `lightgbm_text` 模型（无外部网络调用）。
+- 当日策略按生产默认 `TurnoverTop(5000)` 股票池（[screening/mod.rs](../../src/screening/mod.rs) `screen_turnover_top_candidates_from_prepared`）真实筛出的候选与模型：
+  - `pbm`：`27` 只候选股（与当日生产产物 `candidates/2026-12-03.pbm.json` 100% 集合一致，`6,560` 行候选历史），加载已发布的真实 `lightgbm_text` 模型（无外部网络调用）。（注：初稿未施加 `TurnoverTop(5000)` 池过滤时全市场 5,609 股筛出 29 只；收口后已与生产默认池严格对齐。）
   - `scm`：`4` 只候选股（`972` 行候选历史），加载已发布的真实 `lightgbm_text` 模型；`cyq_perf`/`cyq_chips` 预热 1 次并缓存于隔离临时目录，优化前后全部计时轮次均命中同一份本地缓存（`cache_hits=4/4`，无网络抖动）。
-  - `b2`：`2026-12-03` 筛出 `0` 只候选股且无已发布模型目录，仅记录全量缓存读取与策略筛选基线。
+  - `b2`：`2026-12-03` 全市场与 `TurnoverTop(5000)` 均筛出 `0` 只候选股，且无已发布模型目录，故当日无可跑 `run_selection` 样本。
 
 ### 测量方法与合并门槛（测量前预先锁定）
 
@@ -47,20 +47,19 @@
 | `write_candidates` | `1.0 ms` | — | 写出 `candidates.json` |
 | **合计（`run_db_native_screen_with_stream_loader`）** | **`70,637.7 ms`** | **`3,440.6 MiB` / `757.2 MiB`** | 每日一次 EOD 重算构建，非选股主瓶颈 |
 
-### 2.2 缓存命中后的单日选股路径基线（`--mode full` 与 `--mode run-only`）
+### 2.2 缓存命中后的单日选股路径基线（`--mode full` 与 `--mode run-only`，生产 `TurnoverTop(5000)` 池）
 
-| 阶段 / 热点 | `pbm`（29 候选） | `scm`（4 候选） | 峰值内存影响 | 是否达到优化门槛 |
+| 阶段 / 热点 | `pbm`（27 候选） | `scm`（4 候选） | 峰值内存影响 | 是否达到优化门槛 |
 | --- | ---: | ---: | --- | --- |
-| **独立进程 `run_selection` 端到端** | **`10,104.6 ms`** | **`9,290.0 ms`** | **Peak `5,937.6` / `6,111.5 MiB`** | 主目标 |
-| ① `prepared_cache_read`（全量解码） | **`10,239.4 ms`** | **`9,451.9 ms`** | **`+5,773.3` / `+5,774.0 MiB`** | **达标（主瓶颈，占 85%–92% 耗时与 >94% 内存）** |
-| ② `inject_prepared_history`（逐票线性扫描） | **`834.36 ms`** | **`107.78 ms`** | 23.2 MB / 3.2 MB JSON | **达标（≥ 50 ms，且随候选数 $O(C \times N)$ 线性膨胀）** |
-| ③ `StockHistoryView` 借用路径 (`compute_row`) | **`120.85 ms`** | `11.81 ms` | 7,045 次 `BTreeMap` 临时克隆 | **达标（`pbm` ≥ 50 ms，且优化 ① 后占因子计算主耗时）** |
-| ③b `StockHistoryView` Owned 路径 (`compute_row`) | `62.61 ms` | `7.24 ms` | `single_as_input_rows = 51.71 ms` | 借用路径反比 Owned 慢 1.93×，且存在 `ma25_semantic` 双算 |
-| `market_state_accumulator`（全量遍历） | `299.35 ms` | `292.53 ms` | 附着于全量行 | **并入 ① 流式列聚合消除** |
-| `strategy_screen_from_prepared` | `192.7 ms` | `183.9 ms` | 仅筛选阶段使用 | 独立缓存筛选路径，非 `run_selection` 阶段 |
-| `FactorRow` / `db_factors` 合并（`db_extras`） | `8.09 ms` | `0.96 ms` | 可忽略 | **不达标，保持现状**（保留 `FactorWriter` 严格冲突校验） |
-| `model_inference`（`lightgbm_text` 加载 + 推理） | `0.27 ms` + `0.24 ms` | `0.97 ms` + `0.27 ms` | 可忽略 | **不达标（< 0.05%），保持现状** |
-| `artifact_write`（因子产物 + 信封写入） | `8.75 ms` + `25.55 ms` | `1.78 ms` + `2.49 ms` | 可忽略 | **不达标（< 35 ms），保持现状** |
+| **独立进程 `run_selection` 端到端（`27c292f` 基线）** | **`10,716.5 ms`** | **`9,859.6 ms`** | **Peak `6,108.2` / `6,108.3 MiB`** | 主目标 |
+| ① `prepared_cache_read`（全量解码） | **`10,633.1 ms`** | **`9,738.2 ms`** | **`+5,773.7` / `+5,773.8 MiB`** | **达标（主瓶颈，占 85%–92% 耗时与 >94% 内存）** |
+| ② `inject_prepared_history`（逐票线性扫描） | **`798.55 ms`** | **`117.15 ms`** | 21.6 MB / 3.2 MB JSON | **达标（≥ 50 ms，且随候选数 $O(C \times N)$ 线性膨胀）** |
+| ③ `StockHistoryView` 借用路径 (`compute_row`，全量池基线参考) | `120.85 ms`（29 股） | `11.81 ms`（4 股） | 数千次 `BTreeMap` 临时克隆 | **达标（`pbm` ≥ 50 ms，且优化 ① 后占因子计算主耗时）** |
+| `market_state_accumulator`（全量遍历） | `304.10 ms` | `305.26 ms` | 附着于全量行 | **并入 ① 流式列聚合消除** |
+| `strategy_screen_from_prepared`（`TurnoverTop(5000)`） | `255.6 ms` | `253.6 ms` | 仅筛选阶段使用 | 独立缓存筛选路径，非 `run_selection` 阶段 |
+| `FactorRow` / `db_factors` 合并（`db_extras`） | `8.74 ms` | `1.11 ms` | 可忽略 | **不达标，保持现状**（保留 `FactorWriter` 严格冲突校验） |
+| `model_inference`（`lightgbm_text` 加载 + 推理） | `0.33 ms` + `0.24 ms` | `1.02 ms` + `0.29 ms` | 可忽略 | **不达标（< 0.05%），保持现状** |
+| `artifact_write`（因子产物 + 信封写入） | `8.38 ms` + `24.36 ms` | `1.72 ms` + `2.62 ms` | 可忽略 | **不达标（< 35 ms），保持现状** |
 
 ### 2.3 根因诊断
 
@@ -87,9 +86,9 @@ flowchart TD
 
 ## 3. 实施的局部优化（零新增外部依赖）
 
-1. **候选作用域流式 Parquet 读取器（[cache.rs](../../src/cache.rs)、[market_state.rs](../../src/factors/market_state.rs)、[run.rs](../../src/engine/run.rs)、[main.rs](../../src/main.rs)）**：
+1. **候选作用域流式 Parquet 读取器与并发快照一致性（[cache.rs](../../src/cache.rs)、[market_state.rs](../../src/factors/market_state.rs)、[run.rs](../../src/engine/run.rs)、[main.rs](../../src/main.rs)）**：
    - 在 `MarketStateByDateAccumulator` 新增 `observe_values(...)`（`observe_row` 直接复用，保证单一公式来源与相同累加顺序）；
-   - 新增 `PreparedSelectionCache` 与 `load_prepared_selection_cache_for_mode`：Pass 1 使用 Parquet `ProjectionMask` 仅投影 `≤10` 个标量列流式完成全市场横截面聚合、行数/日期窗口/`end_date` 校验与候选命中 Row Group 定位；Pass 2 按命中 Row Group 仅对 `candidate_codes` 解码完整 `PreparedRow`；`.context.parquet` 全行校验不放松，仅对候选股合并上下文 `db_factors`（无候选时仅投影 2 列 + 非上下文校验列）；
+   - 新增 `PreparedSelectionCache` 与 `load_prepared_selection_cache_for_mode`：所有 prepared 缓存写路径（含流式写与全量写）均采用临时文件原子 `rename`，并在 `data.parquet` / `context.parquet` footer 写入 `stock_select_snapshot_id`、在 `meta.json` 写入对应 `snapshot_id` 与 `has_context_file`；读方通过 `open_consistent_prepared_cache_snapshot` 一次性校验三文件 `FileIdentity`、代际 `snapshot_id` 与上下文存在性并绑定句柄，Pass 1 克隆句柄投影 `≤10` 列流式聚合，Pass 2 同一句柄 `seek(0)` 仅解码 `candidate_codes`，`.context.parquet` 复用绑定句柄校验合并，既无二次路径打开，也彻底拦截写方仅替换部分文件时的跨代混拼（同时保持无 `snapshot_id` 旧缓存可读）；
    - `run_selection` 与 `resolve_prepared_market_environment` 接入该路径，保持 `load_prepared_dataset_for_mode` 与无缓存时的 DB 内存回退路径完整不变。
 2. **单遍分组历史注入（[cache.rs](../../src/cache.rs)、[run.rs](../../src/engine/run.rs)）**：
    - 新增 `history_payloads_by_code(rows, codes)`（与 `history_payload_for_code` 共用单行序列化器），单遍扫描分组排序，消除 $O(C \times N)$ 扫描。
@@ -97,62 +96,64 @@ flowchart TD
    - 在 `StockHistoryView` 增加零拷贝行访问器、`resolved_dif_dea()`、`derived_zx` 共享缓存以及 `ma25`/`ma60`/`zxdkx`/`zxdq` 全值命中短路；
    - `CzscFamily`、`Ma25SemanticFamily` 与 `B2SemanticFamily` 直接消费 `&StockHistoryView`，借用路径全程 **0 次** `as_input_rows()` 物化；`push_ma25_semantic_factors_from_view` 将日/周 MACD 分类收敛为单次计算并消除全部无效 `db_factors` 克隆。
 
-## 4. 优化前后同输入对比（`2026-12-03`，5 次中位数）
+## 4. 优化前后同输入对比（`2026-12-03`，生产 `TurnoverTop(5000)` 池，5 次中位数）
 
-### 4.1 独立进程端到端 `run_selection`（`--mode run-only`）
+### 4.1 独立进程端到端 `run_selection`（`--mode run-only`，`27c292f` 基线 vs 当前实现含并发快照句柄绑定）
 
-| 方法 | 指标 | 优化前基线 | 优化后 | 改善幅度 | 门槛判定 |
+| 方法 | 指标 | 优化前基线（`27c292f`） | 优化后 | 改善幅度 | 门槛判定 |
 | --- | --- | ---: | ---: | ---: | --- |
-| **`pbm`（29 候选）** | 端到端中位耗时 | `10,104.6 ms` | **`1,135.1 ms`** | **8.90×（-88.8%）** | 远超 ≥10% |
-| `pbm`（29 候选） | 独立峰值内存 (`VmHWM`) | `5,937.6 MiB` | **`335.6 MiB`** | **17.69×（-94.3%）** | 远超 ≥15% |
-| `pbm`（29 候选） | 因子计算日志耗时 | `417 ms` | **`33 ms`** | **12.6×（-92.1%）** | 远超 ≥25% |
-| **`scm`（4 候选）** | 端到端中位耗时 | `9,290.0 ms` | **`724.7 ms`** | **12.82×（-92.2%）** | 远超 ≥10% |
-| `scm`（4 候选） | 独立峰值内存 (`VmHWM`) | `6,111.5 MiB` | **`280.8 MiB`** | **21.76×（-95.4%）** | 远超 ≥15% |
-| `scm`（4 候选） | 因子计算日志耗时 | `362 ms` | **`4 ms`** | **90.5×（-98.9%）** | 远超 ≥25% |
+| **`pbm`（27 候选）** | 端到端中位耗时 | `10,716.5 ms` | **`1,129.8 ms`** | **9.49×（-89.5%）** | 远超 ≥10% |
+| `pbm`（27 候选） | 独立峰值内存 (`VmHWM`) | `6,108.2 MiB` | **`331.7 MiB`** | **18.41×（-94.6%）** | 远超 ≥15% |
+| `pbm`（27 候选） | 因子计算日志耗时 | `~418 ms` | **`32 ms`** | **13.1×（-92.3%）** | 远超 ≥25% |
+| **`scm`（4 候选）** | 端到端中位耗时 | `9,859.6 ms` | **`736.6 ms`** | **13.39×（-92.5%）** | 远超 ≥10% |
+| `scm`（4 候选） | 独立峰值内存 (`VmHWM`) | `6,108.3 MiB` | **`281.7 MiB`** | **21.68×（-95.4%）** | 远超 ≥15% |
+| `scm`（4 候选） | 因子计算日志耗时 | `~369 ms` | **`4 ms`** | **92.3×（-98.9%）** | 远超 ≥25% |
 
 ```mermaid
 xychart-beta
-    title "独立 run_selection 中位耗时对比（ms，越低越好）"
+    title "独立 run_selection 中位耗时对比（ms，生产 TurnoverTop 5000 池）"
     x-axis ["pbm_优化前", "pbm_优化后", "scm_优化前", "scm_优化后"]
-    y-axis "耗时 (ms)" 0 --> 11000
-    bar [10105, 1135, 9290, 725]
+    y-axis "耗时 (ms)" 0 --> 11500
+    bar [10717, 1130, 9860, 737]
 ```
 
 ```mermaid
 xychart-beta
-    title "独立 run_selection 峰值内存 VmHWM 对比（MiB，越低越好）"
+    title "独立 run_selection 峰值内存 VmHWM 对比（MiB，生产 TurnoverTop 5000 池）"
     x-axis ["pbm_优化前", "pbm_优化后", "scm_优化前", "scm_优化后"]
     y-axis "峰值 RSS (MiB)" 0 --> 6500
-    bar [5938, 336, 6112, 281]
+    bar [6108, 332, 6108, 282]
 ```
 
-### 4.2 分阶段与热点微基准对比（`--mode full`）
+### 4.2 分阶段与热点微基准对比（`--mode full`，`pbm` 27 候选 / `scm` 4 候选）
 
-| 阶段 / 热点 | `pbm` 优化前 | `pbm` 优化后 | `pbm` 提速 | `scm` 优化前 | `scm` 优化后 | `scm` 提速 |
+| 阶段 / 热点 | `pbm` 优化前/对照 | `pbm` 优化后 | `pbm` 提速 | `scm` 优化前/对照 | `scm` 优化后 | `scm` 提速 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| prepared 缓存加载（全量 vs 候选作用域） | `10,239.4 ms` | **`1,012.1 ms`** | **10.12×（-90.1%）** | `9,451.9 ms` | **`770.4 ms`** | **12.27×（-91.8%）** |
-| 历史注入（逐票全量 vs 单遍全量 / 单遍候选） | `834.36 ms` | `107.02 ms` / **`53.54 ms`** | **7.80× / 15.58×** | `107.78 ms` | `45.35 ms` / **`6.55 ms`** | **2.38× / 16.45×** |
-| `StockHistoryView` 借用路径 (`compute_row`) | `120.85 ms` | **`27.53 ms`** | **4.39×（-77.2%）** | `11.81 ms` | **`3.44 ms`** | **3.43×（-70.9%）** |
-| `StockHistoryView` Owned 路径 (`compute_row`) | `62.61 ms` | **`27.91 ms`** | **2.24×（-55.4%）** | `7.24 ms` | **`3.17 ms`** | **2.28×（-56.2%）** |
-| Family：`ma25_semantic` | `37.10 ms` | **`1.22 ms`** | **30.4×（-96.7%）** | `3.20 ms` | **`0.15 ms`** | **21.3×（-95.3%）** |
-| Family：`czsc` | `24.17 ms` | **`5.18 ms`** | **4.67×（-78.6%）** | `2.77 ms` | **`0.62 ms`** | **4.47×（-77.6%）** |
-| Family：`db_extras`（保持现状） | `8.09 ms` | `9.48 ms` | 保持不变 | `0.96 ms` | `1.13 ms` | 保持不变 |
+| prepared 缓存加载（全量 vs 候选作用域） | `10,633.1 ms` | **`1,033.1 ms`** | **10.29×（-90.3%）** | `9,738.2 ms` | **`783.8 ms`** | **12.42×（-92.0%）** |
+| 历史注入（逐票全量 vs 单遍全量 / 单遍候选） | `798.55 ms` | `98.39 ms` / **`49.20 ms`** | **8.12× / 16.23×** | `117.15 ms` | `43.61 ms` / **`6.22 ms`** | **2.69× / 18.83×** |
+| `StockHistoryView` 借用路径 (`compute_row`) | `120.85 ms`（29 股基线） | **`24.36 ms`**（27 股） | **~4.6×（单股 `0.902 ms`）** | `11.81 ms` | **`3.33 ms`** | **3.55×（-71.8%）** |
+| `StockHistoryView` Owned 路径 (`compute_row`) | `62.61 ms`（29 股基线） | **`26.04 ms`**（27 股） | **~2.2×** | `7.24 ms` | **`3.11 ms`** | **2.33×（-57.0%）** |
+| Family：`ma25_semantic` | `37.10 ms`（29 股基线） | **`1.15 ms`**（27 股） | **~30×（-96.7%）** | `3.20 ms` | **`0.15 ms`** | **21.3×（-95.3%）** |
+| Family：`czsc` | `24.17 ms`（29 股基线） | **`4.71 ms`**（27 股） | **~4.8×（-79%）** | `2.77 ms` | **`0.58 ms`** | **4.78×（-79.1%）** |
+| Family：`db_extras`（保持现状） | `8.09 ms` | `8.74 ms` | 保持不变 | `0.96 ms` | `1.11 ms` | 保持不变 |
 
-> 内存与格式转换说明：三项优化均基于既有 Arrow/Parquet 与 Rust 内存结构完成，**零格式转换成本**，未引入新依赖；独立 `run_selection` 峰值内存由 `5.8–6.0 GiB` 降至 `281–336 MiB`，同时保持 `PreparedRow` 与磁盘 Parquet schema 21 格式完全兼容。
+> 口径说明：表 4.2 中 `pbm` 的 `StockHistoryView` 借用/Owned、`ma25_semantic`、`czsc` 四项微基准为早期全市场 29 股基线与当前 `TurnoverTop(5000)` 27 股实测对照，其提速倍数仅作量级参考；端到端结论与 Parity 以表 4.1 与第 5 节的同输入 `27 vs 27`（`pbm`）与 `4 vs 4`（`scm`）严格对照为准。
+>
+> 内存与格式转换说明：三项优化与并发快照一致性修复均基于既有 Arrow/Parquet 与 Rust 内存结构完成，**零格式转换成本**，未引入新依赖；独立 `run_selection` 峰值内存由 `6.11 GiB` 降至 `282–332 MiB`，同时保持 `PreparedRow` 与磁盘 Parquet schema 21 格式完全兼容。
 
 ## 5. Parity 验证结论
 
-对优化前基线与优化后产出执行全产物 SHA-256 逐字节比对（`diff -u` 零差异）：
+对优化前基线（`27c292f`）与当前实现在相同生产 `TurnoverTop(5000)` 池候选输入下的全产物执行 SHA-256 逐字节比对（`diff -u` 零差异）：
 
-| 产物文件 | `pbm` 字节数 | `pbm` 逐字节 Parity | `scm` 字节数 | `scm` 逐字节 Parity |
+| 产物文件 | `pbm`（27 候选）字节数 | `pbm` 逐字节 Parity | `scm`（4 候选）字节数 | `scm` 逐字节 Parity |
 | --- | ---: | :---: | ---: | :---: |
-| `candidates.json` | `23,241,215` | 100% 一致 | `3,220,667` | 100% 一致 |
-| `factors.json` | `5,338,200` | 100% 一致 | `740,078` | 100% 一致 |
-| `feature_vectors.json` | `41,054` | 100% 一致 | `180,786` | 100% 一致 |
-| `display.json` | `8,201` | 100% 一致 | `2,641` | 100% 一致 |
-| `ranked.json` | `6,113` | 100% 一致 | `2,353` | 100% 一致 |
+| `candidates.json` | `21,646,487` | 100% 一致 | `3,220,667` | 100% 一致 |
+| `factors.json` | `4,971,013` | 100% 一致 | `740,078` | 100% 一致 |
+| `feature_vectors.json` | `38,241` | 100% 一致 | `180,786` | 100% 一致 |
+| `display.json` | `7,681` | 100% 一致 | `2,641` | 100% 一致 |
+| `ranked.json` | `5,737` | 100% 一致 | `2,353` | 100% 一致 |
 
-同时新增自动化回归测试覆盖多股选股缓存与全量路径一致、空候选与异常元数据/上下文拒绝、单遍分组历史注入一致，以及三方法（`B2`/`Scm`/`Pbm`）借用路径 0 次 `as_input_rows()` 物化与 Owned 路径逐字段一致。
+同时新增自动化回归测试覆盖多股选股缓存与全量路径一致、空候选与异常元数据/上下文拒绝、**并发替换缓存两代快照零混拼与重试一致性**、单遍分组历史注入一致，以及三方法（`B2`/`Scm`/`Pbm`）借用路径 0 次 `as_input_rows()` 物化与 Owned 路径逐字段一致。
 
 ## 6. 明确保持现状的非瓶颈项
 

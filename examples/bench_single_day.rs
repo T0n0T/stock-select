@@ -33,9 +33,8 @@ use stock_select::factors::writer::FactorWriter;
 use stock_select::model::{Candidate, Method, PreparedRow};
 use stock_select::screening::{
     PoolSource, ScreenRequest, StreamOrder, run_db_native_screen_with_stream_loader,
+    screen_turnover_top_candidates_from_prepared,
 };
-use stock_select::strategies::b2::run_b2_strategy_from_refs;
-use stock_select::strategies::scm_pbm::{run_pbm_strategy_from_refs, run_scm_strategy_from_refs};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum BenchMode {
@@ -297,24 +296,8 @@ fn screen_candidates_from_prepared(
     rows: &[PreparedRow],
     method: Method,
     pick_date: NaiveDate,
-) -> Vec<Candidate> {
-    let mut by_code: BTreeMap<&str, Vec<&PreparedRow>> = BTreeMap::new();
-    for row in rows {
-        if row.trade_date <= pick_date {
-            by_code.entry(row.ts_code.as_str()).or_default().push(row);
-        }
-    }
-    let mut candidates = Vec::new();
-    for group in by_code.values() {
-        let output = match method {
-            Method::B2 => run_b2_strategy_from_refs(group, pick_date),
-            Method::Scm => run_scm_strategy_from_refs(group, pick_date),
-            Method::Pbm => run_pbm_strategy_from_refs(group, pick_date),
-        };
-        candidates.extend(output.candidates);
-    }
-    candidates.sort_by(|a, b| a.code.cmp(&b.code));
-    candidates
+) -> anyhow::Result<Vec<Candidate>> {
+    screen_turnover_top_candidates_from_prepared(rows, method, pick_date)
 }
 
 fn dump_parity_summary_if_requested(
@@ -575,9 +558,9 @@ fn main() -> anyhow::Result<()> {
         mem_after_cache.hwm_mib()
     );
 
-    // 4. 从 prepared 缓存筛选出真实当日候选股
+    // 4. 从 prepared 缓存按生产默认 TurnoverTop(5000) 股票池筛选当日候选股
     let screen_started = Instant::now();
-    let candidates = screen_candidates_from_prepared(&dataset.rows, args.method, args.pick_date);
+    let candidates = screen_candidates_from_prepared(&dataset.rows, args.method, args.pick_date)?;
     let screen_ms = screen_started.elapsed().as_secs_f64() * 1000.0;
     println!(
         "[stage:strategy_screen_from_prepared] elapsed={:.1} ms candidates={}",

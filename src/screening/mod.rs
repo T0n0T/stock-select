@@ -27,11 +27,11 @@ use crate::intraday::{
     IntradaySnapshotProvider, MacdPeriodState, build_intraday_market_rows,
     build_intraday_market_rows_with_macd_states, fetch_rt_k_snapshot,
 };
-use crate::screening::local_enrichment::enrich_local_market_factors;
 use crate::model::{
     DbDataGap, DbDataGapReason, IntoMarketDataset, MarketRow, Method, PreparedDataset, PreparedRow,
     ScreenResult,
 };
+use crate::screening::local_enrichment::enrich_local_market_factors;
 use crate::strategies::b2::run_b2_strategy_from_refs;
 use crate::strategies::scm_pbm::{run_pbm_strategy_from_refs, run_scm_strategy_from_refs};
 use crate::strategies::{StrategyOutput, sort_candidates};
@@ -1049,6 +1049,19 @@ fn screen_artifact_key(pick_date: NaiveDate, intraday: bool) -> String {
     } else {
         pick_date.format("%Y-%m-%d").to_string()
     }
+}
+
+/// 使用与生产 `screen` 默认一致的 `TurnoverTop(5000)` 股票池从已准备数据中执行策略筛选。
+pub fn screen_turnover_top_candidates_from_prepared(
+    rows: &[PreparedRow],
+    method: Method,
+    pick_date: NaiveDate,
+) -> anyhow::Result<Vec<crate::model::Candidate>> {
+    let pool_codes = filter_turnover_top_pool_codes(rows, method, pick_date, 5000);
+    let pool = pool_refs(rows, &pool_codes);
+    let mut candidates = run_screen_strategy(method, &pool, pick_date)?.candidates;
+    candidates.sort_by(|left, right| left.code.cmp(&right.code));
+    Ok(candidates)
 }
 
 fn run_screen_strategy(

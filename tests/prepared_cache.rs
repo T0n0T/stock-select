@@ -736,7 +736,10 @@ fn load_prepared_cache_requires_matching_metadata() {
         &rows,
     )
     .unwrap();
-    std::fs::remove_file(prepared_cache_meta_path(root.path(), pick_date)).unwrap();
+    let meta_path = prepared_cache_meta_path(root.path(), pick_date);
+    let original_meta: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+    std::fs::remove_file(&meta_path).unwrap();
 
     assert!(
         load_prepared_cache(root.path(), Method::B2, pick_date, start_date, pick_date)
@@ -745,7 +748,7 @@ fn load_prepared_cache_requires_matching_metadata() {
     );
 
     std::fs::write(
-        prepared_cache_meta_path(root.path(), pick_date),
+        &meta_path,
         serde_json::to_vec_pretty(&json!({
             "artifact_version": 1,
             "method": "b2",
@@ -756,7 +759,9 @@ fn load_prepared_cache_requires_matching_metadata() {
             "schema_version": PREPARED_CACHE_SCHEMA_VERSION,
             "row_count": 1,
             "symbol_count": 1,
-            "source_table": LOCAL_DERIVED_PREPARED_CACHE_SOURCE
+            "source_table": LOCAL_DERIVED_PREPARED_CACHE_SOURCE,
+            "snapshot_id": original_meta["snapshot_id"],
+            "has_context_file": original_meta["has_context_file"]
         }))
         .unwrap(),
     )

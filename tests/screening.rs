@@ -1433,14 +1433,32 @@ fn scm_streaming_screen_matches_dataset_screen_and_cache_rows() {
         serde_json::from_slice(&std::fs::read(factors_path(streamed_root.path())).unwrap())
             .unwrap();
     assert_eq!(streamed_factors, expected_factors);
-    let expected_metadata: serde_json::Value = serde_json::from_slice(
+    let mut expected_metadata: serde_json::Value = serde_json::from_slice(
         &std::fs::read(prepared_cache_meta_path(expected_root.path(), pick_date)).unwrap(),
     )
     .unwrap();
-    let streamed_metadata: serde_json::Value = serde_json::from_slice(
+    let mut streamed_metadata: serde_json::Value = serde_json::from_slice(
         &std::fs::read(prepared_cache_meta_path(streamed_root.path(), pick_date)).unwrap(),
     )
     .unwrap();
+    assert!(
+        expected_metadata["snapshot_id"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty())
+    );
+    assert!(
+        streamed_metadata["snapshot_id"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty())
+    );
+    expected_metadata
+        .as_object_mut()
+        .unwrap()
+        .remove("snapshot_id");
+    streamed_metadata
+        .as_object_mut()
+        .unwrap()
+        .remove("snapshot_id");
     assert_eq!(streamed_metadata, expected_metadata);
     assert_eq!(
         streamed_metadata["schema_version"],
@@ -3442,14 +3460,32 @@ fn assert_streamed_artifacts_match(
         serde_json::from_slice(&std::fs::read(factors_path(streamed_root)).unwrap()).unwrap();
     assert_eq!(streamed_factors, expected_factors);
 
-    let expected_metadata: serde_json::Value = serde_json::from_slice(
+    let mut expected_metadata: serde_json::Value = serde_json::from_slice(
         &std::fs::read(prepared_cache_meta_path(expected_root, pick_date)).unwrap(),
     )
     .unwrap();
-    let streamed_metadata: serde_json::Value = serde_json::from_slice(
+    let mut streamed_metadata: serde_json::Value = serde_json::from_slice(
         &std::fs::read(prepared_cache_meta_path(streamed_root, pick_date)).unwrap(),
     )
     .unwrap();
+    assert!(
+        expected_metadata["snapshot_id"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty())
+    );
+    assert!(
+        streamed_metadata["snapshot_id"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty())
+    );
+    expected_metadata
+        .as_object_mut()
+        .unwrap()
+        .remove("snapshot_id");
+    streamed_metadata
+        .as_object_mut()
+        .unwrap()
+        .remove("snapshot_id");
     assert_eq!(streamed_metadata, expected_metadata);
 
     let start_date = prepared_cache_start_date(pick_date);
