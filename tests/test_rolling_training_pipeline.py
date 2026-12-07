@@ -77,7 +77,13 @@ class RollingTrainingPipelineTest(unittest.TestCase):
         from ml.training.pipeline import RollingTrainingPipeline, TrainingRecipe
 
         rows = [
-            {"date": f"2026-08-{day:02d}", "code": "A", "f": str(day), "y": str(day / 10)}
+            {
+                "date": f"2026-08-{day:02d}",
+                "code": "000001.SZ",
+                "method": "pbm",
+                "close_to_ma25_pct": str(day),
+                "y": str(day / 10),
+            }
             for day in range(1, 11)
         ]
         recipe = TrainingRecipe(
@@ -87,7 +93,7 @@ class RollingTrainingPipelineTest(unittest.TestCase):
         pipeline = RollingTrainingPipeline(recipe)
         with tempfile.TemporaryDirectory() as temp_dir:
             pipeline.fit_production_model(
-                rows, numeric_columns=["f"], categorical_columns=[], output_dir=Path(temp_dir),
+                rows, numeric_columns=["close_to_ma25_pct"], categorical_columns=[], output_dir=Path(temp_dir),
                 as_of_date="2026-08-09",
             )
             metadata = json.loads((Path(temp_dir) / "model_metadata.json").read_text())
@@ -215,13 +221,23 @@ class RollingTrainingPipelineTest(unittest.TestCase):
         ]
         np.testing.assert_allclose(orig_scores, corr_scores, atol=1e-12)
 
+        prod_rows = [
+            {
+                **row,
+                "close_to_ma25_pct": row["f_signal"],
+                "volume_to_ma5_ratio": row["f_dup"],
+                "ma25_slope_5d_pct": row["f_noise"],
+            }
+            for row in rows
+        ]
         with tempfile.TemporaryDirectory() as temp_dir:
             out_dir = Path(temp_dir) / "prod_model"
             exported = pipeline.fit_production_model(
-                rows,
-                numeric_columns=["f_signal", "f_dup", "f_noise"],
+                prod_rows,
+                numeric_columns=["close_to_ma25_pct", "volume_to_ma5_ratio", "ma25_slope_5d_pct"],
                 categorical_columns=[],
                 output_dir=out_dir,
+                method="pbm",
             )
             self.assertTrue(Path(exported["model"]).is_file())
             metadata = json.loads(Path(exported["metadata"]).read_text(encoding="utf-8"))
@@ -291,7 +307,15 @@ class RollingTrainingPipelineTest(unittest.TestCase):
     def test_train_rolling_cli_runs_end_to_end_and_writes_report_and_model(self):
         from ml.cli import main
 
-        rows = _synthetic_dataset(n_days=28, per_day=6)
+        rows = [
+            {
+                **row,
+                "close_to_ma25_pct": row["f_signal"],
+                "volume_to_ma5_ratio": row["f_dup"],
+                "ma25_slope_5d_pct": row["f_noise"],
+            }
+            for row in _synthetic_dataset(n_days=28, per_day=6)
+        ]
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             dataset_path = root / "rank_dataset.csv"
@@ -334,7 +358,7 @@ class RollingTrainingPipelineTest(unittest.TestCase):
                     "--purge-gap",
                     "2",
                     "--numeric-columns",
-                    "f_signal,f_dup,f_noise",
+                    "close_to_ma25_pct,volume_to_ma5_ratio,ma25_slope_5d_pct",
                 ]
             )
             self.assertEqual(exit_code, 0)
@@ -565,12 +589,174 @@ class RollingTrainingPipelineTest(unittest.TestCase):
                 summary = json.loads((out_intraday / "rank_dataset_summary.json").read_text(encoding="utf-8"))
                 self.assertIn("skipped_market_regime_for_intraday", summary["warnings"])
 
+    def test_cli_rejects_non_manifest_numeric_columns_for_production_export(self):
+        from ml.cli import main
+
+        rows = [
+            {
+                **row,
+                "asi_qfq": row["f_signal"],
+                "market_index_ths_future": row["f_noise"],
+            }
+            for row in _synthetic_dataset(n_days=28, per_day=6)
+        ]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            dataset_path = root / "rank_dataset.csv"
+            with dataset_path.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=list(rows[0].keys()))
+                writer.writeheader()
+                writer.writerows(rows)
+
+            for bad_cols in ("asi_qfq,market_index_ths_future", "f_signal,f_dup"):
+                out_dir = root / f"out_{bad_cols.replace(',', '_')}"
+                with self.subTest(bad_cols=bad_cols):
+                    with self.assertRaisesRegex(ValueError, "factor manifest"):
+                        main(
+                            [
+                                "train",
+                                "rolling",
+                                "--dataset",
+                                str(dataset_path),
+                                "--output-dir",
+                                str(out_dir),
+                                "--method",
+                                "pbm",
+                                "--adapter",
+                                "ridge",
+                                "--preprocess",
+                                "none",
+                                "--selector",
+                                "all",
+                                "--train-window-dates",
+                                "12",
+                                "--step-dates",
+                                "5",
+                                "--purge-gap",
+                                "2",
+                                "--numeric-columns",
+                                bad_cols,
+                            ]
+                        )
+                    self.assertFalse((out_dir / "model_metadata.json").exists())
+
+    def test_cli_allows_research_numeric_columns_when_skip_production_export_is_set(self):
+        from ml.cli import main
+
+        rows = [
+            {
+                **row,
+                "market_index_ths_future": row["f_noise"],
+            }
+            for row in _synthetic_dataset(n_days=28, per_day=6)
+        ]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            dataset_path = root / "rank_dataset.csv"
+            out_dir = root / "research_out"
+            with dataset_path.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=list(rows[0].keys()))
+                writer.writeheader()
+                writer.writerows(rows)
+
+            exit_code = main(
+                [
+                    "train",
+                    "rolling",
+                    "--dataset",
+                    str(dataset_path),
+                    "--output-dir",
+                    str(out_dir),
+                    "--method",
+                    "pbm",
+                    "--adapter",
+                    "ridge",
+                    "--preprocess",
+                    "day_zscore",
+                    "--selector",
+                    "ortho_icir",
+                    "--max-features",
+                    "2",
+                    "--min-days",
+                    "4",
+                    "--train-window-dates",
+                    "12",
+                    "--step-dates",
+                    "5",
+                    "--purge-gap",
+                    "2",
+                    "--numeric-columns",
+                    "f_signal,market_index_ths_future",
+                    "--skip-production-export",
+                ]
+            )
+            self.assertEqual(exit_code, 0)
+            self.assertTrue((out_dir / "rolling_report.json").is_file())
+            self.assertFalse((out_dir / "model_metadata.json").exists())
+
+    def test_fit_production_model_with_method_rejects_non_manifest_columns(self):
+        from ml.training.pipeline import RollingTrainingPipeline, TrainingRecipe
+
+        rows = [
+            {"date": f"2026-08-{day:02d}", "code": "000001.SZ", "market_index_ths_future": str(day), "exit_net_return": str(day / 10)}
+            for day in range(1, 12)
+        ]
+        recipe = TrainingRecipe(
+            adapter_name="ridge",
+            adapter_params={},
+            label_column="exit_net_return",
+            target_transform="identity",
+            preprocess="none",
+            train_window_dates=8,
+            purge_gap=0,
+        )
+        pipeline = RollingTrainingPipeline(recipe)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with self.assertRaisesRegex(ValueError, "factor manifest"):
+                pipeline.fit_production_model(
+                    rows,
+                    numeric_columns=["market_index_ths_future"],
+                    categorical_columns=[],
+                    output_dir=Path(temp_dir),
+                    method="pbm",
+                )
+            self.assertFalse((Path(temp_dir) / "model_metadata.json").exists())
+
+            # Even when method= is omitted, rows declaring method="pbm" must still reject excluded features
+            rows_with_method = [{**row, "method": "pbm"} for row in rows]
+            with self.assertRaisesRegex(ValueError, "factor manifest"):
+                pipeline.fit_production_model(
+                    rows_with_method,
+                    numeric_columns=["market_index_ths_future"],
+                    categorical_columns=[],
+                    output_dir=Path(temp_dir),
+                )
+            self.assertFalse((Path(temp_dir) / "model_metadata.json").exists())
+
+            # Omitting method when rows carry no method column must also fail rather than silently bypass validation
+            with self.assertRaisesRegex(ValueError, "requires method"):
+                pipeline.fit_production_model(
+                    rows,
+                    numeric_columns=["market_index_ths_future"],
+                    categorical_columns=[],
+                    output_dir=Path(temp_dir),
+                )
+            self.assertFalse((Path(temp_dir) / "model_metadata.json").exists())
+
     def test_promote_validates_rolling_report_and_parity_factor_rows_respects_method(self):
         from ml.cli import main as ml_main
         from ml.model_ops.native_parity import parity_factor_rows
         from ml.model_ops.promote import validate_model_artifacts
 
-        rows = _synthetic_dataset(n_days=28, per_day=8)
+        rows = [
+            {
+                **row,
+                "asi_qfq": row["f_signal"],
+                "cci_qfq": row["f_dup"],
+                "mfi_qfq": row["f_noise"],
+            }
+            for row in _synthetic_dataset(n_days=28, per_day=8)
+        ]
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             dataset_path = root / "rank_dataset.csv"
@@ -607,7 +793,7 @@ class RollingTrainingPipelineTest(unittest.TestCase):
                     "--purge-gap",
                     "2",
                     "--numeric-columns",
-                    "f_signal,f_dup,f_noise",
+                    "asi_qfq,cci_qfq,mfi_qfq",
                 ]
             )
             self.assertEqual(exit_code, 0)

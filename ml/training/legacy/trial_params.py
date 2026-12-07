@@ -95,6 +95,8 @@ def trial_report_defaults(trial_dir: Path | None, *, feature_manifest: Path | No
     result = coerce_lightgbm_ranking_params(params)
     if payload.get("label_column"):
         result["label_column"] = str(payload["label_column"])
+    if payload.get("label_scheme"):
+        result["label_scheme"] = str(payload["label_scheme"])
     if payload.get("categorical_encoding"):
         result["categorical_encoding"] = str(payload["categorical_encoding"])
     elif params.get("categorical_encoding"):
@@ -118,6 +120,7 @@ def trial_config_from_report(trial_dir: Path, *, feature_manifest: Path | None =
     return {
         "payload": payload,
         "label_column": str(payload.get("label_column") or "rank_label_3d"),
+        "label_scheme": str(payload["label_scheme"]) if payload.get("label_scheme") else None,
         "categorical_encoding": categorical_encoding,
         "model_params": params,
     }

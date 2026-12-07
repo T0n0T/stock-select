@@ -22,6 +22,7 @@ include = ["ml*"]
 
 [tool.setuptools.package-data]
 ml = ["security_aliases.sql"]
+"ml.contracts" = ["factor_manifest.json"]
 
 [build-system]
 requires = ["setuptools>=61"]

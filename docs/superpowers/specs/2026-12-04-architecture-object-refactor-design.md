@@ -1,9 +1,14 @@
 # 架构对象化重构设计方案
 
 日期：2026-12-04  
-状态：历史设计稿，部分方案已落地，部分现状描述已过期
+状态：历史设计稿（已归档，不再作为当前待办清单）
 
-> 截至 2026-12-06，因子流水线、`StockHistoryView`、Rust/Python 模型适配、产物信封和 `src/db/` 拆分均已有实现。本文提出的两处契约问题也已有对应修复和测试。当前源码基线、剩余改进建议与任务拆分以 [Python 与 Rust 架构改进计划](../plans/2026-12-06-python-rust-architecture-improvement-plan.md) 为准；本文保留为设计演进记录，不作为当前待办清单。
+> **历史方案提示（2026-12-07 阶段七核对）**：本文记录的是 2026-12-04 审查时点的现状与构想。截至 2026-12-07，下文提及的多项问题均已落地或调整，**请勿将下文当作当前代码状态或待办任务**：
+> - `src/db.rs`（4,116 行）已不存在，数据库访问已拆为 `src/db/{client,sql,mapper,preflight,repository}.rs`；
+> - 上下文动态列丢失与 `stream_prepared_cache_factor_keys()` 漏列两处 Bug 均已修复，且 Python 选列已统一收口至 `FactorManifest.is_allowed_numeric()`；
+> - 生产模型已支持 `lightgbm_text` 与 `linear_json` 双格式批量推理（`ModelRegistry` + `RankingModel::score_batch` + 加载期 `model_sha256` 溯源），不再仅限 LightGBM；
+> - `quartile_labels` 已版本化为 `--label-scheme`（默认 `legacy_35_65_95`，可选 `equal_quartile_v1`），阶段七已正式决定保持默认兼容历史并显式切换；
+> - 完整落地基线、七阶段验收记录与后续边界以 [Python 与 Rust 架构改进计划](../plans/2026-12-06-python-rust-architecture-improvement-plan.md) 及 [architecture.md](../../architecture.md) 为准。
 
 ## 背景
 

@@ -18,7 +18,7 @@ from ml.core.paths import PROJECT_ROOT
 from ml.training.evaluation import average_metric_dicts, evaluate_model, partition_diagnostics
 from ml.training.features import load_feature_manifest_with_levels
 from ml.training.target_utils import as_float, label_purge_gap, rows_for_dates
-from ml.training.train_lgbm_rank import read_dataset, rolling_walk_forward_splits, train_model
+from ml.training.train_lgbm_rank import apply_label_scheme, read_dataset, rolling_walk_forward_splits, train_model
 from ml.training.trial_params import trial_config_from_report
 
 
@@ -163,6 +163,7 @@ def load_trial_config(trial_dir: Path) -> dict[str, Any]:
     return {
         "feature_manifest": feature_manifest,
         "label_column": report_config["label_column"],
+        "label_scheme": report_config.get("label_scheme"),
         "categorical_encoding": report_config["categorical_encoding"],
         **report_config["model_params"],
     }
@@ -180,14 +181,20 @@ def rolling_scores_for_trial(
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     config = load_trial_config(trial_dir)
     label_column = str(config["label_column"])
+    label_scheme = config.get("label_scheme")
+    working_rows: Sequence[dict[str, Any]] = (
+        apply_label_scheme(rows, label_column=label_column, label_scheme=str(label_scheme))
+        if label_scheme is not None
+        else rows
+    )
     resolved_purge_gap = label_purge_gap(label_column) if purge_gap is None else purge_gap
     numeric_columns, categorical_columns, fixed_levels = load_feature_manifest_with_levels(
         Path(config["feature_manifest"]),
-        available_columns=set(rows[0].keys()),
+        available_columns=set(working_rows[0].keys()),
         method=method,
     )
     splits = rolling_walk_forward_splits(
-        [str(row.get("date")) for row in rows],
+        [str(row.get("date")) for row in working_rows],
         train_date_count=rolling_train_dates,
         test_date_count=rolling_test_dates,
         fold_count=rolling_folds,
@@ -198,8 +205,8 @@ def rolling_scores_for_trial(
     fold_reports: list[dict[str, Any]] = []
     feature_count = 0
     for fold_index, (train_dates, test_dates) in enumerate(splits, start=1):
-        train_rows = rows_for_dates(rows, set(train_dates), label_column=label_column)
-        test_rows = rows_for_dates(rows, set(test_dates), label_column=label_column)
+        train_rows = rows_for_dates(working_rows, set(train_dates), label_column=label_column)
+        test_rows = rows_for_dates(working_rows, set(test_dates), label_column=label_column)
         if not train_rows or not test_rows:
             continue
         _train_scored, test_scored, _top_features, fold_feature_count = train_model(

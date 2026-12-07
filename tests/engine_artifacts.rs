@@ -123,8 +123,15 @@ fn artifact_store_reads_legacy_unversioned_artifacts_and_enforces_schema_ceiling
             .contains("unsupported artifact schema_version")
     );
 
-    // 4. 非法类型的 schema_version（字符串或负数）不能静默绕过上限校验。
-    for bad_version in [json!("2"), json!(-1), json!(1.5), json!({})] {
+    // 4. 非法类型或 0 值的 schema_version 不能静默绕过版本校验（与 Python 口径一致）。
+    for bad_version in [
+        json!(0),
+        json!("2"),
+        json!(-1),
+        json!(1.5),
+        json!(true),
+        json!({}),
+    ] {
         let bad_payload = json!({"schema_version": bad_version, "rows": []});
         store
             .write_atomic(&paths.display_path(), &bad_payload)

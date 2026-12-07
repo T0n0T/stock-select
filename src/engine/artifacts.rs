@@ -163,6 +163,9 @@ impl ArtifactStore {
                     path.display()
                 )
             })?;
+            if version == 0 {
+                anyhow::bail!("invalid artifact schema_version 0 in {}", path.display());
+            }
             if version > u64::from(expected_max_schema) {
                 anyhow::bail!(
                     "unsupported artifact schema_version {version} (max supported {expected_max_schema}) in {}",

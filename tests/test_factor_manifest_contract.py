@@ -142,6 +142,40 @@ class FactorManifestContractTest(unittest.TestCase):
                     self.assertFalse(manifest.is_allowed_numeric(method, raw_name))
             self.assertTrue(manifest.is_allowed_numeric(method, "macd_state_daily_wave_index"))
 
+    def test_method_factor_manifest_caches_numeric_and_categorical_sets(self):
+        manifest = load_factor_manifest()
+        spec = manifest.method_spec("pbm")
+        first_numeric = spec.raw_numeric_column_set()
+        second_numeric = spec.raw_numeric_column_set()
+        self.assertIs(first_numeric, second_numeric)
+        first_cat = spec.categorical_column_set()
+        second_cat = spec.categorical_column_set()
+        self.assertIs(first_cat, second_cat)
+        self.assertEqual(first_numeric & first_cat, frozenset())
+
+        updated = manifest.with_method_raw_factor_columns("pbm", (*spec.raw_factor_columns, "extra_custom_col"))
+        self.assertIn("extra_custom_col", updated.method_spec("pbm").raw_numeric_column_set())
+        self.assertNotIn("extra_custom_col", first_numeric)
+
+        predicate = manifest.numeric_column_predicate("pbm")
+        for col in (
+            "close_to_ma25_pct",
+            "signal",
+            "czsc_status",
+            "market_index_csi300_weighted_idx_macd_bfq_to_close_pct",
+            "market_index_ths_future",
+            "unknown_col",
+        ):
+            self.assertEqual(predicate(col), manifest.is_allowed_numeric("pbm", col), col)
+
+    def test_pyproject_packages_factor_manifest_json(self):
+        import tomllib
+
+        config = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        package_data = config.get("tool", {}).get("setuptools", {}).get("package-data", {})
+        contracts_data = package_data.get("ml.contracts", [])
+        self.assertIn("factor_manifest.json", contracts_data)
+
     def test_synthetic_factors_json_loader_and_dataset_row_preservation(self):
         """Unit test: hand-constructed factors.json payload -> Python loader, dataset builder, and feature manifest."""
         manifest = load_factor_manifest()

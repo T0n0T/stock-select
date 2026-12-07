@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from ml.core.paths import PROJECT_ROOT
+from ml.dataset.labels import LABEL_SCHEMES
 from ml.training.artifacts import build_model_metadata, write_model_artifacts as persist_model_artifacts
 from ml.training.evaluation import grouped_by_date
 from ml.training.features import (
@@ -26,7 +27,7 @@ from ml.training.features import (
 )
 from ml.training.target_utils import as_float, rows_for_dates
 from ml.training.lgbm_ranker import DEFAULT_LABEL_GAIN, train_model_result
-from ml.training.train_lgbm_rank import parse_label_gain, read_dataset
+from ml.training.train_lgbm_rank import apply_label_scheme, parse_label_gain, read_dataset, read_dataset_label_scheme
 from ml.training.trial_params import LIGHTGBM_RANKING_DEFAULTS, trial_report_defaults
 
 
@@ -138,6 +139,7 @@ def export_scores(
     early_stopping_rounds: int = 0,
     seed: int = 17,
     label_column: str = "rank_label_3d",
+    label_scheme: str | None = None,
     method: str = DEFAULT_METHOD,
     categorical_encoding: str = DEFAULT_CATEGORICAL_ENCODING,
     write_model_artifacts: bool = False,
@@ -147,6 +149,14 @@ def export_scores(
     rows = read_dataset(dataset)
     if not rows:
         raise ValueError("dataset is empty")
+    inherited_label_scheme = label_scheme
+    if inherited_label_scheme is None and model_output_dir.is_dir():
+        inherited_label_scheme = load_trial_report_defaults(model_output_dir).get("label_scheme")
+    if inherited_label_scheme is not None:
+        rows = apply_label_scheme(rows, label_column=label_column, label_scheme=str(inherited_label_scheme))
+    effective_label_scheme = (
+        str(inherited_label_scheme) if inherited_label_scheme is not None else read_dataset_label_scheme(dataset)
+    )
     dates = sorted({str(row.get("date")) for row in rows})
     train_dates = {date for date in dates if date < train_end_exclusive}
     score_dates = {date for date in dates if score_start <= date <= score_end}
@@ -223,6 +233,7 @@ def export_scores(
         feature_names=model_result.feature_names,
         lightgbm_feature_names=model_result.lightgbm_feature_names,
         label_column=label_column,
+        label_scheme=effective_label_scheme,
         model_params=model_params,
         feature_selection=load_trial_feature_selection(model_output_dir),
         categorical_encoding=categorical_encoding,
@@ -249,6 +260,8 @@ def export_scores(
         "score_date_count": len({row["date"] for row in score_rows}),
         "score_row_count": len(score_rows),
         "feature_count": model_result.feature_count,
+        "label_column": label_column,
+        "label_scheme": effective_label_scheme,
         "categorical_encoding": categorical_encoding,
         "model_params": model_params,
         "top_features": model_result.top_features[:20],
@@ -286,6 +299,12 @@ def add_parser_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--learning-rate", type=float)
     parser.add_argument("--num-threads", type=int)
     parser.add_argument("--label-column")
+    parser.add_argument(
+        "--label-scheme",
+        choices=LABEL_SCHEMES,
+        default=None,
+        help="固定期限 rank_label_{3,5,10}d 分档口径（默认继承 trial 报告记录，否则保留 CSV 现有标签）",
+    )
     parser.add_argument("--label-gain", type=parse_label_gain)
     parser.add_argument("--lambdarank-truncation-level", type=int)
     parser.add_argument("--boosting-type", choices=["gbdt", "dart"])
@@ -349,6 +368,7 @@ def main_from_args(args: argparse.Namespace) -> int:
         early_stopping_rounds=args.early_stopping_rounds if args.early_stopping_rounds is not None else int(report_defaults.get("early_stopping_rounds", LIGHTGBM_RANKING_DEFAULTS["early_stopping_rounds"])),
         seed=args.seed if args.seed is not None else int(report_defaults.get("seed", LIGHTGBM_RANKING_DEFAULTS["seed"])),
         label_column=args.label_column or str(report_defaults.get("label_column", "rank_label_3d")),
+        label_scheme=args.label_scheme or report_defaults.get("label_scheme"),
         method=args.method,
         categorical_encoding=str(categorical_encoding),
         write_model_artifacts=bool(args.write_model_artifacts),

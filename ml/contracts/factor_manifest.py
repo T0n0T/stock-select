@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from ml.core.methods import validate_method
 
@@ -33,11 +33,28 @@ class MethodFactorManifest:
     training_macd_numeric_columns: tuple[str, ...]
     context_numeric_columns: tuple[str, ...]
     raw_categorical_columns: tuple[str, ...] = ()
+    _categorical_column_set: frozenset[str] = field(init=False, repr=False, compare=False)
+    _raw_numeric_column_set: frozenset[str] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        categorical_set = frozenset(
+            (*self.training_categorical_columns, *self.raw_categorical_columns)
+        )
+        numeric_set = frozenset(
+            (
+                *self.training_macd_numeric_columns,
+                *self.context_numeric_columns,
+                *self.raw_factor_columns,
+            )
+        ).difference(categorical_set)
+        object.__setattr__(self, "_categorical_column_set", categorical_set)
+        object.__setattr__(self, "_raw_numeric_column_set", numeric_set)
+
+    def categorical_column_set(self) -> frozenset[str]:
+        return self._categorical_column_set
 
     def raw_numeric_column_set(self) -> frozenset[str]:
-        return frozenset(
-            (*self.training_macd_numeric_columns, *self.context_numeric_columns, *self.raw_factor_columns)
-        ).difference(self.training_categorical_columns, self.raw_categorical_columns)
+        return self._raw_numeric_column_set
 
 
 @dataclass(frozen=True)
@@ -122,11 +139,22 @@ class FactorManifest:
     def is_index_context_factor_column(self, column: str) -> bool:
         return any(pattern.matches(column) for pattern in self.dynamic_prefix_patterns)
 
+    def numeric_column_predicate(self, method: str) -> Callable[[str], bool]:
+        spec = self.method_spec(method)
+        categorical_set = spec._categorical_column_set
+        numeric_set = spec._raw_numeric_column_set
+        is_dynamic = self.is_index_context_factor_column
+
+        def _is_allowed(column: str) -> bool:
+            return column not in categorical_set and (column in numeric_set or is_dynamic(column))
+
+        return _is_allowed
+
     def is_allowed_numeric(self, method: str, column: str) -> bool:
         spec = self.method_spec(method)
-        if column in spec.training_categorical_columns or column in spec.raw_categorical_columns:
+        if column in spec._categorical_column_set:
             return False
-        return column in spec.raw_numeric_column_set() or self.is_index_context_factor_column(column)
+        return column in spec._raw_numeric_column_set or self.is_index_context_factor_column(column)
 
     def with_method_raw_factor_columns(
         self,

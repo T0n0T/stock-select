@@ -12,7 +12,7 @@ from typing import Any, Sequence
 import numpy as np
 
 from ml.policy.signal_bundle import SignalBundle, SignalRow
-from ml.dataset.schema import is_index_context_factor_column
+from ml.dataset.schema import factor_manifest_for_method, is_index_context_factor_column
 from ml.core.methods import SUPPORTED_METHODS
 from ml.training.artifacts import build_model_metadata, write_adapter_artifacts
 from ml.training.base import _correlation
@@ -22,6 +22,7 @@ from ml.training.features import (
     IDENTITY_COLUMNS,
     LABEL_COLUMNS,
     NON_FEATURE_COLUMNS,
+    categorical_columns_for_method,
     select_feature_columns,
 )
 from ml.training.target_utils import as_float
@@ -515,7 +516,14 @@ class RollingTrainingPipeline:
         output_dir: Path,
         exit_date_column: str = "exit_date",
         as_of_date: str | None = None,
+        method: str | None = None,
     ) -> dict[str, str]:
+        resolved_method = _resolve_production_export_method(rows, method)
+        validate_production_feature_columns(
+            resolved_method,
+            numeric_columns=numeric_columns,
+            categorical_columns=categorical_columns,
+        )
         all_dates = sorted({str(row["date"]) for row in rows})
         eligible_dates = all_dates
         if as_of_date is not None:
@@ -564,6 +572,57 @@ class RollingTrainingPipeline:
             training_recipe=self.recipe.to_dict(),
         )
         return write_adapter_artifacts(fitted.adapter, metadata, output_dir)
+
+
+def _resolve_production_export_method(
+    rows: Sequence[dict[str, Any]],
+    method: str | None,
+) -> str:
+    if method is not None:
+        return method
+    inferred_methods = {
+        str(row.get("method") or "").strip().lower()
+        for row in rows
+        if str(row.get("method") or "").strip()
+    }
+    if len(inferred_methods) == 1:
+        return next(iter(inferred_methods))
+    if len(inferred_methods) > 1:
+        raise ValueError(
+            f"fit_production_model received rows from multiple methods ({', '.join(sorted(inferred_methods))}); "
+            "pass method explicitly"
+        )
+    raise ValueError(
+        "fit_production_model requires method (explicit argument or single-method rows) "
+        "to validate features against factor manifest"
+    )
+
+
+def validate_production_feature_columns(
+    method: str,
+    *,
+    numeric_columns: Sequence[str],
+    categorical_columns: Sequence[str],
+) -> None:
+    """导出生产模型前校验全部特征列均已登记在目标 method 的因子清单中。"""
+    manifest = factor_manifest_for_method(method)
+    invalid_numeric = sorted(
+        {col for col in numeric_columns if not manifest.is_allowed_numeric(method, col)}
+    )
+    if invalid_numeric:
+        raise ValueError(
+            f"production export numeric columns not in factor manifest for method={method!r}: "
+            f"{', '.join(invalid_numeric)} (pass --skip-production-export for research-only features)"
+        )
+    allowed_categorical = categorical_columns_for_method(method)
+    invalid_categorical = sorted(
+        {col for col in categorical_columns if col not in allowed_categorical}
+    )
+    if invalid_categorical:
+        raise ValueError(
+            f"production export categorical columns not in factor manifest for method={method!r}: "
+            f"{', '.join(invalid_categorical)}"
+        )
 
 
 def filter_cross_sectional_numeric_columns(
@@ -642,6 +701,13 @@ def main_from_args(args: argparse.Namespace) -> int:
             preprocess=args.preprocess,
         )
 
+    if not args.skip_production_export:
+        validate_production_feature_columns(
+            args.method,
+            numeric_columns=numeric_columns,
+            categorical_columns=categorical_columns,
+        )
+
     adapter_params: dict[str, Any] = {}
     if args.adapter in ("ridge", "huber"):
         adapter_params["alpha"] = args.alpha
@@ -692,6 +758,7 @@ def main_from_args(args: argparse.Namespace) -> int:
             numeric_columns=numeric_columns,
             categorical_columns=categorical_columns,
             output_dir=args.output_dir,
+            method=args.method,
         )
     (args.output_dir / "rolling_report.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2),

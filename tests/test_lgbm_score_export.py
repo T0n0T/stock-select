@@ -673,6 +673,125 @@ class LgbmScoreExportTest(unittest.TestCase):
         finally:
             rank_dataset_schema.METHOD_RAW_FACTOR_COLUMNS["scm"] = original
 
+    def test_score_export_and_trial_retraining_inherit_label_scheme_from_trial_report(self):
+        import csv
+        import json
+        import tempfile
+        from collections import Counter
+        from ml.cli import main as ml_main
+        from ml.dataset.labels import LABEL_SCHEME_EQUAL_QUARTILE, LABEL_SCHEME_LEGACY, ForwardLabelBuilder
+        from ml.diagnostics.controlled_rerank import load_trial_model_config, rolling_oof_predictions
+        from ml.scoring import score_blends
+        from ml.training.trial_params import trial_config_from_report, trial_report_defaults
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            trial_dir = root / "trial_001"
+            trial_dir.mkdir(parents=True)
+            dataset = root / "rank_dataset.csv"
+
+            raw_rows = []
+            for day_idx, day in enumerate(("2026-01-01", "2026-01-02", "2026-01-03", "2026-01-10")):
+                for idx in range(20):
+                    raw_rows.append({
+                        "date": day,
+                        "code": f"{idx + 1:06d}.SZ",
+                        "env": "strong",
+                        "close_to_ma25_pct": f"{idx * 0.5:.4f}",
+                        "ret3": "" if day == "2026-01-10" else f"{float(idx):.4f}",
+                        "ret5": "" if day == "2026-01-10" else f"{float(idx):.4f}",
+                        "ret10": "" if day == "2026-01-10" else f"{float(idx):.4f}",
+                    })
+            legacy_rows = ForwardLabelBuilder.add_day_relative_labels(raw_rows, label_scheme=LABEL_SCHEME_LEGACY)
+            with dataset.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=list(legacy_rows[0]))
+                writer.writeheader()
+                writer.writerows(legacy_rows)
+
+            (trial_dir / "feature_manifest.json").write_text(
+                json.dumps({"numeric_features": ["close_to_ma25_pct"], "categorical_features": []}),
+                encoding="utf-8",
+            )
+            (trial_dir / "lgbm_rank_report_raw_numeric.json").write_text(
+                json.dumps({
+                    "label_column": "rank_label_3d",
+                    "label_scheme": LABEL_SCHEME_EQUAL_QUARTILE,
+                    "categorical_encoding": "one_hot",
+                    "model_params": {"num_leaves": 9, "min_data_in_leaf": 10, "num_boost_round": 20},
+                }),
+                encoding="utf-8",
+            )
+
+            self.assertEqual(trial_report_defaults(trial_dir).get("label_scheme"), LABEL_SCHEME_EQUAL_QUARTILE)
+            self.assertEqual(trial_config_from_report(trial_dir).get("label_scheme"), LABEL_SCHEME_EQUAL_QUARTILE)
+
+            captured_export_train: list[dict[str, object]] = []
+
+            def fake_export_train(train_rows, score_rows, **_kwargs):
+                captured_export_train.extend(train_rows)
+                return type(
+                    "Result",
+                    (),
+                    {
+                        "train_scored": [{**r, "model_score": 0.1} for r in train_rows],
+                        "test_scored": [{**r, "model_score": 0.5} for r in score_rows],
+                        "top_features": [],
+                        "feature_count": 1,
+                        "model": FakeModel(),
+                        "feature_names": ["close_to_ma25_pct"],
+                        "lightgbm_feature_names": ["close_to_ma25_pct"],
+                        "category_levels": {},
+                        "categorical_code_maps": {},
+                    },
+                )()
+
+            with patch("ml.scoring.export_lgbm_scores.train_model_result", side_effect=fake_export_train):
+                rc = ml_main([
+                    "score", "export-lgbm",
+                    "--method", "pbm",
+                    "--dataset", str(dataset),
+                    "--model-output-dir", str(trial_dir),
+                    "--train-end-exclusive", "2026-01-05",
+                    "--score-start", "2026-01-10",
+                    "--score-end", "2026-01-10",
+                    "--write-model-artifacts",
+                ])
+            self.assertEqual(rc, 0)
+            first_day_train = [r for r in captured_export_train if r["date"] == "2026-01-01"]
+            self.assertEqual(Counter(int(r["rank_label_3d"]) for r in first_day_train), {0: 5, 1: 5, 2: 5, 3: 5})
+            summary = json.loads((trial_dir / "lgbm_scores_summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["label_scheme"], LABEL_SCHEME_EQUAL_QUARTILE)
+            metadata = json.loads((trial_dir / "model_metadata.json").read_text(encoding="utf-8"))
+            self.assertEqual(metadata["label_scheme"], LABEL_SCHEME_EQUAL_QUARTILE)
+
+            # controlled_rerank and score_blends also honor trial label_scheme
+            captured_rerank: list[dict[str, object]] = []
+            cfg = load_trial_model_config("trial_a", trial_dir, rows=legacy_rows, method="pbm")
+            self.assertEqual(cfg.label_scheme, LABEL_SCHEME_EQUAL_QUARTILE)
+            with patch(
+                "ml.diagnostics.controlled_rerank.train_model_result",
+                side_effect=lambda tr, te, **kw: (captured_rerank.extend(tr), fake_export_train(tr, te, **kw))[1],
+            ):
+                rolling_oof_predictions(
+                    legacy_rows[:60], [cfg], rolling_train_dates=2, rolling_test_dates=1, rolling_folds=1, purge_gap=0,
+                )
+            rerank_day1 = [r for r in captured_rerank if r["date"] == "2026-01-01"]
+            self.assertEqual(Counter(int(r["rank_label_3d"]) for r in rerank_day1), {0: 5, 1: 5, 2: 5, 3: 5})
+
+            captured_blend: list[dict[str, object]] = []
+
+            def fake_blend_train(tr, te, **_kw):
+                captured_blend.extend(tr)
+                return ([{**r, "model_score": 0.1} for r in tr], [{**r, "model_score": 0.5} for r in te], [], 1)
+
+            with patch.object(score_blends, "train_model", side_effect=fake_blend_train):
+                score_blends.rolling_scores_for_trial(
+                    legacy_rows[:60], trial_dir=trial_dir, method="pbm",
+                    rolling_train_dates=2, rolling_test_dates=1, rolling_folds=1, purge_gap=0,
+                )
+            blend_day1 = [r for r in captured_blend if r["date"] == "2026-01-01"]
+            self.assertEqual(Counter(int(r["rank_label_3d"]) for r in blend_day1), {0: 5, 1: 5, 2: 5, 3: 5})
+
 
 if __name__ == "__main__":
     unittest.main()

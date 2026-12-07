@@ -27,6 +27,7 @@ def build_model_metadata(
     model_file: str = DEFAULT_MODEL_FILE,
     preprocess: str = DEFAULT_MODEL_PREPROCESS,
     training_recipe: dict[str, Any] | None = None,
+    label_scheme: str | None = None,
 ) -> dict[str, Any]:
     train_dates = sorted({str(row.get("date")) for row in train_rows})
     score_dates = sorted({str(row.get("date")) for row in score_rows})
@@ -54,6 +55,8 @@ def build_model_metadata(
         metadata["feature_selection"] = feature_selection
     if training_recipe is not None:
         metadata["training_recipe"] = training_recipe
+    if label_scheme is not None:
+        metadata["label_scheme"] = label_scheme
     return metadata
 
 

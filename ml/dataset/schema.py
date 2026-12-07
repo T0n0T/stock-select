@@ -88,12 +88,18 @@ METHOD_RAW_FACTOR_COLUMNS = {
 }
 
 
+_METHOD_MANIFEST_CACHE: dict[str, tuple[list[str], FactorManifest]] = {}
+
+
 def factor_manifest_for_method(method: str) -> FactorManifest:
     validated = validate_method(method)
-    return _FACTOR_MANIFEST.with_method_raw_factor_columns(
-        validated,
-        METHOD_RAW_FACTOR_COLUMNS[validated],
-    )
+    current = METHOD_RAW_FACTOR_COLUMNS[validated]
+    cached = _METHOD_MANIFEST_CACHE.get(validated)
+    if cached is not None and cached[0] == current:
+        return cached[1]
+    manifest = _FACTOR_MANIFEST.with_method_raw_factor_columns(validated, current)
+    _METHOD_MANIFEST_CACHE[validated] = (list(current), manifest)
+    return manifest
 
 
 def training_categorical_columns_for_method(method: str) -> list[str]:

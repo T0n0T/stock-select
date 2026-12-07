@@ -160,3 +160,253 @@ class BacktestTuningTest(unittest.TestCase):
                 run_akquant_study(args, Mock())
         self.assertEqual(events[0][0], "search")
         self.assertEqual(events[1], ("holdout", winner["best_params"]))
+
+    def test_fixed_horizon_label_rebuilding_respects_label_scheme(self):
+        from collections import Counter
+        from ml.dataset.labels import LABEL_SCHEME_EQUAL_QUARTILE, LABEL_SCHEME_LEGACY
+
+        rows = [
+            {"date": "2026-01-05", "code": f"S{i:02d}", "ret3": float(i), "rank_label_3d": 0}
+            for i in range(20)
+        ]
+        ends = {("2026-01-05", f"S{i:02d}"): "2026-01-09" for i in range(20)}
+        legacy = training_rows_before(rows, {"2026-01-05"}, "2026-01-12", ends, label_column="rank_label_3d")
+        equal = training_rows_before(
+            rows,
+            {"2026-01-05"},
+            "2026-01-12",
+            ends,
+            label_column="rank_label_3d",
+            label_scheme=LABEL_SCHEME_EQUAL_QUARTILE,
+        )
+        self.assertEqual(Counter(row["rank_label_3d"] for row in legacy), {0: 7, 1: 6, 2: 6, 3: 1})
+        self.assertEqual(Counter(row["rank_label_3d"] for row in equal), {0: 5, 1: 5, 2: 5, 3: 5})
+        with self.assertRaises(ValueError):
+            training_rows_before(
+                rows,
+                {"2026-01-05"},
+                "2026-01-12",
+                ends,
+                label_column="rank_label_3d",
+                label_scheme="unknown_scheme",
+            )
+
+    def test_align_strategy_labels_and_cli_support_explicit_label_scheme(self):
+        from collections import Counter
+        from ml.cli import build_parser
+        from ml.dataset.labels import LABEL_SCHEME_EQUAL_QUARTILE, LABEL_SCHEME_LEGACY
+
+        parser = build_parser()
+        default_args = parser.parse_args(
+            ["tune", "lgbm-rank", "--strategy", "optuna", "--objective", "akquant", "--market-data", "prices.parquet"]
+        )
+        self.assertIsNone(default_args.label_scheme)
+        equal_args = parser.parse_args(
+            [
+                "tune",
+                "lgbm-rank",
+                "--strategy",
+                "optuna",
+                "--objective",
+                "akquant",
+                "--market-data",
+                "prices.parquet",
+                "--label-scheme",
+                LABEL_SCHEME_EQUAL_QUARTILE,
+            ]
+        )
+        self.assertEqual(equal_args.label_scheme, LABEL_SCHEME_EQUAL_QUARTILE)
+
+        try:
+            import pandas as pd
+        except ImportError:
+            self.skipTest("install backtest extra")
+        dates = pd.bdate_range("2026-01-05", periods=8)
+        market = {
+            f"S{i:02d}": pd.DataFrame({"datetime": dates, "open": [10.0, 10.0, 10.0, 10.0, 10.0, 10.0 + i, 10.0, 10.0]})
+            for i in range(20)
+        }
+        base_rows = [{"date": "2026-01-05", "code": f"S{i:02d}"} for i in range(20)]
+        legacy_rows, _ = align_strategy_labels(base_rows, market, holding_days=3)
+        equal_rows, _ = align_strategy_labels(
+            base_rows, market, holding_days=3, label_scheme=LABEL_SCHEME_EQUAL_QUARTILE
+        )
+        self.assertEqual(Counter(row["rank_label_3d"] for row in legacy_rows), {0: 7, 1: 6, 2: 6, 3: 1})
+        self.assertEqual(Counter(row["rank_label_3d"] for row in equal_rows), {0: 5, 1: 5, 2: 5, 3: 5})
+
+    def test_grid_optuna_and_train_and_report_apply_explicit_label_scheme(self):
+        import csv
+        import json
+        import types
+        from collections import Counter
+        from unittest.mock import patch
+        from ml.cli import main as ml_main
+        from ml.dataset.labels import LABEL_SCHEME_EQUAL_QUARTILE, LABEL_SCHEME_LEGACY, ForwardLabelBuilder
+        from ml.training import train_lgbm_rank
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            dataset = root / "rank_dataset.csv"
+            rows = []
+            for day in range(1, 9):
+                day_str = f"2026-01-{day:02d}"
+                for idx in range(20):
+                    rows.append({
+                        "date": day_str,
+                        "code": f"{idx + 1:06d}.SZ",
+                        "env": "strong",
+                        "close_to_ma25_pct": f"{idx * 0.5:.4f}",
+                        "ret3": f"{float(idx):.4f}",
+                        "ret5": f"{float(idx):.4f}",
+                        "ret10": f"{float(idx):.4f}",
+                    })
+            legacy_rows = ForwardLabelBuilder.add_day_relative_labels(rows, label_scheme=LABEL_SCHEME_LEGACY)
+            with dataset.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=list(legacy_rows[0]))
+                writer.writeheader()
+                writer.writerows(legacy_rows)
+
+            captured: list[list[dict[str, object]]] = []
+
+            def fake_train_model_result(train_rows, test_rows, **kwargs):
+                captured.append(list(train_rows))
+                return types.SimpleNamespace(
+                    model=None,
+                    train_scored=[{**row, "model_score": 0.0} for row in train_rows],
+                    test_scored=[{**row, "model_score": 0.0} for row in test_rows],
+                    feature_count=1,
+                    feature_names=["close_to_ma25_pct"],
+                    lightgbm_feature_names=["close_to_ma25_pct"],
+                    category_levels={},
+                    categorical_code_maps={},
+                    top_features=[],
+                    best_iteration=1,
+                )
+
+            with patch.object(train_lgbm_rank, "train_model_result", side_effect=fake_train_model_result):
+                default_report = train_lgbm_rank.train_and_report(
+                    dataset,
+                    root / "out_default",
+                    test_ratio=0.25,
+                    method="pbm",
+                    feature_set="raw_numeric",
+                    label_column="rank_label_3d",
+                    purge_gap=0,
+                    rf_diagnostics=False,
+                    label_scheme=None,
+                )
+                equal_report = train_lgbm_rank.train_and_report(
+                    dataset,
+                    root / "out_equal",
+                    test_ratio=0.25,
+                    method="pbm",
+                    feature_set="raw_numeric",
+                    label_column="rank_label_3d",
+                    purge_gap=0,
+                    rf_diagnostics=False,
+                    label_scheme=LABEL_SCHEME_EQUAL_QUARTILE,
+                )
+
+            first_day_default = [row for row in captured[0] if row["date"] == "2026-01-01"]
+            first_day_equal = [row for row in captured[1] if row["date"] == "2026-01-01"]
+            self.assertEqual(Counter(int(row["rank_label_3d"]) for row in first_day_default), {0: 7, 1: 6, 2: 6, 3: 1})
+            self.assertEqual(Counter(int(row["rank_label_3d"]) for row in first_day_equal), {0: 5, 1: 5, 2: 5, 3: 5})
+            self.assertIsNone(default_report["label_scheme"])
+            self.assertEqual(equal_report["label_scheme"], LABEL_SCHEME_EQUAL_QUARTILE)
+
+            # Missing ret3 must fail loudly rather than silently wiping labels
+            missing_ret_dataset = root / "missing_ret.csv"
+            with missing_ret_dataset.open("w", encoding="utf-8", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=["date", "code", "close_to_ma25_pct", "rank_label_3d"])
+                writer.writeheader()
+                for row in legacy_rows:
+                    writer.writerow({k: row[k] for k in ("date", "code", "close_to_ma25_pct", "rank_label_3d")})
+            with self.assertRaisesRegex(ValueError, "ret3"):
+                train_lgbm_rank.train_and_report(
+                    missing_ret_dataset,
+                    root / "out_missing",
+                    test_ratio=0.25,
+                    method="pbm",
+                    feature_set="raw_numeric",
+                    label_column="rank_label_3d",
+                    purge_gap=0,
+                    rf_diagnostics=False,
+                    label_scheme=LABEL_SCHEME_EQUAL_QUARTILE,
+                )
+
+            # Grid CLI forwards --label-scheme and records it in tuning_summary.json
+            grid_calls: list[dict[str, object]] = []
+            dummy_report = {"metrics": {"test": {"top3_ret3_le_0_rate": 0.0}}, "rolling_summary": {"test_avg": {}}}
+
+            def capture_grid(_dataset, _out_dir, **kwargs):
+                grid_calls.append(kwargs)
+                return dummy_report
+
+            grid_out = root / "grid_out"
+            with patch.object(train_lgbm_rank, "train_and_report", side_effect=capture_grid):
+                rc = ml_main([
+                    "tune", "lgbm-rank", "--strategy", "grid", "--method", "pbm",
+                    "--dataset", str(dataset), "--output-root", str(grid_out),
+                    "--max-trials", "1", "--skip-rf-diagnostics",
+                    "--label-scheme", LABEL_SCHEME_EQUAL_QUARTILE,
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(grid_calls[0]["label_scheme"], LABEL_SCHEME_EQUAL_QUARTILE)
+            grid_summary = json.loads((grid_out / "tuning_summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(grid_summary["label_scheme"], LABEL_SCHEME_EQUAL_QUARTILE)
+
+            # Plain Optuna CLI (objective=default) also forwards --label-scheme and records it
+            optuna_calls: list[dict[str, object]] = []
+
+            def capture_optuna(_dataset, _out_dir, **kwargs):
+                optuna_calls.append(kwargs)
+                return dummy_report
+
+            class _FakeTrial:
+                number = 0
+                params: dict[str, object] = {}
+
+                def suggest_categorical(self, name, choices):
+                    value = choices[0]
+                    self.params[name] = value
+                    return value
+
+                def suggest_float(self, name, low, high, **kwargs):
+                    self.params[name] = low
+                    return low
+
+                def set_user_attr(self, _name, _value):
+                    pass
+
+            class _FakeStudy:
+                study_name = "test"
+                best_trial = None
+                best_value = 0.0
+                best_params: dict[str, object] = {}
+
+                def optimize(self, fn, n_trials):
+                    trial = _FakeTrial()
+                    self.best_value = fn(trial)
+                    self.best_trial = trial
+                    self.best_params = dict(trial.params)
+
+            fake_optuna = types.SimpleNamespace(
+                __version__="3.0.0",
+                samplers=types.SimpleNamespace(TPESampler=lambda seed=None: object()),
+                create_study=lambda **_kwargs: _FakeStudy(),
+            )
+            optuna_out = root / "optuna_out"
+            with (
+                patch("ml.tuning.optuna_search.require_optuna", return_value=fake_optuna),
+                patch.object(train_lgbm_rank, "train_and_report", side_effect=capture_optuna),
+            ):
+                rc = ml_main([
+                    "tune", "lgbm-rank", "--strategy", "optuna", "--objective", "default",
+                    "--method", "pbm", "--dataset", str(dataset), "--output-root", str(optuna_out),
+                    "--max-trials", "1", "--skip-rf-diagnostics",
+                    "--label-scheme", LABEL_SCHEME_EQUAL_QUARTILE,
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(optuna_calls[0]["label_scheme"], LABEL_SCHEME_EQUAL_QUARTILE)
+            optuna_summary = json.loads((optuna_out / "tuning_summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(optuna_summary["label_scheme"], LABEL_SCHEME_EQUAL_QUARTILE)

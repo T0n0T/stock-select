@@ -21,7 +21,6 @@ from .schema import (
     factor_manifest_for_method,
     format_csv_value,
     infer_listing_board,
-    is_allowed_numeric_column,
     normalize_env,
     supports_dataset_column,
 )
@@ -29,6 +28,7 @@ from .labels import as_float, round4
 
 
 ExternalFeatureKey = tuple[str, str]
+MAX_SELECTION_ARTIFACT_SCHEMA_VERSION = 1
 
 
 class CandidateFactorLoader:
@@ -53,10 +53,21 @@ class CandidateFactorLoader:
 
     def _read_selection_payload(self, path: Path) -> dict[str, Any] | None:
         artifact = self.read_json(path)
-        if artifact is None or "schema_version" not in artifact or "payload" not in artifact:
-            return artifact
-        payload = artifact["payload"]
-        return payload if isinstance(payload, dict) else None
+        if artifact is None:
+            return None
+        version = artifact.get("schema_version")
+        if version is not None:
+            if (
+                isinstance(version, bool)
+                or not isinstance(version, int)
+                or version < 1
+                or version > MAX_SELECTION_ARTIFACT_SCHEMA_VERSION
+            ):
+                return None
+        if "schema_version" in artifact and "payload" in artifact:
+            payload = artifact["payload"]
+            return payload if isinstance(payload, dict) else None
+        return artifact
 
     @staticmethod
     def selection_dirs(runtime_root: Path, method: str, start_date: str, end_date: str, *, intraday: bool = False) -> list[Path]:
@@ -385,7 +396,7 @@ class CandidateFactorLoader:
         method: str = DEFAULT_METHOD,
     ) -> tuple[dict[ExternalFeatureKey, dict[str, Any]], list[str]]:
         feature_paths = [paths] if isinstance(paths, Path) else list(paths)
-        manifest = factor_manifest_for_method(method)
+        is_allowed_numeric = factor_manifest_for_method(method).numeric_column_predicate(method)
         rows: dict[ExternalFeatureKey, dict[str, Any]] = {}
         warnings: list[str] = []
 
@@ -395,6 +406,13 @@ class CandidateFactorLoader:
                 continue
             with path.open("r", encoding="utf-8", newline="") as handle:
                 reader = csv.DictReader(handle)
+                allowed_columns = list(
+                    dict.fromkeys(
+                        column
+                        for column in (reader.fieldnames or ())
+                        if column and is_allowed_numeric(column)
+                    )
+                )
                 for row_index, raw_row in enumerate(reader, start=2):
                     row_date = str(raw_row.get("date") or raw_row.get("trade_date") or "").strip()
                     code = str(raw_row.get("code") or raw_row.get("symbol") or raw_row.get("ts_code") or "").strip()
@@ -402,10 +420,8 @@ class CandidateFactorLoader:
                         warnings.append(f"invalid_external_feature_key:{path}:{row_index}")
                         continue
                     values: dict[str, Any] = {}
-                    for column, raw_value in raw_row.items():
-                        if not manifest.is_allowed_numeric(method, column):
-                            continue
-                        value = as_float(raw_value)
+                    for column in allowed_columns:
+                        value = as_float(raw_row.get(column))
                         if value is None:
                             continue
                         values[column] = value
@@ -423,8 +439,9 @@ class CandidateFactorLoader:
         features = external_features_by_key.get((str(row.get("date") or ""), str(row.get("code") or "")))
         if not features:
             return
+        is_allowed_numeric = factor_manifest_for_method(method).numeric_column_predicate(method)
         for key, value in features.items():
-            if is_allowed_numeric_column(method, key) and format_csv_value(value) != "":
+            if is_allowed_numeric(key) and format_csv_value(value) != "":
                 row[key] = value
 
     def fetch_price_rows(

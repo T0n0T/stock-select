@@ -1,7 +1,7 @@
 # Python 与 Rust 架构改进计划
 
 日期：2026-12-06  
-状态：2026-12-06 审查基线。阶段一至阶段六已于 2026-12-07 完成验收，待推进阶段七。
+状态：2026-12-06 审查基线。阶段一至阶段七已于 2026-12-07 全部完成验收。
 
 ## 目标
 
@@ -13,7 +13,7 @@
 
 当前分层总体可继续沿用：Rust 负责行情读取、候选筛选、因子计算和生产推理；Python 负责数据集构建、训练、验证和回测。DuckDB 数据访问已拆为 `client`、`sql`、`mapper`、`repository` 等模块。Rust 因子路径已有 `StockHistoryView`、`FactorProfile`、`FactorFamily`、`FactorPipeline` 和 `FactorWriter`，模型侧已有批量 `RankingModel::score_batch` 与格式分发。Python 已有共享 `FactorManifest`、`RankDatasetBuilder`、`RankModelAdapter` 和折内预处理协议。Selection 产物也已有 `ArtifactEnvelope` 与 `ArtifactStore`。
 
-建议保持这些边界，不再按旧设计稿整体重建对象架构。截至 2026-12-07，阶段一至阶段六已完成：因子计算声明与 `FactorManifest` 已形成可验证闭环，真实 Rust 产物到 Python 的跨语言 parity golden 已落地，Python 训练与数据集选列已统一收口至 `FactorManifest`，静态 `FactorFamily` / `FactorProfile` / `FactorEnricher` 注册目录与 `FactorWriter` 覆盖边界已通过契约测试固化，方法策略边界（`MethodSpec::entry_policy_default` 与 `post_rerank`）、LightGBM/`linear_json` 格式分发与旧版 metadata 兼容、selection artifact 的旧版读取/schema 上限/SHA-256 溯源/原子写均已收口验证，阶段六亦已基于真实 `2026-12-03` 单日全市场基线完成候选作用域流式 Parquet 读取、单遍分组历史注入与 `StockHistoryView` 借用零拷贝三项局部优化并通过逐字节 parity 验证。接下来重点推进阶段七（标签口径独立决策与架构文档同步）。`src/main.rs` 和 `src/factors/registry.rs` 仍较大，但单凭文件行数不足以支持机械拆分；应按命令职责和可测试边界逐步整理。
+建议保持这些边界，不再按旧设计稿整体重建对象架构。截至 2026-12-07，阶段一至阶段七已全部完成：因子计算声明与 `FactorManifest` 已形成可验证闭环，真实 Rust 产物到 Python 的跨语言 parity golden 已落地，Python 训练与数据集选列已统一收口至 `FactorManifest`，静态 `FactorFamily` / `FactorProfile` / `FactorEnricher` 注册目录与 `FactorWriter` 覆盖边界已通过契约测试固化，方法策略边界（`MethodSpec::entry_policy_default` 与 `post_rerank`）、LightGBM/`linear_json` 格式分发与旧版 metadata 兼容、selection artifact 的旧版读取/schema 上限/SHA-256 溯源/原子写均已收口验证，阶段六基于真实 `2026-12-03` 单日全市场基线完成候选作用域流式 Parquet 读取、单遍分组历史注入与 `StockHistoryView` 借用零拷贝三项局部优化并通过逐字节 parity 验证，阶段七亦已完成固定期限 `quartile_labels` / `label_scheme` 口径独立决策与量化评估、架构文档更新及历史设计稿状态归档。`src/main.rs` 和 `src/factors/registry.rs` 仍较大，但单凭文件行数不足以支持机械拆分；应按命令职责和可测试边界逐步整理。
 
 ### 因子注册边界
 
@@ -180,8 +180,9 @@ flowchart LR
   1. **候选作用域流式 Parquet 读取器**：在 [market_state.rs](../../../src/factors/market_state.rs) 新增 `MarketStateByDateAccumulator::observe_values`，在 [cache.rs](../../../src/cache.rs) 新增 `PreparedSelectionCache` 与 `load_prepared_selection_cache_for_mode`（Pass 1 用 `ProjectionMask` 投影 ≤10 列流式完成全市场状态聚合与完整元数据/行数/窗口校验，Pass 2 按命中 Row Group 仅解码候选股，`.context.parquet` 全行校验并仅向候选股合并上下文列），接入 [run.rs](../../../src/engine/run.rs) 与 [main.rs](../../../src/main.rs)（`resolve_prepared_market_environment`），保持 `load_prepared_dataset_for_mode` 与无缓存 DB 回退路径不变；
   2. **单遍分组历史注入**：在 [cache.rs](../../../src/cache.rs) 新增 `history_payloads_by_code` 替代 `inject_prepared_history_if_available` 中的逐票 $O(C \times N)$ 线性扫描（`pbm` 从 `834.36 ms` 降至全量 `107.02 ms` / 候选作用域 `53.54 ms`）；
   3. **`StockHistoryView` 借用零拷贝与 `ma25_semantic` 去重**：在 [history.rs](../../../src/factors/history.rs)、[macd_trend_state.rs](../../../src/factors/macd_trend_state.rs)、[macd.rs](../../../src/factors/macd.rs)、[czsc.rs](../../../src/factors/czsc.rs)、[semantic.rs](../../../src/factors/semantic.rs) 与 [family.rs](../../../src/factors/family.rs) 移除借用路径上的 `as_input_rows()` 物化与 `ma25_semantic` 双次 `prepared_rows`/MACD 分类，`pbm` 借用路径从 `120.85 ms` 降至 `27.53 ms`（4.39×，Owned 从 `62.61 ms` 降至 `27.91 ms`，`ma25_semantic` 从 `37.10 ms` 降至 `1.22 ms`）。
-  - **独立进程端到端 `run_selection` 收益**：`pbm`（29 候选）中位耗时 `10,104.6 ms -> 1,135.1 ms`（8.90×，-88.8%）、峰值内存 `5,937.6 MiB -> 335.6 MiB`（-94.3%）；`scm`（4 候选，本地缓存 CYQ）`9,290.0 ms -> 724.7 ms`（12.82×，-92.2%）、峰值内存 `6,111.5 MiB -> 280.8 MiB`（-95.4%）。
-  - **100% 逐字节 Parity**：`pbm` 与 `scm` 的 `candidates.json`、`factors.json`、`ranked.json`、`feature_vectors.json`、`display.json` 优化前后 SHA-256 逐字节完全一致。
+  - **独立进程端到端 `run_selection` 收益（对齐生产默认 `TurnoverTop(5000)` 池，`27c292f` 基线 vs 当前实现含并发快照句柄绑定）**：`pbm`（27 候选，与生产 `candidates/2026-12-03.pbm.json` 100% 一致）中位耗时 `10,716.5 ms -> 1,129.8 ms`（9.49×，-89.5%）、峰值内存 `6,108.2 MiB -> 331.7 MiB`（-94.6%）；`scm`（4 候选，本地缓存 CYQ）`9,859.6 ms -> 736.6 ms`（13.39×，-92.5%）、峰值内存 `6,108.3 MiB -> 281.7 MiB`（-95.4%）；`b2` 当日 `0` 候选。
+  - **并发一致性加固**：`src/cache.rs` 所有 prepared 写路径改为临时文件原子 `rename` 并在主/上下文 Parquet footer 与 `meta.json` 写入同代 `stock_select_snapshot_id` / `has_context_file`；`open_consistent_prepared_cache_snapshot` 校验三文件句柄 `FileIdentity` 与跨文件 `snapshot_id` 一致性且全程复用绑定句柄，彻底杜绝并发 `screen --recompute` 跨 pass 或部分发布窗口混拼两代快照（同时兼容无 `snapshot_id` 旧缓存）。
+  - **100% 逐字节 Parity**：`pbm`（27 候选）与 `scm`（4 候选）的 `candidates.json`、`factors.json`、`ranked.json`、`feature_vectors.json`、`display.json` 优化前后 SHA-256 逐字节完全一致。
 - **未达标项明确保持现状**：模型推理（`< 1.3 ms`）、产物写入（`< 35 ms`）、`db_extras`/`FactorWriter` 合并（`8–9.5 ms`）、Polars/二进制重写与 DB 流式重算（`70.64 s`，每日一次）均不改动。
 - TDD 验证记录：按 2 步先红后绿执行——（1）先在 [prepared_cache.rs](../../../tests/prepared_cache.rs) 新增多股 `load_prepared_selection_cache_for_mode` 完整一致性、空候选与异常元数据/上下文拒绝及 `history_payloads_by_code` 回归复现编译红灯，实现流式读取与单遍注入并接入 `run.rs`/`main.rs` 转绿；（2）先在 [pipeline.rs](../../../src/factors/pipeline.rs) 新增 `borrowed_pipeline_avoids_input_row_materialization_and_matches_owned_for_all_methods` 复现借用路径触发 `as_input_rows()` 物化红灯，完成零拷贝 `StockHistoryView` 适配与 `semantic` 去重后全绿。
 
@@ -195,6 +196,22 @@ flowchart LR
 - 清理旧设计稿中的“db.rs 未拆分”“上下文动态列丢失”“模型仅 LightGBM”等过时状态描述，或标为历史方案并指向本计划。
 
 **验收标准：** 标签方案有版本、兼容策略和影响说明；架构文档与源码入口一致；历史设计稿不会被误读为当前待实施状态。
+
+**阶段七实现记录（2026-12-07）**
+
+- **标签口径独立决策与实证量化**：
+  - 全面盘点 `quartile_labels`、`label_scheme`、`exit_quartile_labels` 及生产训练目标：当前 `v13` 三方法 `rank_dataset.csv`（`2024-01-02..2026-11-30`，`pbm` 10,902 行 / `scm` 12,952 行 / `b2` 19,332 行）均 100% 为 `legacy_35_65_95`；切换至 `equal_quartile_v1` 会使 **37.62%–42.93%** 样本 `rank_label_3d` 档位翻转（3 档占比由 `3.55%–6.18%` 升至 `22.67%–23.69%`）。
+  - 5 折滚动 LightGBM `lambdarank` 对照实验（120d/20d, purge=4, `raw_numeric`）表明切换后三方法并非单调占优（`pbm` RankIC `0.0259 -> 0.0219` / Top3 `-0.4053% -> -0.4224%`；`scm` `-0.0984 -> -0.0316` / `-0.0792% -> +0.1459%`；`b2` `0.0173 -> 0.0155` / `+0.0732% -> +0.5064%`），且生产推荐主轨 `train rolling`（`Ridge` / `ICIR`）直接回归连续 `exit_net_return`，不受固定期限分档影响；规则退出排序 `rank_label_exit` 继续独立使用同收益同档的等四分位 `exit_quartile_labels`。
+  - **正式决策**：保持固定期限 `--label-scheme` 在 `dataset build` 与 `akquant` 调参默认值为 `legacy_35_65_95` 以保证历史数据集与旧实验可复现；`tune lgbm-rank`（`grid` / 默认 `optuna` / `akquant`）与 `train lgbm-rank` 均支持显式传入 `--label-scheme equal_quartile_v1` 并按实际回算生效与落盘 `label_scheme`（不传时 `grid`/默认 `optuna` 保留 CSV 现有标签，`akquant` 回落 `legacy_35_65_95`）；详见 [model.md](../../model.md#2-构建训练集)。
+- **架构文档与历史设计稿同步**：
+  - 同步更新 [architecture.md](../../architecture.md)：按阶段一至六实际源码刷新子命令清单（补齐 `clean-intraday`、`model-predict`、`factor-manifest`、`market-regime`）、运行时架构全图（排序赋 `model_rank` 后再执行 `EntryPolicy`）、数据流与跨语言契约图、双模型格式（`linear_json` / `lightgbm_text`）、静态 `FactorPipeline` / 需求驱动 `FactorEnricher` / `FactorManifest` 单一真源 / `PreparedSelectionCache` 流式读取与 `ArtifactStore` 边界，移除已完成的 `src/db.rs` 拆分待办并同步阶段六 Polars 基准结论。
+  - 为历史设计稿 [2026-12-04-architecture-object-refactor-design.md](../specs/2026-12-04-architecture-object-refactor-design.md) 与 [pbm-plan-a-modeling-and-refactor.md](../../pbm-plan-a-modeling-and-refactor.md) 顶部/章节补充明确的 2026-12-07 历史归档与已落地项说明，避免被误读为当前待办；同步更新 [roadmap.md](../../roadmap.md)（标记阶段七完成并移除已完成的 `db.rs` 拆分待办）。
+- **全阶段独立复审收口修复（2026-12-07）**：
+  - 阶段三：`train rolling --numeric-columns` 与公开 `RollingTrainingPipeline.fit_production_model()` 均强制通过 `validate_production_feature_columns` 校验目标 method 的 `FactorManifest`（省略 `method` 时自动从单方法样本行推断，无 method 声明则显式报错，绝不静默跳过；CLI `--skip-production-export` 保留研究列放行）；`MethodFactorManifest` 预计算缓存 `frozenset`、`FactorManifest.numeric_column_predicate` 收敛单一真源判据并消除 `loader.py` 规则重复、`schema.py` 缓存方法 Manifest 视图，将 `120×250` PBM 外部 CSV 读取/合并耗时从 `209 ms / 431 ms` 恢复至 `5.15 ms / 8.79 ms`；
+  - 阶段五：`review-merge` 保留原 `display.json` 验证信封（`schema_version` / `provenance`）并原子写回；Rust `ArtifactStore::read_validated_path` 与 Python `CandidateFactorLoader._read_selection_payload` 统一对齐版本契约（兼容旧版缺失及 `schema_version: null` 的扁平/嵌套 `payload`，双方一致拒绝 `0`、非法类型与超上限未来版本）；
+  - 阶段六：`src/cache.rs` 以原子写 + 跨文件 `stock_select_snapshot_id` 校验 + 句柄绑定彻底消除并发两代混读（覆盖仅替换主文件/上下文文件的部分发布窗口），[bench_single_day.rs](../../../examples/bench_single_day.rs) 对齐生产默认 `TurnoverTop(5000)` 股票池并完成同输入重测与 100% SHA-256 parity；
+  - 阶段七与打包：`grid`/默认 `optuna`/`train lgbm-rank` 落实 `--label-scheme`，且下游 `trial_params.py` / `score export-lgbm` / `controlled_rerank.py` / `score_blends.py` 均完整继承并应用 trial 报告中的 `label_scheme` 并写入摘要与 `model_metadata.json`；`architecture.md` 修正排序→开仓门控与 `factors.json` 双路径落盘顺序、`model.md` 补齐 `review-only` / `box_mid_position_120d_pct` 契约说明、`pyproject.toml` 将 `ml/contracts/factor_manifest.json` 纳入 wheel `package-data` 并验证打包。
+- TDD 验证记录：所有阶段七与收口修复均按先红后绿补齐自动化测试（[cache.rs](../../../src/cache.rs)、[engine_artifacts.rs](../../../tests/engine_artifacts.rs)、[cli_review_flow.rs](../../../tests/cli_review_flow.rs)、[test_rolling_training_pipeline.py](../../../tests/test_rolling_training_pipeline.py)、[test_factor_manifest_contract.py](../../../tests/test_factor_manifest_contract.py)、[test_dataset_labels_and_loader.py](../../../tests/test_dataset_labels_and_loader.py)、[test_backtest_tuning.py](../../../tests/test_backtest_tuning.py)、[test_lgbm_score_export.py](../../../tests/test_lgbm_score_export.py)、[test_ml_documentation.py](../../../tests/test_ml_documentation.py)）。
 
 ## 推进顺序与变更约束
 

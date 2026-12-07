@@ -544,6 +544,114 @@ fn review_merge_does_not_read_raw_response_outside_llm_raw_dir() {
 }
 
 #[test]
+fn review_merge_preserves_display_schema_version_and_provenance() {
+    let temp = tempfile::tempdir().unwrap();
+    let run_dir = temp.path().join("select/2026-05-25.pbm");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let expected_provenance = json!({
+        "factor_library_version": "rust-factor-library-v13",
+        "prepared_schema_version": 8,
+        "model_sha256": "a".repeat(64),
+        "routing_manifest_sha256": "b".repeat(64),
+        "routed_model_sha256": {
+            "fallback": "c".repeat(64),
+            "strong": "d".repeat(64)
+        }
+    });
+    std::fs::write(
+        run_dir.join("display.json"),
+        serde_json::to_vec_pretty(&json!({
+            "schema_version": 1,
+            "method": "pbm",
+            "artifact_key": "2026-05-25",
+            "provenance": expected_provenance,
+            "rows": [
+                {"code": "000001.SZ", "name": "测试一", "industry": "银行", "model_rank": 1, "model_score": 0.7, "llm_action": null, "llm_risk_flags": []}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 1. 空标注执行 review-merge，也必须保留 schema_version 与 provenance。
+    std::fs::write(
+        run_dir.join("llm_annotations.json"),
+        serde_json::to_vec_pretty(&json!({
+            "method": "pbm",
+            "artifact_key": "2026-05-25",
+            "rows": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut empty_cmd = Command::cargo_bin("stock-select-rs").unwrap();
+    empty_cmd.current_dir(temp.path()).env_remove("DUCKDB_PATH");
+    empty_cmd
+        .args([
+            "review-merge",
+            "--runtime-root",
+            temp.path().to_str().unwrap(),
+            "--pick-date",
+            "2026-05-25",
+            "--method",
+            "pbm",
+        ])
+        .assert()
+        .success();
+
+    let after_empty: Value =
+        serde_json::from_slice(&std::fs::read(run_dir.join("display.json")).unwrap()).unwrap();
+    assert_eq!(after_empty["schema_version"], 1);
+    assert_eq!(after_empty["method"], "pbm");
+    assert_eq!(after_empty["artifact_key"], "2026-05-25");
+    assert_eq!(after_empty["provenance"], expected_provenance);
+    assert_eq!(after_empty["rows"][0]["llm_action"], Value::Null);
+
+    // 2. 写入非空标注后再次 review-merge，既合入标注又完整保留信封与 provenance。
+    std::fs::write(
+        run_dir.join("llm_annotations.json"),
+        serde_json::to_vec_pretty(&json!({
+            "method": "pbm",
+            "artifact_key": "2026-05-25",
+            "rows": [
+                {
+                    "code": "000001.SZ",
+                    "llm_action": "KEEP",
+                    "llm_confidence": 0.9,
+                    "llm_risk_flags": ["high_volatility"],
+                    "llm_comment": "结构完整"
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut merge_cmd = Command::cargo_bin("stock-select-rs").unwrap();
+    merge_cmd.current_dir(temp.path()).env_remove("DUCKDB_PATH");
+    merge_cmd
+        .args([
+            "review-merge",
+            "--runtime-root",
+            temp.path().to_str().unwrap(),
+            "--pick-date",
+            "2026-05-25",
+            "--method",
+            "pbm",
+        ])
+        .assert()
+        .success();
+
+    let after_merge: Value =
+        serde_json::from_slice(&std::fs::read(run_dir.join("display.json")).unwrap()).unwrap();
+    assert_eq!(after_merge["schema_version"], 1);
+    assert_eq!(after_merge["method"], "pbm");
+    assert_eq!(after_merge["artifact_key"], "2026-05-25");
+    assert_eq!(after_merge["provenance"], expected_provenance);
+    assert_eq!(after_merge["rows"][0]["llm_action"], "KEEP");
+    assert_eq!(after_merge["rows"][0]["llm_comment"], "结构完整");
+}
+
+#[test]
 fn completions_generates_requested_shell_script() {
     let temp = tempfile::tempdir().unwrap();
     let mut cmd = Command::cargo_bin("stock-select-rs").unwrap();

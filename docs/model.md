@@ -55,15 +55,21 @@ uv run stock-select-ml dataset build \
 - 从 DB 获取未来收益作为 label，口径与 AKQuant 成交对齐：信号日 `t` 收盘后排名，`t+1` 开盘买入，持有 `H` 个交易日后在 `t+H+1` 开盘卖出，因此 `retH = open_qfq(t+H+1) / open_qfq(t+1) - 1`。例如 Top3 持有 3 日的回测收益对应 `ret3`。
 - `ret3/ret5/ret10` 都按上述买入和退出时点计算；`max_drawdown_5d` 用买入日起 5 个交易日的 qfq 最低价相对买入开盘价计算。标签记录毛收益，佣金、税费和整手成交由 AKQuant 回测处理。
 - `stock_stk_factor_pro` 的标签行情使用 `open_qfq` / `low_qfq`，读取时显式标记 `price_basis=qfq`，直接按同基准价格计算收益和最低价回撤，不再乘一次 `adj_factor`。标签输入必须明确标记 `price_basis=qfq`，未标记、原始行情或混用价格基准均报错。修正此口径后必须重建 dataset 和日内分档标签，旧报告的收益统计不能直接沿用。
-- 每个交易日独立排序，生成分档标签。当前实现按收益升序索引计算 `floor(index * 3 / (count - 1))`，不等同于严格四分位；例如 20 只股票的 0/1/2/3 档数量为 7/6/6/1。最高档通常仅覆盖当日收益第一名。此口径与原先四等分说明存在差异，下一轮标签实验应优先修正或明确设计意图。
+- **固定期限分档标签口径决策（2026-12-07 阶段七固化）**：`dataset build` 与 `tune lgbm-rank --objective akquant` 均通过显式版本化参数 `--label-scheme` 控制 `rank_label_{3,5,10}d` 分档口径，**默认保持 `legacy_35_65_95`**（兼容历史数据集与旧 `lambdarank` 实验），显式切换为 **`equal_quartile_v1`** 时启用四等分位（`index * 4 // count`）；规则退出标签 `rank_label_exit` 继续使用同收益同档的等四分位 `exit_quartile_labels`，而当前推荐主轨 `train rolling`（`Ridge` / `ICIR`）直接回归连续 `exit_net_return`（日内去 Beta + 95% 截尾），**不受 `label_scheme` 影响**。
 
-| label | 当前分档 | 含义 |
-|-------|----------|------|
-| 3 | 最高一名（多股票日） | 相应期限收益最高 |
-| 2 | 最高一名以下的上段 | |
-| 1 | 中段 | |
-| 0 | 下段 | |
+| `label_scheme` | 适用列 | 分档公式（升序索引 `0..count-1`） | 20 股分布 | 默认与兼容策略 |
+| --- | --- | --- | --- | --- |
+| `legacy_35_65_95` | `rank_label_{3,5,10}d` | `floor(index * 3 / (count - 1))`（单股为 `3`） | `7 / 6 / 6 / 1`（最高档仅覆第 1 名） | **默认**；保证现有 `rank_dataset.csv` 与历史 `lambdarank` 基准 100% 可复现 |
+| `equal_quartile_v1` | `rank_label_{3,5,10}d` | `index * 4 // count` | `5 / 5 / 5 / 5` | 显式 `--label-scheme equal_quartile_v1` 启用，并在 `dataset_summary.json` / `split.json` 记录 `label_scheme` |
+| `exit_quartile_labels` | `rank_label_exit` | `min(3, int(((i+end-1)/2) * 4 / count))`（同收益同档） | `5 / 5 / 5 / 5` | 规则退出专用，不受固定期限 `--label-scheme` 影响 |
 
+- **实证量化影响（`2024-01-02..2026-11-30` `v13` 全量数据集，5 折滚动 120d/20d, purge=4, LightGBM `lambdarank`）**：
+  - 现有 3 个方法的 `rank_dataset.csv` 均 100% 与 `legacy_35_65_95` 一致；若切换至 `equal_quartile_v1`，将导致 **37.62%–42.93%** 的样本 `rank_label_3d` 档位翻转，其中 3 档占比从 `3.55%–6.18%` 升至 `22.67%–23.69%`。
+  - 对照训练结果（`rank_ic_ret3` / `top3_ret3_mean` / `ndcg_at_3`）：
+    - `pbm`（10,902 行，翻转 37.62%）：`legacy` `0.0259 / -0.4053% / 0.5495` vs `equal` `0.0219 / -0.4224% / 0.5567`；
+    - `scm`（12,952 行，翻转 39.57%）：`legacy` `-0.0984 / -0.0792% / 0.5463` vs `equal` `-0.0316 / +0.1459% / 0.5624`；
+    - `b2`（19,332 行，翻转 42.93%）：`legacy` `0.0173 / +0.0732% / 0.5366` vs `equal` `0.0155 / +0.5064% / 0.5701`。
+  - 结论：切默认口径会静默破坏历史数据集与旧基准可比性，且三方法指标并非单调占优、生产主轨已转向连续 `exit_net_return` 回归；因此**维持 `legacy_35_65_95` 为默认**，要求新 `lambdarank` 实验若需等分位须显式传入 `--label-scheme equal_quartile_v1` 并单独标注版本，不得静默改写既有数据集或旧模型对比口径。
 - 输出 CSV 到 `diagnostics/ml/<method>/rank_dataset.csv`
 
 ### 3. 训练
@@ -219,7 +225,7 @@ SCM 可在模型元数据中保存 `score_entry_policy`，将开仓门槛与 `mo
 
 ## factors.json 训练特征契约
 
-`factors.json` 的 `rows[].factors` 保存计算结果、公开数据库输入和兼容别名。各方法的训练候选列由 Rust 导出的 Manifest 确定。公开输入即使出现在某行中，也需要命中该方法的静态列或数值上下文前缀才能作为因子进入训练。流水线移除 `trend_structure`、`price_position`、`volume_behavior`、`previous_abnormal_move`、`weekly_daily_combo_score`、`total_score` 和 `verdict` 等评审字段。
+`factors.json` 的 `rows[].factors` 保存计算结果、公开数据库输入和兼容别名。各方法的训练候选列由 Rust 导出的 Manifest 确定。公开输入即使出现在某行中，也需要命中该方法的静态列或数值上下文前缀才能作为因子进入训练。流水线移除 `trend_structure`、`price_position`、`volume_behavior`、`previous_abnormal_move`、`weekly_daily_combo_score`、`total_score` 和 `verdict` 等 `review-only` 评审字段，仅保留如 `close_to_ma25_pct`、`box_mid_position_120d_pct` 等已登记在 Manifest 中的可训练特征列。
 
 B2 的 `macd_phase`、`daily_macd_wave_index`、`weekly_macd_wave_index` 是训练专用 MACD 数值列。日、周 MACD 阶段、波段及组合这五个类别在 B2 使用 `daily_macd_phase_type` 等短名，在 SCM、PBM 使用对应的 `macd_state_*` 名称。B2 的原始列保留这五个长名用于兼容。三种方法都支持 `signal`、`czsc_status` 等类别，以及 `market_index_`、`sw_l2_main_index_`、`sw_l2_main_moneyflow_` 开头的数值上下文列。动态列名含 `ths` 时排除，匹配忽略大小写。完整有序清单见 [factor_manifest.json](../ml/contracts/factor_manifest.json)。
 

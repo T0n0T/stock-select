@@ -1031,7 +1031,15 @@ fn write_empty_review_task_artifacts(
 fn run_review_merge_command(args: ArtifactCommandArgs) -> anyhow::Result<()> {
     let (runtime_root, paths, artifact_key, _pick_date) =
         resolve_artifact_command_paths(&args, "review-merge")?;
-    let mut rows = read_display_rows(&paths)?;
+    let store = ArtifactStore::new(&runtime_root);
+    let mut display_payload: serde_json::Value =
+        store.read_validated(&paths.display_path(), SELECTION_ARTIFACT_SCHEMA_VERSION)?;
+    let mut rows: Vec<DisplayRow> = serde_json::from_value(
+        display_payload
+            .get("rows")
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("display artifact missing rows"))?,
+    )?;
     let annotations = read_annotations(&paths)?;
     let by_code = annotations
         .iter()
@@ -1044,14 +1052,17 @@ fn run_review_merge_command(args: ArtifactCommandArgs) -> anyhow::Result<()> {
             row.llm_comment = annotation.llm_comment.clone();
         }
     }
-    write_selection_json(
-        &paths.display_path(),
-        &json!({
-            "method": args.method.method.as_str(),
-            "artifact_key": artifact_key,
-            "rows": rows,
-        }),
-    )?;
+    let display_object = display_payload
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("display artifact root must be a JSON object"))?;
+    display_object
+        .entry("method".to_string())
+        .or_insert_with(|| json!(args.method.method.as_str()));
+    display_object
+        .entry("artifact_key".to_string())
+        .or_insert_with(|| json!(artifact_key));
+    display_object.insert("rows".to_string(), serde_json::to_value(&rows)?);
+    store.write_atomic(&paths.display_path(), &display_payload)?;
     ReviewHtmlRenderer::new(runtime_root.clone()).write_llm_review_html_report(
         &paths,
         args.method.method,

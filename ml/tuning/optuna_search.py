@@ -208,6 +208,9 @@ def run_optuna_study(args: argparse.Namespace, optuna: Any) -> dict[str, Any]:
         kwargs.setdefault("seed", args.seed)
         if getattr(args, "num_threads", 0):
             kwargs.setdefault("num_threads", args.num_threads)
+        label_scheme = getattr(args, "label_scheme", None)
+        if label_scheme is not None:
+            kwargs["label_scheme"] = label_scheme
         report = train_lgbm_rank.train_and_report(
             dataset,
             output_dir,
@@ -249,6 +252,7 @@ def run_optuna_study(args: argparse.Namespace, optuna: Any) -> dict[str, Any]:
         "strategy": "optuna",
         "method": args.method,
         "objective": args.objective,
+        "label_scheme": getattr(args, "label_scheme", None),
         "dataset": str(dataset),
         "output_root": str(output_root),
         "seed": args.seed,

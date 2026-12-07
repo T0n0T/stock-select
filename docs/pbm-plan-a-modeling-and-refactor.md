@@ -53,8 +53,9 @@ flowchart LR
    - 去 Beta 模型分数反映的是当日横截面超额排序，不能替代大盘择时/广度门控。
 3. **零 Rust 推理改动**：P1-A 产物为标准 24 维纯数值 LightGBM `model.txt` + `model_metadata.json`，直接兼容现有 `lightgbm3` 推理链路。
 
-## 3. 近期重构建议（面向下一轮架构改造）
+## 3. 近期重构建议（历史实验记录）
 
+> **状态提示（2026-12-07）**：下文第 1、2、3、4、5、6 项建议（折内正交降维/去 Beta/时间衰减、修复 `load_feature_manifest_with_levels` 丢弃指数上下文列、拆离排序与门控、新增 `linear_json` 推理、补齐 2024–2026 跨年验证、修复 `stream_prepared_cache_factor_keys()` 漏列）均已在当前分支落地并验收；完整架构状态见 [architecture.md](architecture.md) 与 [2026-12-06 架构改进计划](superpowers/plans/2026-12-06-python-rust-architecture-improvement-plan.md)。下文保留为 2026-12-04 实验当时的原始建议记录。
 1. **训练框架支持“小样本防过拟合模式”（Scheme 1 一等公民化）**：
    - 在 `ml/training/` 中将以下能力从一次性脚本沉淀为可复现的 CLI/配置模块：
      - **折内嵌套正交降维**（仅用每折训练集计算 `|ICIR|` + 相关性阈值贪心去冗余，彻底消除 DEV 选特征乐观偏差）；

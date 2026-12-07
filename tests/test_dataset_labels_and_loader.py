@@ -51,6 +51,8 @@ class DatasetLabelsAndLoaderTest(unittest.TestCase):
 
             for name, run_artifact, display_artifact in (
                 ("legacy", run, display),
+                ("legacy_null_flattened", {"schema_version": None, **run}, {"schema_version": None, **display}),
+                ("legacy_null_nested", {"schema_version": None, "payload": run}, {"schema_version": None, "payload": display}),
                 ("nested", {"schema_version": 1, "payload": run}, {"schema_version": 1, "payload": display}),
                 ("flattened", {"schema_version": 1, **run}, {"schema_version": 1, **display}),
             ):
@@ -68,6 +70,49 @@ class DatasetLabelsAndLoaderTest(unittest.TestCase):
                     self.assertEqual(row["env"], "strong")
                     self.assertEqual(row["model_score"], 0.5)
                     self.assertEqual(row["close_to_ma25_pct"], 1.25)
+
+    def test_load_selection_rows_rejects_future_and_invalid_schema_versions(self):
+        from ml.dataset.loader import CandidateFactorLoader
+        from ml.dataset.rank_dataset import EXPECTED_FACTOR_ARTIFACT_VERSION, EXPECTED_FACTOR_LIBRARY_VERSION
+
+        loader = CandidateFactorLoader()
+        pick_date = "2026-01-05"
+        code = "600000.SH"
+        valid_run = {"schema_version": 1, "environment": {"state": "strong"}}
+        valid_display = {"schema_version": 1, "rows": [{"code": code, "model_score": 0.5}]}
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            runtime_root = Path(temp_dir)
+            artifact_key = f"{pick_date}.b2"
+            select_dir = runtime_root / "select" / artifact_key
+            factor_dir = runtime_root / "factors" / artifact_key
+            select_dir.mkdir(parents=True)
+            factor_dir.mkdir(parents=True)
+            (factor_dir / "factors.json").write_text(json.dumps({
+                "artifact_version": EXPECTED_FACTOR_ARTIFACT_VERSION,
+                "factor_library_version": EXPECTED_FACTOR_LIBRARY_VERSION,
+                "rows": [{"code": code, "factors": {"close_to_ma25_pct": 1.25}}],
+            }), encoding="utf-8")
+
+            bad_versions: tuple[object, ...] = (99, 2, 0, -1, "1", 1.5, True, False)
+            for bad_version in bad_versions:
+                cases = (
+                    ("flattened_run", {"schema_version": bad_version, "environment": {"state": "strong"}}, valid_display, "run.json"),
+                    ("nested_run", {"schema_version": bad_version, "payload": {"environment": {"state": "strong"}}}, valid_display, "run.json"),
+                    ("flattened_display", valid_run, {"schema_version": bad_version, "rows": [{"code": code}]}, "display.json"),
+                    ("nested_display", valid_run, {"schema_version": bad_version, "payload": {"rows": [{"code": code}]}}, "display.json"),
+                )
+                for label, run_artifact, display_artifact, bad_file in cases:
+                    with self.subTest(label=label, bad_version=bad_version):
+                        (select_dir / "run.json").write_text(json.dumps(run_artifact), encoding="utf-8")
+                        (select_dir / "display.json").write_text(json.dumps(display_artifact), encoding="utf-8")
+
+                        rows, warnings = loader.load_selection_rows(
+                            runtime_root, method="b2", start_date=pick_date, end_date=pick_date,
+                        )
+
+                        self.assertEqual(rows, [])
+                        self.assertEqual(warnings, [f"invalid_selection_json:{select_dir / bad_file}"])
 
     def test_dataset_summary_records_label_scheme(self):
         from ml.dataset.builder import RankDatasetBuilder

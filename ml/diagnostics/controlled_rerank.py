@@ -26,7 +26,7 @@ from ml.training.features import (
 )
 from ml.training.target_utils import as_float, label_purge_gap, rows_for_dates
 from ml.training.lgbm_ranker import train_model_result
-from ml.training.train_lgbm_rank import read_dataset, rolling_walk_forward_splits
+from ml.training.train_lgbm_rank import apply_label_scheme, read_dataset, rolling_walk_forward_splits
 from ml.training.trial_params import lightgbm_ranking_params_with_defaults, trial_config_from_report
 
 
@@ -46,6 +46,7 @@ class TrialModelConfig:
     label_column: str
     model_params: dict[str, Any]
     trial_dir: str | None = None
+    label_scheme: str | None = None
 
 
 def rows_by_fold(rows: Sequence[dict[str, Any]]) -> dict[int, list[dict[str, Any]]]:
@@ -263,6 +264,7 @@ def load_trial_model_config(
         label_column=str(report_config["label_column"]),
         model_params=dict(report_config["model_params"]),
         trial_dir=str(trial_dir),
+        label_scheme=report_config.get("label_scheme"),
     )
 
 
@@ -291,12 +293,22 @@ def rolling_oof_predictions(
     output_by_key: dict[tuple[int, str, str], dict[str, Any]] = {}
     model_names = [config.name for config in configs]
 
+    rows_by_config: dict[str, Sequence[dict[str, Any]]] = {
+        config.name: (
+            apply_label_scheme(rows, label_column=config.label_column, label_scheme=config.label_scheme)
+            if config.label_scheme is not None
+            else rows
+        )
+        for config in configs
+    }
+
     for fold_index, (train_dates, test_dates) in enumerate(splits, start=1):
         for config in configs:
+            config_rows = rows_by_config[config.name]
             model_params = lightgbm_ranking_params_with_defaults(config.model_params)
-            train_rows = rows_for_dates(rows, set(train_dates), label_column=config.label_column)
+            train_rows = rows_for_dates(config_rows, set(train_dates), label_column=config.label_column)
             test_rows = rows_for_dates(
-                rows, set(test_dates), label_column=config.label_column, require_label=not include_unlabeled_test
+                config_rows, set(test_dates), label_column=config.label_column, require_label=not include_unlabeled_test
             )
             if not train_rows or not test_rows:
                 continue

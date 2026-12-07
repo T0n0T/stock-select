@@ -2,7 +2,7 @@
 
 ## 总览
 
-`stock-select-rs` 是一个 Rust CLI 工具，用于 A 股选股筛选、排序和复盘。核心流程是 **screen → factor → rank → display**，以 LightGBM 模型排序为主路径。
+`stock-select-rs` 是一个 Rust CLI 工具，用于 A 股选股筛选、排序和复盘。核心流程是 **screen → factor → rank → display**，生产排序由 `ModelRegistry` 按 `model_format` 分发 **`linear_json`**（短窗滚动线性排序）与 **`lightgbm_text`**（LightGBM 排序）两种模型格式并执行批量推理。
 
 ```mermaid
 flowchart LR
@@ -26,14 +26,17 @@ source: src/main.rs
 
 | 命令 | 功能 |
 |------|------|
-| `screen` | 筛选候选股，可选导出因子 |
-| `run` | 完整流水线：screen → factor → rank → chart → review task |
+| `screen` | 筛选候选股，可选导出因子与写 prepared cache |
+| `run` | 完整流水线：screen → 环境评估 → selection（因子/补数/推理/门控）→ chart → review task |
 | `review` | 从已有 display 生成 LLM task |
-| `review-list` | 查看排序结果 |
-| `review-merge` | 合并人工/LLM 复盘 annotation |
+| `review-list` | 查看排序结果（含环境/情绪/门控摘要与开仓状态） |
+| `review-merge` | 合并人工/LLM 复盘 annotation 并生成图文报告 |
 | `chart` | 生成 K 线图表 |
+| `clean-intraday` | 清理盘中临时缓存与产物 |
+| `model-predict` | 用已加载模型对指定特征矩阵离线批量推理（用于跨语言 parity 校验） |
+| `factor-manifest` | 导出 Rust 单一真源 `FactorManifest` JSON（与 `ml/contracts/factor_manifest.json` 对齐） |
+| `market-regime` | 计算并返回指定交易日市场状态与情绪周期上下文 |
 | `completions` | shell 补全 |
-
 ### screen
 
 ```bash
@@ -151,9 +154,9 @@ flowchart TD
     ROOT --> FACT["factors/&lt;date&gt;.&lt;method&gt;/<br/>factors.json · manifest.json"]
     ROOT --> SELECT["select/&lt;date&gt;.&lt;method&gt;/<br/>run · candidates · factors · ranked · display<br/>feature_vectors · llm_tasks · llm_annotations"]
     ROOT --> CHART["charts/&lt;date&gt;.&lt;method&gt;/<br/>&lt;code&gt;_day.png"]
-    ROOT --> MODELS["models/b2 · scm · pbm/<br/>model.txt · model_metadata.json"]
+    ROOT --> MODELS["models/b2 · scm · pbm/<br/>weights.json 或 model.txt · model_metadata.json<br/>（可选 model_routing.json）"]
     MODELS --> ARCHIVE["models/archive/&lt;method&gt;/&lt;version&gt;/"]
-    ROOT --> PREP["prepared/<br/>&lt;date&gt;.parquet · &lt;date&gt;.meta.json<br/>Parquet schema 21"]
+    ROOT --> PREP["prepared/<br/>&lt;date&gt;.parquet · &lt;date&gt;.context.parquet · &lt;date&gt;.meta.json<br/>Parquet schema 21"]
     ROOT --> ENV["environment/daily/"]
 ```
 
@@ -170,14 +173,17 @@ flowchart TD
         CMD --> RM["review-merge"]
         CMD --> CHART["chart"]
         CMD --> CI["clean-intraday"]
+        CMD --> MP["model-predict"]
+        CMD --> FM["factor-manifest"]
+        CMD --> MR["market-regime"]
     end
 
     %% ── screen 子命令 ──
-    SCREEN --> SCR["run_db_native_screen_with_loader()<br/>src/screening.rs"]
+    SCREEN --> SCR["run_db_native_screen_with_loader()<br/>src/screening/"]
     SCR --> POOL{"pool_source"}
     POOL -->|turnover-top| TOP["fetch turnover_top N<br/>from stock-cache DuckDB"]
     POOL -->|custom| POOLF["读取 pool_file"]
-    TOP --> WINDOW["fetch_db_native_daily_window()<br/>stock-cache DB-native<br/>约 252 个交易日窗口<br/>src/db.rs"]
+    TOP --> WINDOW["fetch_db_native_daily_window()<br/>stock-cache DB-native<br/>约 252 个交易日窗口<br/>src/db/"]
     POOLF --> WINDOW
     WINDOW --> LOCAL["enrich_local_market_factors()<br/>boll_width / bias / roc / mtm / psy / wr"]
     LOCAL --> IND["映射 DB 指标并补必要本地序列<br/>KDJ / MACD / rolling / CZSC / ZX"]
@@ -202,10 +208,10 @@ flowchart TD
     RUN --> RPICK["resolve_pick_date()"]
     RPICK --> ASCREEN["auto-screen<br/>ScreenRequest{export_factors:false}"]
     ASCREEN --> CAND
-    ASCREEN --> ENV["resolve_command_environment()<br/>src/environment.rs"]
+    ASCREEN --> ENV["resolve_command_environment()<br/>src/environment/"]
     ENV --> ENVEVAL{"手动指定?"}
     ENVEVAL -->|manual_state| MREC["upsert manual EnvironmentRecord"]
-    ENVEVAL -->|自动| EVAL["ensure_market_environment()<br/>上证/国证2000 评分<br/>→ weak / neutral / strong"]
+    ENVEVAL -->|自动| EVAL["ensure_market_environment()<br/>双指数趋势 + TSP + 情绪周期<br/>→ weak / neutral / strong"]
     EVAL --> PERSIST["persist → runtime/environment/daily/"]
     MREC --> ENVDONE["ResolvedEnvironment"]
     PERSIST --> ENVDONE
@@ -213,40 +219,35 @@ flowchart TD
     ENVDONE --> SEL["run_selection()<br/>src/engine/run.rs"]
 
     subgraph SELECTION["Selection Engine"]
-        SEL --> MART["resolve_method_model_artifacts()<br/>→ runtime/models/{method}/"]
-        MART --> LOADM["load_model()<br/>LightGbmRuntimeModel<br/>src/engine/inference.rs"]
+        SEL --> SPEC["MethodSpec::for_method()<br/>src/methods/mod.rs"]
+        SPEC --> MART["ModelRegistry::resolve_and_load()<br/>→ runtime/models/{method}/<br/>（单模型或 model_routing.json）"]
+        MART --> LOADM["RankingModel 批量接口<br/>lightgbm_text / linear_json<br/>加载期内存字节计算 model_sha256"]
         LOADM --> RCAND["read_candidates()"]
-        RCAND --> INJENV["inject_environment_factor()"]
-        INJENV --> INJPREP["inject_prepared_history()"]
-        INJPREP --> PCACHE["load factor_rows from<br/>prepared cache 或<br/>recompute"]
-        PCACHE --> FACTROW["FactorRow 计算<br/>src/factors/registry.rs"]
+        RCAND --> PCACHE["load_prepared_selection_cache_for_mode()<br/>流式聚合全市场状态 + 仅解码候选股"]
+        PCACHE --> INJENV["inject_environment_factor() +<br/>history_payloads_by_code() 单遍注入"]
+        INJENV --> FACTROW["FactorPipeline::for_method()<br/>src/factors/pipeline.rs"]
 
-        subgraph FACTORS["Factor Registry"]
-            FACTROW --> BUNDLE{"method → FactorBundle"}
-            BUNDLE -->|b2| B2F["RawCommon + B2Semantic"]
-            BUNDLE -->|scm / pbm| MA25F["RawCommon + Ma25Semantic"]
-            B2F --> COMMON["RawCommon 因子<br/>macd / ma_support / volume_turnover<br/>price_position / bar_shape<br/>range_compression / zx_pullback<br/>abnormal_volume"]
-            B2F --> B2SEM["B2Semantic<br/>语义因子"]
-            MA25F --> COMMON
-            MA25F --> MA25SEM["Ma25Semantic<br/>语义因子"]
+        subgraph FACTORS["Static FactorPipeline &amp; Enricher"]
+            FACTROW --> PROF["FactorProfile::history_families()<br/>编译期静态 14 Family 顺序装配"]
+            PROF --> HIST["StockHistoryView 零拷贝视图<br/>+ FactorWriter 唯一键/覆盖守卫"]
+            HIST --> ENRICH["registered_enrichers()<br/>cyq_perf → cyq_chips<br/>按模型特征与 post_rerank 按需触发"]
         end
 
-        FACTROW --> WRFACT["write_factor_artifact()<br/>→ runtime/select/.../factors.json"]
-        WRFACT --> RANK["rank_candidates()"]
-        RANK --> FVEC["build_feature_vector()<br/>按 model_metadata 特征顺序"]
-        FVEC --> PRED["LightGbmRuntimeModel.predict()<br/>num_threads=1"]
-        PRED --> SORT["sort by model_score ↓ → assign model_rank"]
-        SORT --> DROW["display_rows()<br/>merge name/industry"]
+        ENRICH --> WRFACT["FactorArtifactWriter 写出因子产物<br/>→ runtime/factors/{date}.{method}/factors.json"]
+        WRFACT --> RANK["score_batch() 批量推理<br/>+ BatchPreprocessor (day_zscore/day_rank)"]
+        RANK --> POST["MethodSpec::post_rerank<br/>（仅 B2 启用 CYQ 后置调整）"]
+        POST --> SORT["sort by model_score ↓ → assign model_rank"]
+        SORT --> ENTRY["EntryPolicy / score_entry_policy<br/>（基于 model_rank、model_score 与市场状态）<br/>CLI 覆盖 &gt; metadata 绑定 &gt; MethodSpec 默认"]
+        ENTRY --> DROW["display_rows()<br/>merge name/industry"]
     end
 
-    DROW --> WART["write artifacts<br/>run.json / candidates.json<br/>factors.json / ranked.json<br/>display.json / feature_vectors.json"]
+    DROW --> WART["ArtifactStore 原子写入 → runtime/select/{date}.{method}/<br/>run.json / candidates.json / factors.json<br/>ranked.json / display.json / feature_vectors.json"]
 
-    WART --> CHARTBLK["write_chart_artifacts()"]
+    WART --> CHARTBLK["ChartRenderer (src/charts/)"]
     CHARTBLK --> CHIST["load_chart_histories()<br/>从 prepared cache 取日线"]
-    CHIST --> CPAYLOAD["write_chart_payloads()<br/>分批 JSON payload"]
-    CPAYLOAD --> CREND["run_chart_renderers()<br/>uv run scripts/render_charts.py<br/>→ runtime/charts/{date}.{method}/"]
+    CHIST --> CREND["uv run scripts/render_charts.py<br/>→ runtime/charts/{date}.{method}/"]
 
-    CREND --> REVBLK["write_review_task_artifacts()"]
+    CREND --> REVBLK["ReviewHtmlRenderer / llm_tasks.json<br/>src/review/"]
     REVBLK --> LLMT["→ llm_tasks.json<br/>含 chart_path / 复盘提示"]
 
     %% ── LLM 复盘回路 ──
@@ -261,27 +262,33 @@ flowchart TD
     style FACTORS fill:#16213e,stroke:#0f3460,color:#eee
 ```
 
-## 数据流
+## 数据流与跨语言契约边界
 
 ```mermaid
 flowchart LR
-    DB[("DuckDB file or Quack<br/>duckdb-neo, read-only")] --> SC["screening"]
+    DB[("DuckDB file or Quack<br/>duckdb-neo, read-only")] --> SC["screening/"]
+    SC --> PREP[("prepared/*.parquet<br/>+ *.context.parquet")]
     SC --> CJ["candidates JSON"]
 
-    CJ --> CPI["inject prepared history"]
-    CPI --> FP["CandidatePayload<br/>FactorProvider"]
-    FP --> FR["FactorRow<br/>(技术指标 + 量价因子)"]
+    PREP --> PSC["PreparedSelectionCache<br/>候选作用域流式读取"]
+    CJ --> CPI["单遍分组历史注入"]
+    PSC --> CPI
+    CPI --> HV["StockHistoryView<br/>借用零拷贝视图"]
+    HV --> PIPE["FactorPipeline<br/>静态 14 Family + FactorWriter"]
+    PIPE --> ENR["FactorEnricher<br/>按需 CYQ 补数"]
+    ENR --> FR["FactorRow<br/>factors.json (v13)"]
 
-    FR --> BF["build_feature_vector"]
-    BF --> LGB["LightGBM predict"]
-    LGB --> MS["model_score (f64)"]
+    FR --> BF["BatchPreprocessor +<br/>FeatureVector"]
+    BF --> MOD["RankingModel::score_batch<br/>linear_json / lightgbm_text"]
+    MOD --> POST["PostRerank + EntryPolicy"]
+    POST --> SORT["sort by model_score ↓"]
+    SORT --> ART["ArtifactStore 原子写入<br/>ArtifactEnvelope + model_sha256"]
+    ART --> RL["display.json → review-list"]
 
-    MS --> SORT["sort by score ↓"]
-    SORT --> RC["RankedCandidate<br/>model_rank (usize)"]
-
-    RC --> MERGE["merge name / industry"]
-    MERGE --> DR["DisplayRow"]
-    DR --> RL["display.json<br/>→ review-list"]
+    PIPE -.->|"Family 输出描述符"| MAN["stock-select-rs factor-manifest<br/>→ ml/contracts/factor_manifest.json"]
+    MAN --> PYMAN["Python FactorManifest<br/>is_allowed_numeric()"]
+    FR --> PYDATA["Python CandidateFactorLoader<br/>→ RankDatasetBuilder → Training"]
+    PYMAN --> PYDATA
 ```
 
 ## ML 回测边界
@@ -335,24 +342,25 @@ flowchart LR
 flowchart LR
     MAIN["main.rs<br/>命令与流程编排"] --> SCREEN["screening/<br/>数据准备 · local_enrichment · 股票池"]
     SCREEN --> SOURCE["db/<br/>client · sql · mapper · preflight · repository"]
-    SCREEN --> CACHE["cache.rs<br/>Parquet 缓存与版本校验"]
+    SCREEN --> CACHE["cache.rs<br/>Parquet 缓存 · PreparedSelectionCache 流式读取"]
     SCREEN --> STRATEGY["strategies/<br/>B2 · SCM/PBM"]
-    SCREEN --> ENV["environment/<br/>环境评估 · profiles"]
-    MAIN --> RUN["engine/run.rs<br/>排序流程"]
+    SCREEN --> ENV["environment/<br/>环境评估 · market_regime · sentiment_cycle"]
+    MAIN --> RUN["engine/run.rs<br/>排序与产物流程"]
     RUN --> CAND["engine/candidates.rs<br/>通用候选解析与因子适配"]
-    RUN --> INFER["engine/inference.rs<br/>模型路由与批量推理"]
+    RUN --> INFER["engine/inference.rs<br/>ModelRegistry · RankingModel (linear_json / lightgbm_text)"]
     RUN --> METHOD["methods/<br/>MethodSpec · PostRerankPolicy · FactorEnricher"]
     RUN --> ART["engine/artifacts.rs<br/>ArtifactEnvelope · ArtifactStore"]
     MAIN --> PRES["charts/ · review/<br/>图表渲染 · HTML/表格展示"]
-    CAND --> FACTOR["factors/<br/>pipeline · family · macd_trend_state · b2_scoring"]
+    CAND --> FACTOR["factors/<br/>pipeline · profile · family · writer · history · manifest"]
+    FACTOR -.-> PY["ml/contracts/factor_manifest.py<br/>Python 单一真源消费"]
 ```
-本轮将三种策略共用的候选适配从 `engine/b2.rs` 移到 `engine/candidates.rs`，接口改为 `CandidateFactorProvider`；产物日期命名归入 `engine/artifacts.rs`，B2 专属筹码调整留在 `engine/b2.rs`。
+本轮已完成 `src/db/`（拆为 `client`/`sql`/`mapper`/`preflight`/`repository`）与 `src/factors/`（拆为 `pipeline`/`profile`/`family`/`writer`/`history`/`manifest`）的对象化整理；三种策略共用的候选适配位于 `engine/candidates.rs`（`CandidateFactorProvider`），产物信封与原子写归入 `engine/artifacts.rs`，B2 专属筹码调整留在 `engine/b2.rs`。
 
-下一步整理优先级：
+后续按变更需要整理（不按行数机械拆分）：
 
-1. `main.rs` 同时包含参数定义、命令编排、图表调用和 HTML 报告；可按实际职责拆入 `cli/`，保持库入口不变。
-2. `db.rs` 可在下次修改数据源时，把连接及参数绑定放入私有子模块，把 stock-cache 行情映射留在加载模块。调用方继续使用现有加载函数。
-3. `cache.rs` 的 Parquet 编解码可在增加新缓存类型时放入私有子模块；`factors/registry.rs` 可在增加新因子族时拆出数据库字段映射。两者当前接口集中，不宜仅按文件行数拆成大量转发模块。
+1. `main.rs` 同时包含参数定义与命令编排；仅在新增命令簇或测试边界需要时再拆入 `cli/`，保持库入口不变。
+2. `cache.rs` 的 Parquet 编解码可在增加新缓存类型时放入私有子模块；`factors/registry.rs` 可在增加新因子族时拆出数据库字段映射。
+3. 完整数据路径优化基线与局部优化结论见 [单日数据路径性能基准报告](benchmarks/2026-12-07-single-day-data-path-benchmark.md)。
 
 ## 当前产物契约
 
@@ -371,6 +379,4 @@ flowchart LR
 
 ## 因子计算与 Polars
 
-当前因子热路径是 Rust `Vec` 数值循环、MACD 状态机、CZSC 结构及按股票的历史窗口计算。数据加载和批量关联已交给 DuckDB；缓存读写使用 Arrow/Parquet。仅在入口把数据换成 Polars，不会自动加速有状态的 MACD/CZSC 算法，还会增加数据转换和编译依赖。
-
-Polars 适合批量 rolling、分组聚合、横截面排名，以及 Python 数据集中的 join 和列运算。后续若剖析表明这些步骤占主耗时，可选一个热点比较 DuckDB SQL、现有 Rust 实现和 Polars lazy 表达式的完整耗时与峰值内存，包含格式转换成本。本轮未引入 Polars，未做 Polars 性能基准，不给出加速倍数。
+当前因子热路径是 Rust `StockHistoryView` 借用视图、数值循环、MACD 状态机、CZSC 结构及按股票的历史窗口计算；数据加载和批量关联由 DuckDB 承担，缓存读取在 `run_selection` 侧通过 `PreparedSelectionCache` 候选作用域流式 Parquet 投影实现。2026-12-07 真实全市场单日基准已验证：候选作用域流式读取与借用零拷贝已将独立 `run_selection` 降至 `0.72–1.14 s`、峰值内存降至 `281–336 MiB`，因子计算仅占 `4–33 ms`；主耗时已不在 Rust 内存计算侧。因此保持当前 Rust + Arrow/Parquet 路线，不引入 Polars 依赖。

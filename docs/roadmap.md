@@ -16,11 +16,11 @@
 - [x] 完成 `src/factors/b2_scoring.rs` 阶段一清理（移除零调用 verdict/watch 与死计算 `score_b2_volume_behavior`）、消除 `src/cache.rs` 6 条 `dead_code` 告警，并修复 `scripts/render_charts.py` 缺失 `six` 依赖。
 - [x] 收口 `ml/` 目录分层与命名语义债务：公共基础设施收敛进 `ml/core/`，跨层交易契约（`rule_exit`/`exit_indicators`/`score_gate`/`signal_bundle`）上提到 `ml/policy/` 消除 `training`/`model_ops` 对 `backtest` 的反向依赖，旧版 LightGBM 单轨隔离至 `ml/training/legacy/`，`training/labels.py` 语义重命名为 `training/target_utils.py`，`promote.py` 校验拆分至 `validate.py`，`native_parity.py` 升级为 `parity.py` 并提供 `model parity` CLI 别名；所有旧路径保留 `sys.modules` 兼容别名并新增 `tests/test_ml_architecture.py` 守护分层约束。
 - [x] 完成 [Python 与 Rust 架构改进计划](superpowers/plans/2026-12-06-python-rust-architecture-improvement-plan.md) 阶段一至阶段五：补齐 `FactorFamily` 静态描述符与 `FactorManifest` 契约闭环、`FactorWriter` 4 类显式覆盖规则与补数合并守卫、固定日期真实 Rust 产物到 Python 的跨语言 parity golden、Python 特征筛选与外部因子加载统一收口至 `FactorManifest.is_allowed_numeric`、静态 `FactorFamily`/`FactorProfile`/`FactorEnricher` 注册目录校验，以及 `MethodSpec` 开仓/后置策略边界、LightGBM/`linear_json` 同输入分发与旧版 metadata 兼容、selection artifact 兼容性与原子写验证。
-- [x] 完成 [Python 与 Rust 架构改进计划](superpowers/plans/2026-12-06-python-rust-architecture-improvement-plan.md) 阶段六（按基准决定数据路径优化）：基于 `2026-12-03` 真实全市场单日基线落地候选作用域流式 Parquet 读取（`PreparedSelectionCache`）、单遍分组历史注入（`history_payloads_by_code`）与 `StockHistoryView` 借用零拷贝及 `ma25_semantic` 去重；独立 `run_selection` 提速 8.9×–12.8×、峰值 RSS 下降 94.3%–95.4%，全部产物保持 100% 逐字节 SHA-256 一致，非瓶颈项保持现状，完整报告见 [单日数据路径性能基准报告](benchmarks/2026-12-07-single-day-data-path-benchmark.md)。
+- [x] 完成 [Python 与 Rust 架构改进计划](superpowers/plans/2026-12-06-python-rust-architecture-improvement-plan.md) 阶段六（按基准决定数据路径优化）：基于 `2026-12-03` 生产默认 `TurnoverTop(5000)` 池真实单日基线落地候选作用域流式 Parquet 读取（`PreparedSelectionCache` + 并发快照句柄绑定）、单遍分组历史注入（`history_payloads_by_code`）与 `StockHistoryView` 借用零拷贝及 `ma25_semantic` 去重；独立 `run_selection` 提速 `9.49×–13.39×`、峰值 RSS 下降 `94.6%–95.4%`，全部产物保持 100% 逐字节 SHA-256 一致，非瓶颈项保持现状，完整报告见 [单日数据路径性能基准报告](benchmarks/2026-12-07-single-day-data-path-benchmark.md)。
+- [x] 完成 [Python 与 Rust 架构改进计划](superpowers/plans/2026-12-06-python-rust-architecture-improvement-plan.md) 阶段七（标签口径独立决策与架构文档同步）及全阶段独立复审收口：固化固定期限 `label_scheme` 兼容策略并在 `grid` / `optuna` / `akquant` / `train lgbm-rank` 全路径落地透传与校验；同步更新 [architecture.md](architecture.md)、[model.md](model.md) 与历史设计稿归档状态，补齐 `train rolling` 生产导出 Manifest 校验、`FactorManifest` 缓存与外部 CSV 性能恢复、`review-merge` provenance 保留、Python selection `schema_version` 上限校验与 `pyproject.toml` wheel 清单打包。
 
 ## 近期
 
-- [ ] 按 [Python 与 Rust 架构改进计划](superpowers/plans/2026-12-06-python-rust-architecture-improvement-plan.md)推进阶段七（标签口径独立决策与架构文档同步）；运行时因子计算继续使用静态目录。
 - [ ] 用校准结束日（`2026-11-30`）之后的新样本持续前推验证 PBM `P2 + G7 + Slot6` 与 SCM `S1 + G3b + Slot9` 的独立样本外表现。
 - [ ] 为 B2 补齐 `v13` dataset → `train rolling` → AKQuant 固定槽位验证，并评估 `b2_scoring.rs` 阶段二（消融移除 `signal_type` 与 `adjust_b2_bottom_repair_macd_phase` 后彻底删除 `b2_scoring.rs`）。
 - [ ] 构建统一的 `stock-select-ml dataset audit` 四层数据清洗体检 CLI。
@@ -28,6 +28,5 @@
 
 ## 按变更需要推进
 
-- [ ] 将 `db.rs` 的连接/参数绑定与 stock-cache 行情映射拆入私有子模块，保持加载接口集中。
 - [ ] 新增缓存类型时再独立 Parquet 编解码；新增因子族时再拆数据库字段映射，避免只按文件长度拆出转发模块。
 - [ ] 依据实际维护成本，把 `main.rs` 中的命令编排、图表执行和 HTML 报告逐步拆入私有模块。

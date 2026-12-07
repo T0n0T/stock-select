@@ -10,6 +10,7 @@ from typing import Any, Sequence
 
 from ml.core.paths import PROJECT_ROOT
 from ml.core.parallelism import MAX_WORKERS, parse_worker_count, resolve_num_threads
+from ml.dataset.labels import ForwardLabelBuilder, LABEL_SCHEMES, _validate_label_scheme, as_float
 
 from ml.training.artifacts import build_model_metadata, write_feature_manifest, write_model_artifacts
 from ml.training.evaluation import (
@@ -48,6 +49,11 @@ from ml.training.rf_diagnostics import (
 
 
 TRAIN_MODES = {"overall", "by_env"}
+_RANK_LABEL_RETURN_COLUMN = {
+    "rank_label_3d": "ret3",
+    "rank_label_5d": "ret5",
+    "rank_label_10d": "ret10",
+}
 
 
 def read_dataset(path: Path) -> list[dict[str, Any]]:
@@ -55,7 +61,7 @@ def read_dataset(path: Path) -> list[dict[str, Any]]:
         return list(csv.DictReader(handle))
 
 
-def read_dataset_db_data_gaps(dataset: Path) -> dict[str, Any]:
+def read_dataset_summary(dataset: Path) -> dict[str, Any]:
     summary_path = dataset.with_name("rank_dataset_summary.json")
     if not summary_path.exists():
         return {}
@@ -63,8 +69,37 @@ def read_dataset_db_data_gaps(dataset: Path) -> dict[str, Any]:
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {}
-    gaps = summary.get("db_data_gaps") if isinstance(summary, dict) else None
+    return summary if isinstance(summary, dict) else {}
+
+
+def read_dataset_db_data_gaps(dataset: Path) -> dict[str, Any]:
+    gaps = read_dataset_summary(dataset).get("db_data_gaps")
     return dict(gaps) if isinstance(gaps, dict) else {}
+
+
+def read_dataset_label_scheme(dataset: Path) -> str | None:
+    value = read_dataset_summary(dataset).get("label_scheme")
+    return str(value) if isinstance(value, str) and value.strip() else None
+
+
+def apply_label_scheme(
+    rows: Sequence[dict[str, Any]],
+    *,
+    label_column: str,
+    label_scheme: str,
+) -> list[dict[str, Any]]:
+    _validate_label_scheme(label_scheme)
+    return_column = _RANK_LABEL_RETURN_COLUMN.get(label_column)
+    if return_column is None:
+        raise ValueError(
+            f"label_scheme={label_scheme!r} only supports fixed-horizon rank labels "
+            f"({', '.join(_RANK_LABEL_RETURN_COLUMN)}), got {label_column!r}"
+        )
+    if not any(as_float(row.get(return_column)) is not None for row in rows):
+        raise ValueError(
+            f"cannot apply label_scheme={label_scheme!r}: dataset lacks numeric {return_column!r} values for {label_column}"
+        )
+    return ForwardLabelBuilder.add_day_relative_labels(rows, label_scheme=label_scheme)
 
 
 def walk_forward_split_dates(
@@ -288,6 +323,7 @@ def train_and_report(
     rf_cumulative_importance_threshold: float = 0.85,
     rf_min_selected_features: int = 12,
     categorical_encoding: str = DEFAULT_CATEGORICAL_ENCODING,
+    label_scheme: str | None = None,
 ) -> dict[str, Any]:
     num_threads = resolve_num_threads(num_threads)
     if train_mode not in TRAIN_MODES:
@@ -305,6 +341,9 @@ def train_and_report(
     resolved_eval_at = [int(value) for value in (eval_at or [5, 10, 20])]
 
     rows = read_dataset(dataset)
+    if label_scheme is not None:
+        rows = apply_label_scheme(rows, label_column=label_column, label_scheme=label_scheme)
+    effective_label_scheme = label_scheme if label_scheme is not None else read_dataset_label_scheme(dataset)
     db_data_gaps = read_dataset_db_data_gaps(dataset)
     resolved_purge_gap = label_purge_gap(label_column) if purge_gap is None else purge_gap
     train_dates, test_dates = walk_forward_split_dates(
@@ -529,6 +568,7 @@ def train_and_report(
             feature_names=model_result.feature_names,
             lightgbm_feature_names=model_result.lightgbm_feature_names,
             label_column=label_column,
+            label_scheme=effective_label_scheme,
             model_params=model_params,
             feature_selection=feature_selection_payload,
             categorical_encoding=categorical_encoding,
@@ -568,6 +608,7 @@ def train_and_report(
         "feature_set": feature_set,
         "train_mode": train_mode,
         "label_column": label_column,
+        "label_scheme": effective_label_scheme,
         "categorical_encoding": categorical_encoding,
         "feature_manifest": str(feature_manifest_output),
         "model_params": model_params,
@@ -715,6 +756,12 @@ def add_parser(subparsers: argparse._SubParsersAction) -> argparse.ArgumentParse
     parser.add_argument("--num-threads", type=parse_worker_count, default=MAX_WORKERS, help="训练线程数，1～8，默认 8")
     parser.add_argument("--purge-gap", type=int, help="训练与验证之间剔除的日期数；默认按 label 前视窗口计算，三日为 4")
     parser.add_argument("--label-column", choices=sorted(TRAIN_LABEL_COLUMNS), default="rank_label_3d")
+    parser.add_argument(
+        "--label-scheme",
+        choices=LABEL_SCHEMES,
+        default=None,
+        help="固定期限 rank_label_{3,5,10}d 重标分档口径（默认保留数据集现有标签）",
+    )
     parser.add_argument("--label-gain", type=parse_label_gain, default=DEFAULT_LABEL_GAIN)
     parser.add_argument("--lambdarank-truncation-level", type=int, default=0)
     parser.add_argument("--top-k", type=parse_int_list, default=[3, 5, 10, 20])
@@ -778,6 +825,7 @@ def main_from_args(args: argparse.Namespace) -> int:
         num_threads=args.num_threads,
         purge_gap=args.purge_gap,
         label_column=args.label_column,
+        label_scheme=getattr(args, "label_scheme", None),
         label_gain=args.label_gain,
         lambdarank_truncation_level=args.lambdarank_truncation_level,
         top_k=args.top_k,

@@ -11,6 +11,7 @@ from .configs import training_kwargs_from_trial
 from .objectives import resolve_objective
 from ml.training import train_lgbm_rank
 from ml.core.parallelism import MAX_WORKERS, parse_worker_count
+from ml.dataset.labels import LABEL_SCHEMES
 
 
 def default_grid_trials(max_trials: int = 12) -> list[dict[str, Any]]:
@@ -50,6 +51,9 @@ def run_grid_search(args: argparse.Namespace) -> int:
         kwargs.setdefault("seed", args.seed)
         if getattr(args, "num_threads", 0):
             kwargs.setdefault("num_threads", args.num_threads)
+        label_scheme = getattr(args, "label_scheme", None)
+        if label_scheme is not None:
+            kwargs["label_scheme"] = label_scheme
         report = train_lgbm_rank.train_and_report(
             dataset,
             output_dir,
@@ -74,6 +78,7 @@ def run_grid_search(args: argparse.Namespace) -> int:
                 "strategy": "grid",
                 "method": args.method,
                 "objective": args.objective,
+                "label_scheme": getattr(args, "label_scheme", None),
                 "dataset": str(dataset),
                 "output_root": str(output_root),
                 "trials": results,
@@ -127,6 +132,12 @@ def add_parser(subparsers: argparse._SubParsersAction) -> argparse.ArgumentParse
                         help="quarter-blocks 开始抽取测试窗口前的训练日期数，之后扩展历史")
     parser.add_argument("--top-n", type=int, default=3)
     parser.add_argument("--holding-days", type=int, choices=[3, 5, 10], default=3)
+    parser.add_argument(
+        "--label-scheme",
+        choices=LABEL_SCHEMES,
+        default=None,
+        help="固定期限 rank_label_{3,5,10}d 分档口径（不传时：grid/默认 Optuna 保留数据集现有标签；akquant 默认 legacy_35_65_95）",
+    )
     parser.add_argument("--capital-allocation", type=float, default=0.99)
     parser.add_argument("--patience", type=int, default=4, help="AKQuant 目标连续未改善的停止次数")
     parser.add_argument("--visualize", action="store_true", help="generate Optuna visualization HTML files")

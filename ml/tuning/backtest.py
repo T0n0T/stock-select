@@ -13,6 +13,7 @@ from typing import Any, Sequence
 from ml.policy.signal_bundle import SignalBundle, SignalRow
 from ml.backtest.akquant_gateway import BacktestConfig, load_market_data, run_akquant_backtest
 from ml.backtest.report import write_report
+from ml.dataset.labels import LABEL_SCHEME_LEGACY, _validate_label_scheme
 from ml.training.target_utils import as_float, rows_for_dates
 from ml.training import train_lgbm_rank
 from ml.training.lgbm_ranker import train_model_result
@@ -96,11 +97,13 @@ def suggest_portfolio_params(trial: Any, *, holding_days: int, top_n: int, label
 def training_rows_before(
     rows: Sequence[dict[str, Any]], dates: set[str], cutoff: str,
     label_ends: dict[tuple[str, str], str], *, label_column: str,
+    label_scheme: str = LABEL_SCHEME_LEGACY,
 ) -> list[dict[str, Any]]:
     if label_column in {"rank_label_exit", "exit_net_return"}:
         from ml.training.policy_labels import policy_training_rows_before
         return policy_training_rows_before(rows, dates, cutoff)
     from ml.dataset.rank_dataset import quartile_labels
+    _validate_label_scheme(label_scheme)
 
     safe = [dict(row) for row in rows_for_dates(rows, dates, label_column=label_column)
             if (end := label_ends.get((str(row["date"]), str(row["code"])))) and end < cutoff]
@@ -111,7 +114,10 @@ def training_rows_before(
         grouped[str(row["date"])].append(row)
     return_column = label_column.replace("rank_label_", "ret").replace("d", "")
     for day_rows in grouped.values():
-        labels = quartile_labels({str(row["code"]): as_float(row.get(return_column)) for row in day_rows})
+        labels = quartile_labels(
+            {str(row["code"]): as_float(row.get(return_column)) for row in day_rows},
+            label_scheme=label_scheme,
+        )
         for row in day_rows:
             row[label_column] = labels[str(row["code"])]
     return safe
@@ -119,8 +125,10 @@ def training_rows_before(
 
 def align_strategy_labels(
     rows: Sequence[dict[str, Any]], market: dict[str, Any], *, holding_days: int,
+    label_scheme: str = LABEL_SCHEME_LEGACY,
 ) -> tuple[list[dict[str, Any]], dict[tuple[str, str], str]]:
     from ml.dataset.rank_dataset import quartile_labels
+    _validate_label_scheme(label_scheme)
 
     opens = {symbol: dict(zip(frame["datetime"].dt.strftime("%Y-%m-%d"), frame["open"]))
              for symbol, frame in market.items()}
@@ -147,7 +155,10 @@ def align_strategy_labels(
         output.append(row)
         grouped[day].append(row)
     for day_rows in grouped.values():
-        labels = quartile_labels({str(row["code"]): float(row[column]) for row in day_rows if row[column] != ""})
+        labels = quartile_labels(
+            {str(row["code"]): float(row[column]) for row in day_rows if row[column] != ""},
+            label_scheme=label_scheme,
+        )
         for row in day_rows:
             row[label] = labels.get(str(row["code"]), "")
     return output, ends
@@ -241,6 +252,8 @@ class PortfolioEvaluator:
                 holding_days=args.holding_days, holdout_dates=args.holdout_dates,
             )
         self.label_column = f"rank_label_{args.holding_days}d"
+        self.label_scheme = getattr(args, "label_scheme", None) or LABEL_SCHEME_LEGACY
+        _validate_label_scheme(self.label_scheme)
         self.exit_policy = self.exit_market = None
         self.label_summary = {}
         self.root.mkdir(parents=True, exist_ok=True)
@@ -267,7 +280,9 @@ class PortfolioEvaluator:
             self.label_summary["prediction_ready_rows"] = len(self.rows)
             _write_json(self.root / "label_summary.json", self.label_summary)
         else:
-            self.rows, self.label_ends = align_strategy_labels(self.rows, self.market, holding_days=args.holding_days)
+            self.rows, self.label_ends = align_strategy_labels(
+                self.rows, self.market, holding_days=args.holding_days, label_scheme=self.label_scheme,
+            )
         self.fit_rows = (exclude_reserved_label_spans(self.rows, self.label_ends, self.holdout)
                          if self.validation_plan else self.rows)
         self.development_end = sessions[-1] if self.validation_plan else sessions[sessions.index(self.holdout[0])-1]
@@ -279,7 +294,7 @@ class PortfolioEvaluator:
             purge_gap=args.holding_days + 1,
         )
         first_train = training_rows_before(self.fit_rows, set(self.splits[0][0]), self.splits[0][1][0],
-                                         self.label_ends, label_column=self.label_column)
+                                         self.label_ends, label_column=self.label_column, label_scheme=self.label_scheme)
         self.fixed_levels = {}
         if args.feature_manifest:
             numeric, categorical, self.fixed_levels = load_feature_manifest_with_levels(
@@ -304,6 +319,7 @@ class PortfolioEvaluator:
             "purge_gap": args.holding_days + 1, "additional_label_end_purge": True,
             "holdout_used_for_selection": False, "backtest_config": asdict(self.config),
             "label_column": self.label_column,
+            "label_scheme": None if self.exit_policy else self.label_scheme,
             "label_alignment": ("共享退出状态机，次日开盘买入，当日收盘退出；训练按实际退出日隔离"
                                 if self.exit_policy else "按全市场交易日持有 N 日；退出日无 K 线则延至首个可交易开盘；训练检查实际退出日"),
             "exit_policy": asdict(self.exit_policy) if self.exit_policy else None,
@@ -315,7 +331,10 @@ class PortfolioEvaluator:
         _write_json(self.root / "split.json", self.split_summary)
 
     def _fit(self, train_dates: Sequence[str], test_dates: Sequence[str], params: dict[str, Any], *, metrics_as_of: str | None = None) -> tuple[Any, dict[str, Any]]:
-        train = training_rows_before(self.fit_rows, set(train_dates), test_dates[0], self.label_ends, label_column=self.label_column)
+        train = training_rows_before(
+            self.fit_rows, set(train_dates), test_dates[0], self.label_ends,
+            label_column=self.label_column, label_scheme=self.label_scheme,
+        )
         test = rows_for_dates(self.rows, set(test_dates), label_column=self.label_column, require_label=False)
         model_params = lightgbm_ranking_params_with_defaults(params)
         objective = model_params.get("training_objective", "lambdarank")
