@@ -13,6 +13,7 @@ use stock_cache::{TushareHttpClient, TushareHttpConfig};
 use super::{
     cyq::CyqEnrichmentReport,
     types::{FactorRow, FactorValue},
+    writer::FactorWriter,
 };
 use crate::config::resolve_config_value;
 
@@ -306,7 +307,12 @@ fn enrich_chips_with_fetcher(
             if let Some(chips) = distributions.get(&row.code) {
                 match chips_factors_for_close(chips, close) {
                     Ok(values) => {
-                        row.factors.extend(values);
+                        FactorWriter::merge_enricher_factors(
+                            row,
+                            "cyq_chips",
+                            &CYQ_CHIPS_FACTOR_NAMES,
+                            values,
+                        );
                         diagnostic["status"] = json!("available");
                         diagnostic["missing_factors"] = json!([]);
                         diagnostic["price_bin_count"] = json!(chips.len());

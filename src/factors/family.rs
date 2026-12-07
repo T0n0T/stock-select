@@ -1178,5 +1178,47 @@ pub static MA25_POSITION_FAMILIES: &[&dyn FactorFamily] = &[&MA25_POSITION_FAMIL
 pub static B2_SEMANTIC_FAMILIES: &[&dyn FactorFamily] = &[&B2_SEMANTIC_FAMILY];
 pub static MA25_SEMANTIC_FAMILIES: &[&dyn FactorFamily] = &[&MA25_SEMANTIC_FAMILY];
 
+/// 编译期静态因子 Family 全量目录（无全局可变注册表或导入副作用）。
+///
+/// 方法执行组合由 [`crate::factors::profile::FactorProfile`] 显式映射；
+/// 任何新增静态 Family 都应同步登记于此，以便契约测试验证 ID 唯一性与可达性。
+pub static ALL_FACTOR_FAMILIES: &[&dyn FactorFamily] = &[
+    &CANDLESTICK_RECLAIM_FAMILY,
+    &MA_SUPPORT_FAMILY,
+    &ZX_PULLBACK_FAMILY,
+    &PRICE_POSITION_FAMILY,
+    &VOLUME_TURNOVER_FAMILY,
+    &MACD_NUMERIC_FAMILY,
+    &RANGE_COMPRESSION_FAMILY,
+    &ABNORMAL_VOLUME_FAMILY,
+    &CZSC_FAMILY,
+    &MA25_POSITION_FAMILY,
+    &B2_SEMANTIC_FAMILY,
+    &MA25_SEMANTIC_FAMILY,
+    &DB_EXTRAS_FAMILY,
+    &STK_FACTOR_PRO_FAMILY,
+    &SCHEMA_ALIAS_FAMILY,
+];
+
+#[cfg(test)]
+pub(crate) fn validate_family_catalog(families: &[&dyn FactorFamily]) -> Vec<String> {
+    use std::collections::BTreeSet;
+
+    let mut errors = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+    for family in families {
+        let id = family.id();
+        if id.trim().is_empty() {
+            errors.push("factor family has empty id".to_string());
+        } else if !seen_ids.insert(id) {
+            errors.push(format!("duplicate factor family id: {id}"));
+        }
+        if family.descriptors().is_empty() {
+            errors.push(format!("factor family {id} has no descriptors"));
+        }
+    }
+    errors
+}
+
 #[cfg(test)]
 mod tests;

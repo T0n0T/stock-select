@@ -10,10 +10,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use stock_cache::{TushareHttpClient, TushareHttpConfig};
 
-use super::types::{FactorRow, FactorValue};
+use super::{
+    types::{FactorRow, FactorValue},
+    writer::FactorWriter,
+};
 use crate::config::resolve_config_value;
 
-const CYQ_FACTOR_NAMES: [&str; 6] = [
+pub const CYQ_FACTOR_NAMES: [&str; 6] = [
     "cyq_winner_rate",
     "cyq_cost_50_to_close_pct",
     "cyq_cost_85_to_close_pct",
@@ -170,9 +173,12 @@ pub(crate) fn attach_cyq_rows(
             if let Some(close) = close
                 && let Ok(values) = cyq_factors_for_close(cyq_row, close)
             {
-                for (name, value) in values {
-                    factor_row.factors.insert(name, value);
-                }
+                FactorWriter::merge_enricher_factors(
+                    factor_row,
+                    "cyq_perf",
+                    &CYQ_FACTOR_NAMES,
+                    values,
+                );
                 missing_factors = CYQ_FACTOR_NAMES
                     .iter()
                     .filter(|name| !factor_row.factors.contains_key(**name))

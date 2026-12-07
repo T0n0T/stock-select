@@ -362,6 +362,12 @@ flowchart LR
 - SCM/PBM 的共用语义因子统一为 `ma25_*`，不读取旧前缀。
 - 模型元数据必须明确声明类别编码；归档只读取 `models/archive/<method>/<version>/`。旧数据集、候选、因子和模型应按当前流程重新生成。
 
+### 因子与补数器注册约束
+
+- **因子 Family 编译期静态组合**：全部 `FactorFamily` 通过 [family.rs](../src/factors/family.rs) 的静态目录 `ALL_FACTOR_FAMILIES` 声明（当前 15 个），方法到 Family 的映射由 [profile.rs](../src/factors/profile.rs) 的 `FactorProfile::history_families()` 显式组装（各方法均按稳定顺序执行 14 个 Family，末尾固定为 `db_extras -> stk_factor_pro -> schema_alias`）。不引入全局可变注册表、导入副作用注册或运行时插件机制。
+- **Enricher 静态注册、按需求动态执行**：`FactorEnricher` 通过 [methods/mod.rs](../src/methods/mod.rs) 的 `registered_enrichers()` 静态登记，固定执行顺序为 `cyq_perf -> cyq_chips`。运行期按模型元数据特征需求与 `MethodSpec::post_rerank` 的 `required_factors()` 合并触发；每个补数器声明唯一 `id()` 与互斥 `output_features()`，任意特征匹配无歧义。
+- **显式覆盖与补数合并边界**：静态 Family 写入由 [writer.rs](../src/factors/writer.rs) 的 `FactorWriter` 在开发/测试构建默认开启严格重名检查，仅批准 4 类显式规则：`earlier -> ma25_semantic` 12 键训练口径 `Replace`、`db_extras -> stk_factor_pro` 72 列当日快照 `Replace`、`db_extras` 公开数据库字段兼容 `Replace`（排除 `_` 私有键），以及 `db_extras / ma25_semantic -> schema_alias` 保留既有值（`KeepExisting`）。后置补数器输出统一通过 `FactorWriter::merge_enricher_factors` 合并，仅允许覆盖行内已有的同名声明字段，严格模式下拒绝写入未声明字段。
+
 ## 因子计算与 Polars
 
 当前因子热路径是 Rust `Vec` 数值循环、MACD 状态机、CZSC 结构及按股票的历史窗口计算。数据加载和批量关联已交给 DuckDB；缓存读写使用 Arrow/Parquet。仅在入口把数据换成 Polars，不会自动加速有状态的 MACD/CZSC 算法，还会增加数据转换和编译依赖。

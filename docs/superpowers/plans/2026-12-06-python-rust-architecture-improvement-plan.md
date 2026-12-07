@@ -1,7 +1,7 @@
 # Python 与 Rust 架构改进计划
 
 日期：2026-12-06  
-状态：2026-12-06 审查基线。阶段一至阶段三已于 2026-12-07 完成验收，待推进阶段四。
+状态：2026-12-06 审查基线。阶段一至阶段四已于 2026-12-07 完成验收，待推进阶段五。
 
 ## 目标
 
@@ -48,7 +48,7 @@ flowchart LR
 
 以下事项已存在或已在阶段一完成收口，不作为后续阶段的从零建设任务：
 
-- Rust `FactorPipeline`、`FactorFamily`、`FactorProfile`、`FactorWriter`、`StockHistoryView` 已形成因子计算对象边界；`FactorWriter` 普通写入严格检查重名，阶段一已建立跨/同 Family 显式覆盖规则。
+- Rust `FactorPipeline`、`FactorFamily`、`FactorProfile`、`FactorWriter`、`StockHistoryView` 已形成因子计算对象边界；`FactorWriter` 普通写入严格检查重名，4 类跨/同 Family 显式覆盖与保留规则（`family_collision_policy`）以及后置补数合并守卫（`FactorWriter::merge_enricher_factors`）均已有对应契约测试。
 - Rust `factor-manifest` 命令、已提交的 `ml/contracts/factor_manifest.json`、Python Manifest 解析器、JSON 字节一致性测试及 Family 描述符到 Manifest 的静态契约校验均已落地。
 - 指数/申万上下文动态列已被 Manifest 描述；Python 数据集 schema、特征选择与外部因子加载路径均已统一收口到 `FactorManifest.is_allowed_numeric(method, column)`。
 - `StockCacheMapper::stream_prepared_cache_factor_keys()` 已集中流式缓存字段清单，相关映射测试已存在。
@@ -134,6 +134,13 @@ flowchart LR
 - 审查 `FactorWriter` 的显式覆盖与补数器输出合并，保证被允许的后写覆盖有对应测试和理由。
 
 **验收标准：** 不存在依赖全局可变状态或导入副作用的注册；测试能发现重复 ID、错误的 Family 组合和补数器匹配歧义；当前 CYQ 按模型与后置策略需求触发的行为不变。
+
+**阶段四实现记录（2026-12-07）**
+
+- 在 [family.rs](../../../src/factors/family.rs) 与 [profile.rs](../../../src/factors/profile.rs) 新增编译期静态全量目录 `ALL_FACTOR_FAMILIES`（15 个静态 Family）及测试期目录校验器 `validate_family_catalog`、`validate_profile_composition`、`validate_registered_profiles`，固化“因子 Family 编译期静态组合”约束并验证 ID 唯一性、可达性、三方法组合稳定性以及异常目录检测；保持 `FactorProfile` 作为显式方法映射，未引入全局可变注册表或插件机制。
+- 在 [writer.rs](../../../src/factors/writer.rs) 完整审计并覆盖测试 `family_collision_policy` 的全部 4 类批准规则（`earlier -> ma25_semantic` 12 键 `Replace`、`db_extras -> stk_factor_pro` 72 列 `Replace`、`db_extras` 公开数据库字段兼容 `Replace`、`db_extras / ma25_semantic -> schema_alias` `KeepExisting`）及未批准组合拒绝；新增 `FactorWriter::merge_enricher_factors` 并将 [cyq.rs](../../../src/factors/cyq.rs)（导出 `CYQ_FACTOR_NAMES`）与 [cyq_chips.rs](../../../src/factors/cyq_chips.rs) 统一接入，确保补数阶段允许按当日数据覆盖行内已有同名声明字段，同时在开发/测试严格模式下拦截任意越权写入。
+- 在 [methods/mod.rs](../../../src/methods/mod.rs) 为 `FactorEnricher` 增加 `output_features()` 声明与测试期校验器 `validate_enricher_catalog`，固化“Enricher 静态注册、按需求动态执行”约束，验证 `cyq_perf -> cyq_chips` ID 唯一、执行顺序稳定、与全量 Manifest 列及 `b2_cyq_post_rerank` 需求无歧义匹配、以及两补数器依次合并互不覆盖且更新陈旧 CYQ 字段；同时将上述稳定架构约束同步记录至 [architecture.md](../../architecture.md#因子与补数器注册约束)。
+- TDD 验证记录：按 3 步先红后绿执行——（1）先加 `factors::profile` 目录与组合测试触发未定义符号编译红灯，补齐 `ALL_FACTOR_FAMILIES` 与校验器转绿；（2）先加 `factors::writer` 4 类覆盖规则与 `merge_enricher_factors` 测试触发编译红灯，实现并接入 `cyq.rs` / `cyq_chips.rs` 转绿；（3）先加 `methods` 目录校验与离线合并测试先触发编译红灯、再触发 `scm` 排除 `cyq_cost_85_to_close_pct` 的契约校验红灯，对齐契约后全绿。
 
 ### 阶段五：方法行为与模型/产物边界验证
 

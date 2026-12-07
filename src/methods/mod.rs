@@ -3,9 +3,9 @@ use std::path::Path;
 use chrono::NaiveDate;
 
 use crate::factors::cyq::{
-    CyqEnrichmentReport, enrich_factor_rows_from_tushare, log_cyq_enrichment,
+    CYQ_FACTOR_NAMES, CyqEnrichmentReport, enrich_factor_rows_from_tushare, log_cyq_enrichment,
 };
-use crate::factors::cyq_chips::enrich_chip_factor_rows_from_tushare;
+use crate::factors::cyq_chips::{CYQ_CHIPS_FACTOR_NAMES, enrich_chip_factor_rows_from_tushare};
 use crate::factors::profile::{FactorProfile, factor_profile_for_method};
 use crate::factors::types::{FactorRow, FactorValue};
 use crate::model::Method;
@@ -40,8 +40,16 @@ pub struct EnrichContext<'a> {
     pub label: &'a str,
 }
 
+/// 按需因子补数器（静态注册、按需求动态执行）。
+///
+/// 架构约束：
+/// - 补数器通过 [`registered_enrichers`] 编译期静态登记，不引入全局可变注册表、导入副作用或插件机制；
+/// - 运行期由模型元数据需求与 `MethodSpec::post_rerank` 的 `required_factors()` 合并后触发；
+/// - 每个补数器声明唯一 `id()` 与稳定的 `output_features()`，写入通过 `FactorWriter::merge_enricher_factors`
+///   受声明白名单约束，且任意特征最多匹配预期补数器、无歧义。
 pub trait FactorEnricher: Sync {
     fn id(&self) -> &'static str;
+    fn output_features(&self) -> &'static [&'static str];
     fn matches_feature(&self, name: &str) -> bool;
     fn enrich(&self, ctx: &EnrichContext<'_>, rows: &mut [FactorRow]) -> CyqEnrichmentReport;
 }
@@ -51,6 +59,10 @@ struct CyqPerfEnricher;
 impl FactorEnricher for CyqPerfEnricher {
     fn id(&self) -> &'static str {
         "cyq_perf"
+    }
+
+    fn output_features(&self) -> &'static [&'static str] {
+        &CYQ_FACTOR_NAMES
     }
 
     fn matches_feature(&self, name: &str) -> bool {
@@ -71,6 +83,10 @@ impl FactorEnricher for CyqChipsEnricher {
         "cyq_chips"
     }
 
+    fn output_features(&self) -> &'static [&'static str] {
+        &CYQ_CHIPS_FACTOR_NAMES
+    }
+
     fn matches_feature(&self, name: &str) -> bool {
         name.starts_with("cyq_chips_")
     }
@@ -86,6 +102,7 @@ impl FactorEnricher for CyqChipsEnricher {
     }
 }
 
+/// 编译期静态补数器目录，执行顺序固定为注册顺序（`cyq_perf` -> `cyq_chips`）。
 pub fn registered_enrichers() -> &'static [&'static dyn FactorEnricher] {
     static ENRICHERS: &[&dyn FactorEnricher] = &[&CyqPerfEnricher, &CyqChipsEnricher];
     ENRICHERS
@@ -101,6 +118,64 @@ where
         .copied()
         .filter(|enricher| required.iter().any(|name| enricher.matches_feature(name)))
         .collect()
+}
+
+#[cfg(test)]
+pub(crate) fn validate_enricher_catalog(enrichers: &[&dyn FactorEnricher]) -> Vec<String> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut errors = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+    let mut feature_owners: BTreeMap<&str, &str> = BTreeMap::new();
+
+    for enricher in enrichers {
+        let id = enricher.id();
+        if id.trim().is_empty() {
+            errors.push("enricher has empty id".to_string());
+        } else if !seen_ids.insert(id) {
+            errors.push(format!("duplicate enricher id: {id}"));
+        }
+
+        let outputs = enricher.output_features();
+        if outputs.is_empty() {
+            errors.push(format!("enricher {id} declares no output_features"));
+        }
+
+        let mut seen_local = BTreeSet::new();
+        for &feature in outputs {
+            if feature.trim().is_empty() {
+                errors.push(format!("enricher {id} declares empty output feature"));
+                continue;
+            }
+            if !seen_local.insert(feature) {
+                errors.push(format!(
+                    "enricher {id} declares duplicate output feature: {feature}"
+                ));
+            }
+            if let Some(previous_owner) = feature_owners.insert(feature, id) {
+                errors.push(format!(
+                    "duplicate output feature ownership for {feature}: {previous_owner} and {id}"
+                ));
+            }
+            if !enricher.matches_feature(feature) {
+                errors.push(format!(
+                    "enricher {id} does not match its declared output feature: {feature}"
+                ));
+            }
+            let matched: Vec<&str> = enrichers
+                .iter()
+                .filter(|candidate| candidate.matches_feature(feature))
+                .map(|candidate| candidate.id())
+                .collect();
+            if matched.len() > 1 {
+                errors.push(format!(
+                    "ambiguous enricher match for feature {feature}: {matched:?}"
+                ));
+            }
+        }
+    }
+
+    errors
 }
 
 pub struct MethodSpec {
@@ -270,5 +345,302 @@ mod tests {
         let adjusted = adjust_b2_cyq_post_rerank_score(1.0, &row);
 
         assert_eq!(adjusted, 1.0);
+    }
+
+    #[test]
+    fn registered_enricher_catalog_has_unique_ids_stable_order_and_unambiguous_matches() {
+        use std::collections::BTreeSet;
+
+        use crate::factors::cyq::CYQ_FACTOR_NAMES;
+        use crate::factors::cyq_chips::CYQ_CHIPS_FACTOR_NAMES;
+        use crate::factors::manifest::build_factor_manifest;
+
+        let enrichers = registered_enrichers();
+        assert_eq!(
+            validate_enricher_catalog(enrichers),
+            Vec::<String>::new(),
+            "registered enricher catalog must pass all contract invariants"
+        );
+        let registered_ids: Vec<&str> = enrichers.iter().map(|enricher| enricher.id()).collect();
+        assert_eq!(registered_ids, vec!["cyq_perf", "cyq_chips"]);
+
+        let cyq_perf_set: BTreeSet<&str> = CYQ_FACTOR_NAMES.into_iter().collect();
+        let cyq_chips_set: BTreeSet<&str> = CYQ_CHIPS_FACTOR_NAMES.into_iter().collect();
+        assert!(cyq_perf_set.is_disjoint(&cyq_chips_set));
+
+        assert_eq!(enrichers[0].output_features(), &CYQ_FACTOR_NAMES);
+        assert_eq!(enrichers[1].output_features(), &CYQ_CHIPS_FACTOR_NAMES);
+
+        let manifest = build_factor_manifest();
+        for method in [Method::B2, Method::Scm, Method::Pbm] {
+            let method_manifest = &manifest.methods[method.as_str()];
+            for feature in CYQ_FACTOR_NAMES.iter().chain(CYQ_CHIPS_FACTOR_NAMES.iter()) {
+                let excluded_for_ma25 = matches!(method, Method::Scm | Method::Pbm)
+                    && *feature == "cyq_cost_85_to_close_pct";
+                let present = method_manifest
+                    .raw_factor_columns
+                    .iter()
+                    .any(|column| column == feature);
+                assert_eq!(
+                    present,
+                    !excluded_for_ma25,
+                    "unexpected manifest presence for enricher feature {feature} in {}",
+                    method.as_str()
+                );
+            }
+            if let Some(policy) = method_spec(method).post_rerank {
+                for feature in policy.required_factors() {
+                    let matched: Vec<&str> = enrichers
+                        .iter()
+                        .filter(|enricher| enricher.matches_feature(feature))
+                        .map(|enricher| enricher.id())
+                        .collect();
+                    assert_eq!(
+                        matched.len(),
+                        1,
+                        "post_rerank factor {feature} must match exactly one enricher, got {matched:?}"
+                    );
+                    let owner = enrichers
+                        .iter()
+                        .find(|enricher| enricher.id() == matched[0])
+                        .unwrap();
+                    assert!(
+                        owner.output_features().contains(feature),
+                        "post_rerank factor {feature} must be declared in {}::output_features()",
+                        owner.id()
+                    );
+                }
+            }
+        }
+
+        let mut all_manifest_columns = BTreeSet::new();
+        for method_manifest in manifest.methods.values() {
+            all_manifest_columns.extend(method_manifest.raw_factor_columns.iter().cloned());
+            all_manifest_columns
+                .extend(method_manifest.training_categorical_columns.iter().cloned());
+            all_manifest_columns.extend(
+                method_manifest
+                    .training_macd_numeric_columns
+                    .iter()
+                    .cloned(),
+            );
+            all_manifest_columns.extend(method_manifest.context_numeric_columns.iter().cloned());
+        }
+        all_manifest_columns.extend(manifest.czsc_categorical_columns.iter().cloned());
+        all_manifest_columns.extend(manifest.stk_factor_pro_columns.iter().cloned());
+        for dynamic_sample in [
+            "market_index_csi300_ret_5d_pct",
+            "sw_l2_main_index_ret_5d_pct",
+            "sw_l2_main_moneyflow_net_5d",
+            "czsc_w_bi_available",
+            "czsc_m_zs_width_pct",
+            "stk_macd_dif_qfq",
+        ] {
+            all_manifest_columns.insert(dynamic_sample.to_string());
+        }
+
+        for column in &all_manifest_columns {
+            let matched: Vec<&str> = enrichers
+                .iter()
+                .filter(|enricher| enricher.matches_feature(column))
+                .map(|enricher| enricher.id())
+                .collect();
+            if cyq_perf_set.contains(column.as_str()) {
+                assert_eq!(matched, vec!["cyq_perf"], "unexpected match for {column}");
+            } else if cyq_chips_set.contains(column.as_str()) {
+                assert_eq!(matched, vec!["cyq_chips"], "unexpected match for {column}");
+            } else {
+                assert!(
+                    matched.is_empty(),
+                    "non-CYQ manifest column {column} unexpectedly matched {matched:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn enricher_catalog_validator_detects_duplicate_ids_and_matching_ambiguity() {
+        struct DuplicateIdEnricher;
+        impl FactorEnricher for DuplicateIdEnricher {
+            fn id(&self) -> &'static str {
+                "cyq_perf"
+            }
+            fn output_features(&self) -> &'static [&'static str] {
+                &["custom_dup_metric"]
+            }
+            fn matches_feature(&self, name: &str) -> bool {
+                name == "custom_dup_metric"
+            }
+            fn enrich(
+                &self,
+                _ctx: &EnrichContext<'_>,
+                _rows: &mut [FactorRow],
+            ) -> CyqEnrichmentReport {
+                CyqEnrichmentReport::default()
+            }
+        }
+
+        struct AmbiguousMatcherEnricher;
+        impl FactorEnricher for AmbiguousMatcherEnricher {
+            fn id(&self) -> &'static str {
+                "cyq_shadow"
+            }
+            fn output_features(&self) -> &'static [&'static str] {
+                &["cyq_shadow_metric"]
+            }
+            fn matches_feature(&self, name: &str) -> bool {
+                name == "cyq_winner_rate" || name == "cyq_shadow_metric"
+            }
+            fn enrich(
+                &self,
+                _ctx: &EnrichContext<'_>,
+                _rows: &mut [FactorRow],
+            ) -> CyqEnrichmentReport {
+                CyqEnrichmentReport::default()
+            }
+        }
+
+        struct UnmatchedOutputEnricher;
+        impl FactorEnricher for UnmatchedOutputEnricher {
+            fn id(&self) -> &'static str {
+                "broken_output"
+            }
+            fn output_features(&self) -> &'static [&'static str] {
+                &["broken_metric"]
+            }
+            fn matches_feature(&self, _name: &str) -> bool {
+                false
+            }
+            fn enrich(
+                &self,
+                _ctx: &EnrichContext<'_>,
+                _rows: &mut [FactorRow],
+            ) -> CyqEnrichmentReport {
+                CyqEnrichmentReport::default()
+            }
+        }
+
+        static DUP: DuplicateIdEnricher = DuplicateIdEnricher;
+        static AMBIGUOUS: AmbiguousMatcherEnricher = AmbiguousMatcherEnricher;
+        static UNMATCHED: UnmatchedOutputEnricher = UnmatchedOutputEnricher;
+
+        let dup_errors = validate_enricher_catalog(&[&CyqPerfEnricher, &DUP]);
+        assert!(
+            dup_errors
+                .iter()
+                .any(|error| error.contains("duplicate enricher id: cyq_perf")),
+            "expected duplicate id error, got {dup_errors:?}"
+        );
+
+        let ambiguous_errors = validate_enricher_catalog(&[&CyqPerfEnricher, &AMBIGUOUS]);
+        assert!(
+            ambiguous_errors
+                .iter()
+                .any(|error| error.contains("cyq_winner_rate") && error.contains("ambiguous")),
+            "expected ambiguity error, got {ambiguous_errors:?}"
+        );
+
+        let unmatched_errors = validate_enricher_catalog(&[&UNMATCHED]);
+        assert!(
+            unmatched_errors
+                .iter()
+                .any(|error| error.contains("broken_metric") && error.contains("does not match")),
+            "expected self-match error, got {unmatched_errors:?}"
+        );
+    }
+
+    #[test]
+    fn cyq_perf_and_cyq_chips_merge_disjoint_outputs_and_override_stale_db_cyq() {
+        use crate::factors::cyq::{
+            CYQ_FACTOR_NAMES, CyqPerfProvider, CyqPerfRow, enrich_factor_rows_with_provider,
+        };
+        use crate::factors::cyq_chips::{
+            CYQ_CHIPS_FACTOR_NAMES, CyqChip, CyqChipsProvider,
+            enrich_chip_factor_rows_with_provider,
+        };
+
+        struct StubPerfProvider;
+        impl CyqPerfProvider for StubPerfProvider {
+            fn fetch_for_date(&self, _trade_date: NaiveDate) -> anyhow::Result<Vec<CyqPerfRow>> {
+                Ok(vec![CyqPerfRow {
+                    ts_code: "000001.SZ".to_string(),
+                    cost_5pct: Some(8.0),
+                    cost_15pct: Some(9.0),
+                    cost_50pct: Some(9.5),
+                    cost_85pct: Some(11.0),
+                    cost_95pct: Some(12.0),
+                    weight_avg: Some(10.2),
+                    winner_rate: Some(61.5),
+                }])
+            }
+        }
+
+        struct StubChipsProvider;
+        impl CyqChipsProvider for StubChipsProvider {
+            fn fetch_for_symbol(
+                &self,
+                _code: &str,
+                _trade_date: NaiveDate,
+            ) -> anyhow::Result<Vec<CyqChip>> {
+                Ok(vec![
+                    CyqChip {
+                        price: 9.0,
+                        percent: 25.0,
+                    },
+                    CyqChip {
+                        price: 10.0,
+                        percent: 50.0,
+                    },
+                    CyqChip {
+                        price: 11.0,
+                        percent: 25.0,
+                    },
+                ])
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let date = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
+        let mut row = FactorRow::new("000001.SZ", Method::B2);
+        row.factors
+            .insert("close".to_string(), FactorValue::Number(10.0));
+        row.factors
+            .insert("close_to_ma25_pct".to_string(), FactorValue::Number(1.5));
+        row.factors
+            .insert("cyq_winner_rate".to_string(), FactorValue::Number(11.1));
+        row.factors.insert(
+            "cyq_chips_near_close_5pct".to_string(),
+            FactorValue::Number(9.9),
+        );
+        let mut rows = vec![row];
+
+        let perf_report =
+            enrich_factor_rows_with_provider(root.path(), date, &mut rows, &StubPerfProvider);
+        let chips_report =
+            enrich_chip_factor_rows_with_provider(root.path(), date, &mut rows, &StubChipsProvider);
+
+        assert_eq!(perf_report.enriched_count, 1);
+        assert_eq!(chips_report.enriched_count, 1);
+        assert_eq!(rows[0].factors["close"], FactorValue::Number(10.0));
+        assert_eq!(
+            rows[0].factors["close_to_ma25_pct"],
+            FactorValue::Number(1.5)
+        );
+        assert_eq!(
+            rows[0].factors["cyq_winner_rate"],
+            FactorValue::Number(61.5)
+        );
+        assert_eq!(
+            rows[0].factors["cyq_chips_near_close_5pct"],
+            FactorValue::Number(50.0)
+        );
+        for name in CYQ_FACTOR_NAMES.iter().chain(CYQ_CHIPS_FACTOR_NAMES.iter()) {
+            assert!(
+                rows[0].factors.contains_key(*name),
+                "missing enriched key {name}"
+            );
+        }
+        assert_eq!(rows[0].diagnostics["cyq_perf"]["status"], "available");
+        assert_eq!(rows[0].diagnostics["cyq_chips"]["status"], "available");
     }
 }
