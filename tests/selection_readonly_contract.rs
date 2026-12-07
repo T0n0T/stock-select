@@ -743,3 +743,201 @@ fn shared_contract_fixtures_deserialize_both_legacy_v1_and_revised_optional_rows
         }
     }
 }
+
+#[test]
+fn partial_hit_fallback_preserves_history_factors_and_slims_select_artifacts_under_50kb() {
+    use stock_select::cache::{prepared_cache_start_date, write_prepared_cache};
+    use stock_select::model::PreparedRow;
+
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = temp.path().join("runtime");
+    let pick_date = NaiveDate::from_ymd_opt(2026, 5, 25).unwrap();
+
+    // Prepared cache contains 25 days for 000001.SZ only (close_to_ma25_pct = (125 - 100) / 100 * 100 = 25.0).
+    // 000002.SZ is absent from prepared cache AND omits close/turnover_n, forcing
+    // factor_rows_from_prepared_context() to return None and trigger CandidatePayloadFactorProvider fallback.
+    let prepared_rows = (1..=25)
+        .map(|day| {
+            let trade_date = NaiveDate::from_ymd_opt(2026, 5, day).unwrap();
+            let close = 100.0 + day as f64;
+            PreparedRow {
+                ts_code: "000001.SZ".to_string(),
+                trade_date,
+                open: close - 0.5,
+                high: close + 1.0,
+                low: close - 1.0,
+                close,
+                volume: 1000.0,
+                turnover_n: 12.0,
+                turnover_rate: Some(1.5),
+                k: 50.0,
+                d: 40.0,
+                j: 60.0,
+                zxdq: Some(close - 1.0),
+                zxdkx: Some(close - 2.0),
+                dif: 0.3,
+                dea: 0.2,
+                macd_hist: 0.1,
+                ma25: Some(100.0),
+                ma60: None,
+                ma144: None,
+                chg_d: None,
+                weekly_ma_bull: true,
+                max_vol_not_bearish: false,
+                v_shrink: true,
+                safe_mode: false,
+                lt_filter: true,
+                db_factors: BTreeMap::new(),
+            }
+        })
+        .collect::<Vec<_>>();
+    write_prepared_cache(
+        &runtime,
+        Method::B2,
+        pick_date,
+        prepared_cache_start_date(pick_date),
+        pick_date,
+        &prepared_rows,
+    )
+    .unwrap();
+
+    let model_dir = temp.path().join("model_ma25");
+    std::fs::create_dir_all(&model_dir).unwrap();
+    let weights_path = model_dir.join("weights.json");
+    let metadata_path = model_dir.join("model_metadata.json");
+    std::fs::write(
+        &weights_path,
+        serde_json::to_vec_pretty(&json!({
+            "schema_version": 1,
+            "intercept": 0.0,
+            "feature_names": ["close_to_ma25_pct"],
+            "weights": [1.0]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        &metadata_path,
+        serde_json::to_vec_pretty(&json!({
+            "model_format": "linear_json",
+            "model_file": "weights.json",
+            "preprocess": "none",
+            "numeric_columns": ["close_to_ma25_pct"],
+            "categorical_columns": [],
+            "feature_names": ["close_to_ma25_pct"],
+            "categorical_encoding": "one_hot",
+            "categorical_levels": {},
+            "one_hot_levels": {}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let candidates_path = runtime.join("candidates/2026-05-25.b2.json");
+    write_candidates_file(
+        &candidates_path,
+        Method::B2,
+        pick_date,
+        json!([
+            {"code": "000001.SZ", "name": "部分命中股"},
+            {"code": "000002.SZ", "name": "缺行回退股", "factors": {"close_to_ma25_pct": 10.0}}
+        ]),
+        None,
+    );
+
+    // Plant a local cyq_perf cache so b2 post-rerank enricher stays 100% offline.
+    std::fs::create_dir_all(runtime.join("cyq_perf")).unwrap();
+    std::fs::write(
+        runtime.join("cyq_perf/2026-05-25.json"),
+        serde_json::to_vec_pretty(&json!({
+            "trade_date": "2026-05-25",
+            "fetched_complete": true,
+            "rows": {}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Plant a legacy select/factors.json to verify rerun cleans up stale duplicate factors file.
+    let paths = SelectionRunPaths::new(&runtime, Method::B2, "2026-05-25");
+    std::fs::create_dir_all(&paths.run_dir).unwrap();
+    std::fs::write(paths.run_dir.join("factors.json"), b"{\"stale\": true}").unwrap();
+
+    let result = run_selection(SelectionRunRequest {
+        method: Method::B2,
+        pick_date,
+        runtime_root: runtime.clone(),
+        duckdb_path: String::new(),
+        intraday: false,
+        candidates_path,
+        model_path: Some(weights_path),
+        model_feature_metadata_path: Some(metadata_path),
+        environment: Some(manual_env(pick_date)),
+        record: false,
+        record_window_trading_days: None,
+        record_limit: None,
+    })
+    .unwrap();
+
+    let store = ArtifactStore::new(&runtime);
+    let verified = store.verify_consistent_batch(&paths).unwrap();
+    assert_eq!(verified.run_id, result.run_id);
+    assert!(
+        verified.artifacts.select_factors.is_none(),
+        "select/factors.json must not be declared in manifest"
+    );
+    assert!(
+        !paths.run_dir.join("factors.json").exists(),
+        "select/factors.json duplicate must not be written (and stale file must be cleaned)"
+    );
+
+    // Partial-hit fallback parity: 000001.SZ still computed close_to_ma25_pct=25.0 from prepared history,
+    // outranking 000002.SZ (10.0) with exact raw scores.
+    let run_factors: Value =
+        serde_json::from_slice(&std::fs::read(runtime.join(&verified.factors_source)).unwrap())
+            .unwrap();
+    assert_eq!(run_factors["rows"][0]["code"], "000001.SZ");
+    assert_eq!(run_factors["rows"][0]["factors"]["close_to_ma25_pct"], 25.0);
+    assert_eq!(
+        run_factors["rows"][0]["diagnostics"]["history_source"],
+        "prepared_cache"
+    );
+    assert_eq!(run_factors["rows"][1]["code"], "000002.SZ");
+    assert_eq!(run_factors["rows"][1]["factors"]["close_to_ma25_pct"], 10.0);
+
+    let ranked: Value = store
+        .read_validated(&paths.ranked_path(), SELECTION_ARTIFACT_SCHEMA_VERSION)
+        .unwrap();
+    assert_eq!(ranked["rows"][0]["code"], "000001.SZ");
+    assert_eq!(ranked["rows"][0]["model_rank"], 1);
+    assert_eq!(ranked["rows"][0]["raw_model_score"], 25.0);
+    assert_eq!(ranked["rows"][1]["code"], "000002.SZ");
+    assert_eq!(ranked["rows"][1]["model_rank"], 2);
+    assert_eq!(ranked["rows"][1]["raw_model_score"], 10.0);
+
+    // Persisted select/candidates.json must strip heavy raw_payload.history and history_source.
+    let persisted_candidates: Value = store
+        .read_validated(&paths.candidates_path(), SELECTION_ARTIFACT_SCHEMA_VERSION)
+        .unwrap();
+    for row in persisted_candidates["rows"].as_array().unwrap() {
+        let raw_payload = row["raw_payload"].as_object().unwrap();
+        assert!(
+            !raw_payload.contains_key("history"),
+            "persisted select/candidates.json must not serialize history array"
+        );
+        assert!(
+            !raw_payload.contains_key("history_source"),
+            "persisted select/candidates.json must not serialize history_source"
+        );
+    }
+
+    // Total directory size of select/<key>.<method>/ must stay well under 50 KB.
+    let total_bytes: u64 = std::fs::read_dir(&paths.run_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().metadata().unwrap().len())
+        .sum();
+    assert!(
+        total_bytes < 50 * 1024,
+        "select run dir exceeded 50 KB budget: {total_bytes} bytes"
+    );
+}

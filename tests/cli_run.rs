@@ -32,6 +32,15 @@ fn write_default_b2_model(root: &std::path::Path) {
     copy_fixture_b2_model_artifacts(root);
 }
 
+fn read_run_factors(runtime_root: &std::path::Path, run_dir: &std::path::Path) -> Value {
+    let run: Value =
+        serde_json::from_slice(&std::fs::read(run_dir.join("run.json")).unwrap()).unwrap();
+    let factors_source = run["factors_source"]
+        .as_str()
+        .expect("run.json must declare factors_source");
+    serde_json::from_slice(&std::fs::read(runtime_root.join(factors_source)).unwrap()).unwrap()
+}
+
 fn write_candidates(root: &std::path::Path) -> std::path::PathBuf {
     write_candidates_for_date(root, "2026-05-25")
 }
@@ -364,7 +373,7 @@ fn b2_run_writes_model_first_selection_artifacts() {
     let run_dir = temp.path().join("select/2026-05-25.b2");
     assert!(run_dir.join("run.json").exists());
     assert!(run_dir.join("candidates.json").exists());
-    assert!(run_dir.join("factors.json").exists());
+    assert!(!run_dir.join("factors.json").exists());
     assert!(run_dir.join("ranked.json").exists());
     assert!(run_dir.join("display.json").exists());
 
@@ -375,8 +384,7 @@ fn b2_run_writes_model_first_selection_artifacts() {
     assert_eq!(ranked["rows"][0]["code"], "000001.SZ");
     assert_eq!(ranked["rows"][0]["model_rank"], 1);
 
-    let factors: Value =
-        serde_json::from_slice(&std::fs::read(run_dir.join("factors.json")).unwrap()).unwrap();
+    let factors = read_run_factors(temp.path(), &run_dir);
     assert_eq!(factors["rows"][0]["factors"]["close"], 10.0);
     assert_eq!(factors["rows"][0]["factors"]["turnover_n"], 1000.0);
     assert!(factors["rows"][0]["factors"].get("model_score").is_none());
@@ -441,8 +449,7 @@ fn scm_run_uses_method_model_dir_and_factor_profile() {
         Some(temp.path().join("models/scm/model.txt").to_str().unwrap())
     );
 
-    let factors: Value =
-        serde_json::from_slice(&std::fs::read(run_dir.join("factors.json")).unwrap()).unwrap();
+    let factors = read_run_factors(temp.path(), &run_dir);
     assert_eq!(factors["method"], "scm");
     assert_eq!(factors["rows"][0]["diagnostics"]["factor_profile"], "scm");
 }
@@ -912,10 +919,7 @@ fn scm_run_fetches_only_the_cyq_source_declared_by_model_metadata() {
             ])
             .assert()
             .success();
-        let factors: Value = serde_json::from_slice(
-            &std::fs::read(temp.path().join("select/2026-05-25.scm/factors.json")).unwrap(),
-        )
-        .unwrap();
+        let factors = read_run_factors(temp.path(), &temp.path().join("select/2026-05-25.scm"));
         let diagnostic = &factors["rows"][0]["diagnostics"];
         assert_eq!(
             diagnostic.get("cyq_perf").is_some(),
@@ -966,14 +970,10 @@ fn intraday_run_skips_chips_even_when_metadata_requests_them() {
         ])
         .assert()
         .success();
-    let factors: Value = serde_json::from_slice(
-        &std::fs::read(
-            temp.path()
-                .join("select/2026-05-25.intraday.b2/factors.json"),
-        )
-        .unwrap(),
-    )
-    .unwrap();
+    let factors = read_run_factors(
+        temp.path(),
+        &temp.path().join("select/2026-05-25.intraday.b2"),
+    );
     for row in factors["rows"].as_array().unwrap() {
         assert!(row["diagnostics"].get("cyq_chips").is_none());
         assert!(row["factors"].get("cyq_chips_support_10pct").is_none());
@@ -1030,10 +1030,7 @@ fn b2_run_enriches_factor_artifact_from_cached_cyq_data() {
         .assert()
         .success();
 
-    let factors: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(temp.path().join("select/2026-05-25.b2/factors.json")).unwrap(),
-    )
-    .unwrap();
+    let factors = read_run_factors(temp.path(), &temp.path().join("select/2026-05-25.b2"));
     assert_eq!(factors["rows"][0]["code"], "000001.SZ");
     assert_eq!(factors["rows"][0]["factors"]["cyq_winner_rate"], 53.2);
     assert_eq!(
@@ -1070,10 +1067,7 @@ fn b2_run_warns_but_continues_when_cyq_token_is_missing() {
         .success()
         .stderr(predicate::str::contains("TUSHARE_TOKEN is not configured"));
 
-    let factors: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(temp.path().join("select/2026-05-25.b2/factors.json")).unwrap(),
-    )
-    .unwrap();
+    let factors = read_run_factors(temp.path(), &temp.path().join("select/2026-05-25.b2"));
     assert_eq!(
         factors["rows"][0]["diagnostics"]["cyq_perf"]["status"],
         "missing_row"
@@ -1125,10 +1119,7 @@ fn b2_run_persists_environment_and_injects_env_factor() {
     assert_eq!(run["environment"]["reason"], "manual weak market");
     assert_eq!(run["environment"]["source"], "manual_override");
 
-    let factors: Value = serde_json::from_slice(
-        &std::fs::read(temp.path().join("select/2026-05-25.b2/factors.json")).unwrap(),
-    )
-    .unwrap();
+    let factors = read_run_factors(temp.path(), &temp.path().join("select/2026-05-25.b2"));
     assert_eq!(factors["rows"][0]["factors"]["env"], "weak");
     assert_eq!(factors["rows"][1]["factors"]["env"], "weak");
 }
@@ -1859,8 +1850,7 @@ fn b2_run_injects_history_from_prepared_cache_when_candidate_has_no_history() {
     .success();
 
     let run_dir = temp.path().join("select/2026-05-25.b2");
-    let factors: Value =
-        serde_json::from_slice(&std::fs::read(run_dir.join("factors.json")).unwrap()).unwrap();
+    let factors = read_run_factors(temp.path(), &run_dir);
     assert_eq!(factors["rows"][0]["code"], "000001.SZ");
     assert_eq!(factors["rows"][0]["factors"]["close_to_ma25_pct"], 25.0);
     assert_eq!(
@@ -1965,10 +1955,7 @@ fn b2_run_uses_prepared_cache_factor_path_for_market_state_factors() {
     .assert()
     .success();
 
-    let factors: Value = serde_json::from_slice(
-        &std::fs::read(temp.path().join("select/2026-05-25.b2/factors.json")).unwrap(),
-    )
-    .unwrap();
+    let factors = read_run_factors(temp.path(), &temp.path().join("select/2026-05-25.b2"));
     assert_eq!(
         factors["rows"][0]["diagnostics"]["factor_source"],
         "rust_factor_library"
@@ -2023,8 +2010,7 @@ fn b2_run_replaces_incomplete_candidate_history_from_prepared_cache() {
     .success();
 
     let run_dir = temp.path().join("select/2026-05-25.b2");
-    let factors: Value =
-        serde_json::from_slice(&std::fs::read(run_dir.join("factors.json")).unwrap()).unwrap();
+    let factors = read_run_factors(temp.path(), &run_dir);
     assert_eq!(factors["rows"][0]["code"], "000001.SZ");
     assert_eq!(factors["rows"][0]["factors"]["close_to_ma25_pct"], 25.0);
     assert_eq!(
@@ -2074,8 +2060,7 @@ fn b2_intraday_run_injects_history_from_intraday_prepared_cache() {
     .success();
 
     let run_dir = temp.path().join("select/2026-05-25.intraday.b2");
-    let factors: Value =
-        serde_json::from_slice(&std::fs::read(run_dir.join("factors.json")).unwrap()).unwrap();
+    let factors = read_run_factors(temp.path(), &run_dir);
     assert_eq!(factors["rows"][0]["code"], "000001.SZ");
     assert_eq!(factors["rows"][0]["factors"]["close_to_ma25_pct"], 12.5);
     assert_eq!(
@@ -2128,8 +2113,7 @@ fn b2_run_skips_prepared_cache_when_metadata_is_missing() {
     .success();
 
     let run_dir = temp.path().join("select/2026-05-25.b2");
-    let factors: Value =
-        serde_json::from_slice(&std::fs::read(run_dir.join("factors.json")).unwrap()).unwrap();
+    let factors = read_run_factors(temp.path(), &run_dir);
     assert_eq!(factors["rows"][0]["code"], "000001.SZ");
     assert!(
         factors["rows"][0]["factors"]
@@ -2510,10 +2494,8 @@ fn entry_policy_and_b2_post_rerank_precedence_across_override_metadata_and_metho
         &std::fs::read(temp.path().join("select/2026-05-25.pbm/ranked.json")).unwrap(),
     )
     .unwrap();
-    let pbm_neutral_factors: Value = serde_json::from_slice(
-        &std::fs::read(temp.path().join("select/2026-05-25.pbm/factors.json")).unwrap(),
-    )
-    .unwrap();
+    let pbm_neutral_factors =
+        read_run_factors(temp.path(), &temp.path().join("select/2026-05-25.pbm"));
     assert_eq!(pbm_neutral_ranked["rows"][0]["model_score"], 1.0);
     assert!(
         pbm_neutral_factors["rows"][0]["factors"]

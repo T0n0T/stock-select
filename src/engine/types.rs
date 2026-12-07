@@ -19,6 +19,18 @@ pub struct SelectionCandidate {
     pub raw_payload: Value,
 }
 
+impl SelectionCandidate {
+    /// 返回不含重型历史 K 线数组（`history`、`history_source`）的精简副本，用于 `select/` 落盘减负。
+    pub fn without_history_payload(&self) -> Self {
+        let mut slim = self.clone();
+        if let Some(object) = slim.raw_payload.as_object_mut() {
+            object.remove("history");
+            object.remove("history_source");
+        }
+        slim
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RankedCandidate {
     pub code: String,

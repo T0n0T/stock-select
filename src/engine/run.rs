@@ -111,8 +111,6 @@ pub fn run_selection(request: SelectionRunRequest) -> anyhow::Result<SelectionRu
         request.intraday,
         &candidate_codes,
     )?;
-    inject_prepared_history_if_available(&mut candidates, prepared_context.as_ref());
-    eprintln!("[selection] prepared history injection checked");
     let factor_started = Instant::now();
     let mut factors = match factor_rows_from_prepared_context(
         prepared_context.as_ref(),
@@ -126,6 +124,8 @@ pub fn run_selection(request: SelectionRunRequest) -> anyhow::Result<SelectionRu
     )? {
         Some(rows) => rows,
         None => {
+            inject_prepared_history_if_available(&mut candidates, prepared_context.as_ref());
+            eprintln!("[selection] prepared history injected for payload fallback");
             let factor_provider = CandidatePayloadFactorProvider;
             candidates
                 .iter()
@@ -235,22 +235,22 @@ pub fn run_selection(request: SelectionRunRequest) -> anyhow::Result<SelectionRu
         None => ArtifactProvenance::current(None),
     };
     let store = ArtifactStore::new(&request.runtime_root);
+    let persisted_candidates: Vec<SelectionCandidate> = candidates
+        .iter()
+        .map(SelectionCandidate::without_history_payload)
+        .collect();
     let candidates_ref = store.write_enveloped_with_run_id(
         &paths.candidates_path(),
         request.method,
         &artifact_key,
         &run_id,
         provenance.clone(),
-        json!({ "rows": candidates }),
+        json!({ "rows": persisted_candidates }),
     )?;
-    let select_factors_ref = store.write_enveloped_with_run_id(
-        &paths.factors_path(),
-        request.method,
-        &artifact_key,
-        &run_id,
-        provenance.clone(),
-        json!({ "rows": factors }),
-    )?;
+    let stale_select_factors_path = paths.run_dir.join("factors.json");
+    if stale_select_factors_path.exists() {
+        std::fs::remove_file(&stale_select_factors_path)?;
+    }
     let ranked_ref = store.write_enveloped_with_run_id(
         &paths.ranked_path(),
         request.method,
@@ -292,7 +292,7 @@ pub fn run_selection(request: SelectionRunRequest) -> anyhow::Result<SelectionRu
             path: factor_snapshot.relative_path.clone(),
             sha256: factor_snapshot.sha256.clone(),
         },
-        select_factors: Some(select_factors_ref),
+        select_factors: None,
     };
     let mut run_payload = json!({
         "intraday": request.intraday,
