@@ -1572,7 +1572,7 @@ fn b2_intraday_run_without_candidates_requires_tushare_token() {
 }
 
 #[test]
-fn review_list_reads_display_after_intraday_run() {
+fn show_reads_display_after_intraday_run() {
     let temp = tempfile::tempdir().unwrap();
     let candidates_path = write_candidates(temp.path());
     write_lightgbm_model_artifacts(temp.path());
@@ -1595,12 +1595,11 @@ fn review_list_reads_display_after_intraday_run() {
     .assert()
     .success();
 
-    let mut review_list = Command::cargo_bin("stock-select-rs").unwrap();
-    review_list
-        .current_dir(temp.path())
+    let mut show = Command::cargo_bin("stock-select-rs").unwrap();
+    show.current_dir(temp.path())
         .env_remove("DUCKDB_PATH")
         .args([
-            "review-list",
+            "show",
             "--runtime-root",
             temp.path().to_str().unwrap(),
             "--pick-date",
@@ -1614,48 +1613,6 @@ fn review_list_reads_display_after_intraday_run() {
         .assert()
         .success()
         .stdout(predicate::str::contains("1\t"));
-}
-
-#[test]
-fn review_list_record_flag_updates_record_when_it_auto_runs_selection() {
-    let temp = tempfile::tempdir().unwrap();
-    let pick_date = NaiveDate::from_ymd_opt(2026, 5, 25).unwrap();
-    write_lightgbm_model_artifacts(temp.path());
-    write_two_code_selecting_prepared_cache(temp.path(), pick_date);
-
-    let mut cmd = Command::cargo_bin("stock-select-rs").unwrap();
-    cmd.current_dir(temp.path())
-        .env_remove("DUCKDB_PATH")
-        .args([
-            "review-list",
-            "--runtime-root",
-            temp.path().to_str().unwrap(),
-            "--pick-date",
-            "2026-05-25",
-            "--method",
-            "b2",
-            "--environment-state",
-            "strong",
-            "--record",
-            "--record-window-trading-days",
-            "4",
-            "--limit",
-            "1",
-        ])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("1\t"));
-
-    let record = std::fs::read_to_string(temp.path().join("record.csv")).unwrap();
-    assert!(record.contains("000001.SZ"));
-    assert!(record.contains("b2,2026-05-25,1,"));
-    let run: Value = serde_json::from_slice(
-        &std::fs::read(temp.path().join("select/2026-05-25.b2/run.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(run["record"]["enabled"], true);
-    assert_eq!(run["record"]["window_trading_days"], 4);
-    assert_eq!(run["record"]["limit"], 30);
 }
 
 #[test]

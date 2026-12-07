@@ -9,14 +9,14 @@ use crate::engine::types::DisplayRow;
 use crate::model::InstrumentInfo;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum ReviewOutputFormat {
+pub enum DisplayOutputFormat {
     Auto,
     Table,
     Tsv,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct ReviewContextSummary {
+pub struct SelectionContextSummary {
     pub pick_date: Option<String>,
     pub method: Option<String>,
     pub intraday: bool,
@@ -31,7 +31,7 @@ pub struct ReviewContextSummary {
     pub entry_summary: Option<String>,
 }
 
-impl ReviewContextSummary {
+impl SelectionContextSummary {
     pub fn from_run_json(run_json: &Value, rows: &[DisplayRow]) -> Option<Self> {
         let env_obj = run_json.get("market_env_score").and_then(Value::as_object);
         let cycle_obj = run_json.get("sentiment_cycle").and_then(Value::as_object);
@@ -213,12 +213,12 @@ fn format_sentiment_phase(phase: &str) -> String {
     format!("{zh}({phase})")
 }
 
-pub struct ReviewTableFormatter {
-    format: ReviewOutputFormat,
+pub struct SelectionTableFormatter {
+    format: DisplayOutputFormat,
 }
 
-impl ReviewTableFormatter {
-    pub fn new(format: ReviewOutputFormat) -> Self {
+impl SelectionTableFormatter {
+    pub fn new(format: DisplayOutputFormat) -> Self {
         Self { format }
     }
 
@@ -237,19 +237,19 @@ impl ReviewTableFormatter {
     pub fn format_with_context(
         &self,
         rows: &[DisplayRow],
-        context: Option<&ReviewContextSummary>,
+        context: Option<&SelectionContextSummary>,
         is_terminal: bool,
     ) -> Vec<String> {
         let use_table = match self.format {
-            ReviewOutputFormat::Table => true,
-            ReviewOutputFormat::Auto => is_terminal,
-            ReviewOutputFormat::Tsv => false,
+            DisplayOutputFormat::Table => true,
+            DisplayOutputFormat::Auto => is_terminal,
+            DisplayOutputFormat::Tsv => false,
         };
         if !use_table {
             return format_display_lines(rows);
         }
         let mut lines = context
-            .map(ReviewContextSummary::format_lines)
+            .map(SelectionContextSummary::format_lines)
             .unwrap_or_default();
         lines.extend(format_display_table(rows));
         lines
@@ -262,7 +262,7 @@ pub fn limit_display_rows(
 ) -> anyhow::Result<Vec<DisplayRow>> {
     if let Some(limit) = limit {
         if limit == 0 {
-            anyhow::bail!("review-list limit must be greater than 0");
+            anyhow::bail!("show limit must be greater than 0");
         }
         rows.truncate(limit);
     }
@@ -418,26 +418,26 @@ mod tests {
         let rows = [display_row()];
         let table = format_display_table(&rows);
         let tsv = ["1\t000001.SZ\t平安银行\t银行\t0.750000"];
-        let formatter = ReviewTableFormatter::new(ReviewOutputFormat::Table);
+        let formatter = SelectionTableFormatter::new(DisplayOutputFormat::Table);
         assert_eq!(formatter.format(&rows, true), table);
         assert_eq!(formatter.format(&rows, false), table);
-        let formatter = ReviewTableFormatter::new(ReviewOutputFormat::Tsv);
+        let formatter = SelectionTableFormatter::new(DisplayOutputFormat::Tsv);
         assert_eq!(formatter.format(&rows, true), tsv);
         assert_eq!(formatter.format(&rows, false), tsv);
-        let formatter = ReviewTableFormatter::new(ReviewOutputFormat::Auto);
+        let formatter = SelectionTableFormatter::new(DisplayOutputFormat::Auto);
         assert_eq!(formatter.format(&rows, true), table);
         assert_eq!(formatter.format(&rows, false), tsv);
     }
 
     #[test]
     fn limits_rows_and_rejects_zero_limit() -> anyhow::Result<()> {
-        let formatter = ReviewTableFormatter::new(ReviewOutputFormat::Auto);
+        let formatter = SelectionTableFormatter::new(DisplayOutputFormat::Auto);
         let rows = vec![display_row(), display_row()];
         assert_eq!(formatter.limit_rows(rows.clone(), None)?.len(), 2);
         assert_eq!(formatter.limit_rows(rows.clone(), Some(1))?, rows[..1]);
         assert_eq!(
             formatter.limit_rows(rows, Some(0)).unwrap_err().to_string(),
-            "review-list limit must be greater than 0"
+            "show limit must be greater than 0"
         );
         Ok(())
     }
@@ -500,8 +500,8 @@ mod tests {
                 "breadth_note": "全市场普跌，退潮空仓"
             }
         });
-        let summary = ReviewContextSummary::from_run_json(&run_json, &[r1.clone()]).unwrap();
-        let table = ReviewTableFormatter::new(ReviewOutputFormat::Table).format_with_context(
+        let summary = SelectionContextSummary::from_run_json(&run_json, &[r1.clone()]).unwrap();
+        let table = SelectionTableFormatter::new(DisplayOutputFormat::Table).format_with_context(
             &[r1.clone()],
             Some(&summary),
             false,
@@ -510,7 +510,7 @@ mod tests {
         assert_eq!(table[1], "情绪说明: 全市场普跌，退潮空仓");
         assert!(table[2].contains("开仓 / 原分"));
 
-        let tsv = ReviewTableFormatter::new(ReviewOutputFormat::Tsv).format_with_context(
+        let tsv = SelectionTableFormatter::new(DisplayOutputFormat::Tsv).format_with_context(
             &[r1],
             Some(&summary),
             true,

@@ -3,83 +3,83 @@ use predicates::prelude::*;
 use serde_json::json;
 
 #[test]
-fn review_list_rejects_zero_limit() {
+fn show_fails_with_run_hint_when_display_artifact_is_missing_and_writes_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+
+    Command::cargo_bin("stock-select-rs")
+        .unwrap()
+        .current_dir(temp.path())
+        .env_remove("DUCKDB_PATH")
+        .args([
+            "show",
+            "--runtime-root",
+            temp.path().to_str().unwrap(),
+            "--pick-date",
+            "2026-05-26",
+            "--method",
+            "b2",
+        ])
+        .assert()
+        .failure()
+        .stdout(predicate::str::is_empty())
+        .stderr(
+            predicate::str::contains("selection display artifact not found").and(
+                predicate::str::contains("stock-select-rs run --method b2 --pick-date 2026-05-26"),
+            ),
+        );
+
+    assert!(!temp.path().join("select").exists());
+    assert!(!temp.path().join("candidates").exists());
+    assert!(!temp.path().join("record.csv").exists());
+}
+
+#[test]
+fn show_rejects_zero_limit() {
     let temp = tempfile::tempdir().unwrap();
     let display_dir = temp.path().join("select/2026-05-26.b2");
     std::fs::create_dir_all(&display_dir).unwrap();
     std::fs::write(
         display_dir.join("display.json"),
         serde_json::to_vec_pretty(&json!({
+            "schema_version": 2,
             "rows": [
-                {"code": "000001.SZ", "name": "测试一", "model_rank": 1, "model_score": 0.8, "llm_action": null, "llm_risk_flags": []}
+                {"code": "000001.SZ", "name": "测试一", "model_rank": 1, "model_score": 0.8}
             ]
         }))
         .unwrap(),
     )
     .unwrap();
 
-    let mut cmd = Command::cargo_bin("stock-select-rs").unwrap();
-    cmd.current_dir(temp.path()).env_remove("DUCKDB_PATH");
-    cmd.args([
-        "review-list",
-        "--runtime-root",
-        temp.path().to_str().unwrap(),
-        "--pick-date",
-        "2026-05-26",
-        "--limit",
-        "0",
-    ])
-    .assert()
-    .failure()
-    .stderr(predicate::str::contains(
-        "review-list limit must be greater than 0",
-    ));
+    Command::cargo_bin("stock-select-rs")
+        .unwrap()
+        .current_dir(temp.path())
+        .env_remove("DUCKDB_PATH")
+        .args([
+            "show",
+            "--runtime-root",
+            temp.path().to_str().unwrap(),
+            "--pick-date",
+            "2026-05-26",
+            "--limit",
+            "0",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "show limit must be greater than 0",
+        ));
 }
 
 #[test]
-fn review_list_accepts_positive_limit_with_artifact() {
-    let temp = tempfile::tempdir().unwrap();
-    let display_dir = temp.path().join("select/2026-05-26.b2");
-    std::fs::create_dir_all(&display_dir).unwrap();
-    std::fs::write(
-        display_dir.join("display.json"),
-        serde_json::to_vec_pretty(&json!({
-            "rows": [
-                {"code": "000001.SZ", "name": "测试一", "model_rank": 1, "model_score": 0.8, "llm_action": null, "llm_risk_flags": []}
-            ]
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-
-    let mut cmd = Command::cargo_bin("stock-select-rs").unwrap();
-    cmd.current_dir(temp.path()).env_remove("DUCKDB_PATH");
-    cmd.args([
-        "review-list",
-        "--runtime-root",
-        temp.path().to_str().unwrap(),
-        "--pick-date",
-        "2026-05-26",
-        "--method",
-        "b2",
-        "--limit",
-        "1",
-    ])
-    .assert()
-    .success()
-    .stdout(predicate::str::contains("000001.SZ"));
-}
-
-#[test]
-fn review_list_uses_cached_display_without_connecting_to_duckdb() {
+fn show_uses_cached_display_without_connecting_to_duckdb() {
     let temp = tempfile::tempdir().unwrap();
     let display_dir = temp.path().join("select/2026-05-26.b2");
     std::fs::create_dir_all(&display_dir).unwrap();
     std::fs::write(
         display_dir.join("display.json"),
         serde_json::to_vec(&json!({
-            "rows": [{"code":"000001.SZ", "model_rank":1, "model_score":0.8,
-                "llm_action":null, "llm_risk_flags":[]}]
+            "schema_version": 2,
+            "rows": [{"code": "000001.SZ", "model_rank": 1, "model_score": 0.8}]
         }))
         .unwrap(),
     )
@@ -90,7 +90,7 @@ fn review_list_uses_cached_display_without_connecting_to_duckdb() {
         .current_dir(temp.path())
         .env("DUCKDB_PATH", "/unavailable/duckdb.db")
         .args([
-            "review-list",
+            "show",
             "--runtime-root",
             temp.path().to_str().unwrap(),
             "--pick-date",
@@ -100,83 +100,49 @@ fn review_list_uses_cached_display_without_connecting_to_duckdb() {
         ])
         .assert()
         .success()
-        .stdout(predicate::str::contains("000001.SZ"));
+        .stdout("1\t000001.SZ\t-\t-\t0.800000\n");
 }
 
 #[test]
-fn review_list_prefers_selection_display_artifact() {
+fn show_limits_rows_and_emits_five_column_tsv() {
     let temp = tempfile::tempdir().unwrap();
     let display_dir = temp.path().join("select/2026-05-25.b2");
     std::fs::create_dir_all(&display_dir).unwrap();
     std::fs::write(
         display_dir.join("display.json"),
         serde_json::to_vec_pretty(&json!({
+            "schema_version": 2,
             "rows": [
-                {"code": "000002.SZ", "name": "测试二", "industry": "全国地产", "model_rank": 1, "model_score": 0.7, "llm_action": "KEEP", "llm_risk_flags": []},
-                {"code": "000001.SZ", "name": "测试一", "model_rank": 2, "model_score": 0.6, "llm_action": "CAUTION", "llm_risk_flags": ["高位"]}
+                {"code": "000002.SZ", "name": "测试二", "industry": "全国地产", "model_rank": 1, "model_score": 0.7},
+                {"code": "000001.SZ", "name": "测试一", "model_rank": 2, "model_score": 0.6}
             ]
         }))
         .unwrap(),
     )
     .unwrap();
 
-    let mut cmd = Command::cargo_bin("stock-select-rs").unwrap();
-    cmd.current_dir(temp.path()).env_remove("DUCKDB_PATH");
-    cmd.args([
-        "review-list",
-        "--runtime-root",
-        temp.path().to_str().unwrap(),
-        "--pick-date",
-        "2026-05-25",
-        "--method",
-        "b2",
-        "--limit",
-        "1",
-    ])
-    .assert()
-    .success()
-    .stdout("1\t000002.SZ\t测试二\t全国地产\t0.700000\n");
-}
-
-#[test]
-fn review_list_recompute_ignores_existing_display_artifact() {
-    let temp = tempfile::tempdir().unwrap();
-    let display_dir = temp.path().join("select/2026-05-25.b2");
-    std::fs::create_dir_all(&display_dir).unwrap();
-    std::fs::write(
-        display_dir.join("display.json"),
-        serde_json::to_vec_pretty(&json!({
-            "rows": [
-                {"code": "000099.SZ", "name": "旧缓存", "model_rank": 1, "model_score": 0.7, "llm_action": null, "llm_risk_flags": []}
-            ]
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-
-    let mut cmd = Command::cargo_bin("stock-select-rs").unwrap();
-    cmd.current_dir(temp.path())
+    Command::cargo_bin("stock-select-rs")
+        .unwrap()
+        .current_dir(temp.path())
         .env_remove("DUCKDB_PATH")
         .args([
-            "review-list",
+            "show",
             "--runtime-root",
             temp.path().to_str().unwrap(),
             "--pick-date",
             "2026-05-25",
             "--method",
             "b2",
-            "--recompute",
+            "--limit",
+            "1",
         ])
         .assert()
-        .failure()
-        .stdout(predicate::str::is_empty())
-        .stderr(predicate::str::contains(
-            "DUCKDB_PATH is required; set it in .env or pass --duckdb-path.",
-        ));
+        .success()
+        .stdout("1\t000002.SZ\t测试二\t全国地产\t0.700000\n");
 }
 
 #[test]
-fn review_list_uses_old_default_runtime_root_when_omitted() {
+fn show_uses_default_runtime_root_when_omitted() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
     let runtime = home.join(".agents/skills/stock-select/runtime");
@@ -185,25 +151,27 @@ fn review_list_uses_old_default_runtime_root_when_omitted() {
     std::fs::write(
         display_dir.join("display.json"),
         serde_json::to_vec_pretty(&json!({
+            "schema_version": 2,
             "rows": [
-                {"code": "000002.SZ", "name": "测试二", "model_rank": 1, "model_score": 0.7, "llm_action": null, "llm_risk_flags": []}
+                {"code": "000002.SZ", "name": "测试二", "model_rank": 1, "model_score": 0.7}
             ]
         }))
         .unwrap(),
     )
     .unwrap();
 
-    let mut cmd = Command::cargo_bin("stock-select-rs").unwrap();
-    cmd.env("HOME", &home)
+    Command::cargo_bin("stock-select-rs")
+        .unwrap()
+        .env("HOME", &home)
         .current_dir(temp.path())
-        .args(["review-list", "--pick-date", "2026-05-25", "--method", "b2"])
+        .args(["show", "--pick-date", "2026-05-25", "--method", "b2"])
         .assert()
         .success()
         .stdout("1\t000002.SZ\t测试二\t-\t0.700000\n");
 }
 
 #[test]
-fn scm_review_list_fifth_column_keeps_entry_tier_separate_from_llm_and_marks_old_cache() {
+fn scm_show_fifth_column_displays_entry_tier_and_marks_old_cache() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path().join("select/2026-11-20.scm");
     std::fs::create_dir_all(&dir).unwrap();
@@ -211,13 +179,12 @@ fn scm_review_list_fifth_column_keeps_entry_tier_separate_from_llm_and_marks_old
         dir.join("display.json"),
         serde_json::to_vec(&json!({"rows": [
             {"code":"000001.SZ","name":"测试一","industry":"银行","model_rank":1,"model_score":1.0,
-             "raw_model_score":0.1,"llm_action":"REJECT","llm_risk_flags":[],
+             "raw_model_score":0.1,
              "entry_assessment":{"action":"open","reason":"分数与环境通过","research":true,
                "gate":{"open_min_score":0.0,"discard_below_score":-0.2,"top_n":3}}},
-            {"code":"000002.SZ","name":"旧缓存","industry":"地产","model_rank":2,"model_score":0.9,
-             "llm_action":null,"llm_risk_flags":[]},
+            {"code":"000002.SZ","name":"旧缓存","industry":"地产","model_rank":2,"model_score":0.9},
             {"code":"000003.SZ","name":"历史日期","industry":"地产","model_rank":3,"model_score":0.8,
-             "raw_model_score":0.228483,"llm_action":"CAUTION","llm_risk_flags":[],
+             "raw_model_score":0.228483,
              "entry_assessment":{"action":"observe","reason":"日期早于校准完成","research":false}}
         ]}))
         .unwrap(),
@@ -228,7 +195,7 @@ fn scm_review_list_fifth_column_keeps_entry_tier_separate_from_llm_and_marks_old
         .current_dir(temp.path())
         .env_remove("DUCKDB_PATH")
         .args([
-            "review-list",
+            "show",
             "--runtime-root",
             temp.path().to_str().unwrap(),
             "--pick-date",
@@ -250,55 +217,14 @@ fn scm_review_list_fifth_column_keeps_entry_tier_separate_from_llm_and_marks_old
 }
 
 #[test]
-fn review_list_can_select_aligned_table_or_tsv_from_cached_display() {
-    let temp = tempfile::tempdir().unwrap();
-    let dir = temp.path().join("select/2026-11-20.scm");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("display.json"), serde_json::to_vec(&json!({"rows":[{
-        "code":"688775.SH", "name":"影石创新", "industry":"消费电子", "model_rank":1,
-        "raw_model_score":0.228483, "entry_assessment":{"action":"observe", "reason":"日期早于校准完成"},
-        "llm_action":"KEEP", "llm_risk_flags":[]
-    }]})).unwrap()).unwrap();
-    let output = |format: &str| {
-        let bytes = Command::cargo_bin("stock-select-rs")
-            .unwrap()
-            .current_dir(temp.path())
-            .env_remove("DUCKDB_PATH")
-            .args([
-                "review-list",
-                "--method",
-                "scm",
-                "--pick-date",
-                "2026-11-20",
-                "--runtime-root",
-                temp.path().to_str().unwrap(),
-                "--format",
-                format,
-            ])
-            .assert()
-            .success()
-            .get_output()
-            .stdout
-            .clone();
-        String::from_utf8(bytes).unwrap()
-    };
-    let table = output("table");
-    assert!(table.starts_with("排名  代码"));
-    assert!(table.contains("观察 | +0.228483"));
-    assert!(!table.contains('\t'));
-    let tsv = output("tsv");
-    assert_eq!(tsv, "1\t688775.SH\t影石创新\t消费电子\t观察 | +0.228483\n");
-    assert_eq!(output("auto"), tsv);
-}
-
-#[test]
-fn review_list_table_displays_market_context_and_raw_score_while_tsv_stays_clean() {
+fn show_table_displays_market_context_and_five_columns_while_tsv_stays_clean() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path().join("select/2026-12-01.pbm");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("run.json"),
         serde_json::to_vec_pretty(&json!({
+            "schema_version": 2,
             "method": "pbm",
             "pick_date": "2026-12-01",
             "intraday": false,
@@ -321,6 +247,7 @@ fn review_list_table_displays_market_context_and_raw_score_while_tsv_stays_clean
     std::fs::write(
         dir.join("display.json"),
         serde_json::to_vec_pretty(&json!({
+            "schema_version": 2,
             "rows": [
                 {
                     "code": "601139.SH",
@@ -328,9 +255,7 @@ fn review_list_table_displays_market_context_and_raw_score_while_tsv_stays_clean
                     "industry": "供气供热",
                     "model_rank": 1,
                     "model_score": 1.0,
-                    "raw_model_score": 1.526726,
-                    "llm_action": null,
-                    "llm_risk_flags": []
+                    "raw_model_score": 1.526726
                 },
                 {
                     "code": "603855.SH",
@@ -338,9 +263,7 @@ fn review_list_table_displays_market_context_and_raw_score_while_tsv_stays_clean
                     "industry": "专用机械",
                     "model_rank": 2,
                     "model_score": 0.9375,
-                    "raw_model_score": 1.395188,
-                    "llm_action": "KEEP",
-                    "llm_risk_flags": []
+                    "raw_model_score": 1.395188
                 }
             ]
         }))
@@ -354,7 +277,7 @@ fn review_list_table_displays_market_context_and_raw_score_while_tsv_stays_clean
             .current_dir(temp.path())
             .env_remove("DUCKDB_PATH")
             .args([
-                "review-list",
+                "show",
                 "--method",
                 "pbm",
                 "--pick-date",
@@ -380,6 +303,7 @@ fn review_list_table_displays_market_context_and_raw_score_while_tsv_stays_clean
     assert!(table.contains("原分 / 归一"));
     assert!(table.contains("+1.5267 (1.000)"));
     assert!(table.contains("+1.3952 (0.938)"));
+    assert!(!table.contains("LLM"));
     assert!(!table.contains('\t'));
 
     let tsv = run_fmt("tsv");
@@ -397,15 +321,16 @@ fn review_list_table_displays_market_context_and_raw_score_while_tsv_stays_clean
 }
 
 #[test]
-fn review_list_reads_legacy_display_artifact_and_rejects_future_schema_version() {
+fn show_reads_legacy_v1_display_and_rejects_future_schema_version() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path().join("select/2026-12-01.b2");
     std::fs::create_dir_all(&dir).unwrap();
 
-    // 旧版无 schema_version 的 display.json 可正常读取。
+    // 旧版 v1 display.json（含已退役 llm_* 字段）可向后兼容只读展示。
     std::fs::write(
         dir.join("display.json"),
         serde_json::to_vec_pretty(&json!({
+            "schema_version": 1,
             "rows": [
                 {
                     "code": "000001.SZ",
@@ -413,7 +338,7 @@ fn review_list_reads_legacy_display_artifact_and_rejects_future_schema_version()
                     "industry": "银行",
                     "model_rank": 1,
                     "model_score": 0.9123,
-                    "llm_action": null,
+                    "llm_action": "KEEP",
                     "llm_risk_flags": []
                 }
             ]
@@ -427,7 +352,7 @@ fn review_list_reads_legacy_display_artifact_and_rejects_future_schema_version()
         .current_dir(temp.path())
         .env_remove("DUCKDB_PATH")
         .args([
-            "review-list",
+            "show",
             "--method",
             "b2",
             "--pick-date",
@@ -442,13 +367,16 @@ fn review_list_reads_legacy_display_artifact_and_rejects_future_schema_version()
         .get_output()
         .stdout
         .clone();
-    assert!(String::from_utf8(output).unwrap().contains("000001.SZ"));
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        "1\t000001.SZ\t平安银行\t银行\t0.912300\n"
+    );
 
-    // 超出支持上限的 schema_version 必须显式拒绝。
+    // 超出支持上限（> 2）的 schema_version 必须显式拒绝。
     std::fs::write(
         dir.join("display.json"),
         serde_json::to_vec_pretty(&json!({
-            "schema_version": 99,
+            "schema_version": 3,
             "rows": []
         }))
         .unwrap(),
@@ -459,7 +387,7 @@ fn review_list_reads_legacy_display_artifact_and_rejects_future_schema_version()
         .current_dir(temp.path())
         .env_remove("DUCKDB_PATH")
         .args([
-            "review-list",
+            "show",
             "--method",
             "b2",
             "--pick-date",
@@ -479,4 +407,30 @@ fn review_list_reads_legacy_display_artifact_and_rejects_future_schema_version()
         "unexpected stderr: {}",
         String::from_utf8_lossy(&err)
     );
+}
+
+#[test]
+fn show_rejects_recompute_flag_and_retired_review_list_subcommand() {
+    Command::cargo_bin("stock-select-rs")
+        .unwrap()
+        .args([
+            "show",
+            "--method",
+            "b2",
+            "--pick-date",
+            "2026-12-01",
+            "--recompute",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "unexpected argument '--recompute'",
+        ));
+
+    Command::cargo_bin("stock-select-rs")
+        .unwrap()
+        .args(["review-list", "--method", "b2", "--pick-date", "2026-12-01"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("unrecognized subcommand"));
 }

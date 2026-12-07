@@ -10,6 +10,7 @@ use crate::cache::{
     prepared_cache_start_date,
 };
 use crate::db::fetch_instrument_info;
+use crate::display::fill_missing_display_instrument_info;
 use crate::engine::artifacts::{
     ArtifactFileRef, ArtifactProvenance, ArtifactStore, SelectionArtifactManifest,
     SelectionRunPaths, artifact_key_for_run, generate_run_id, sha256_bytes_hex,
@@ -35,7 +36,6 @@ use crate::factors::registry::build_candidate_factor_rows_with_market_state;
 use crate::factors::series::FactorList;
 use crate::methods::{EnrichContext, enrichers_for_required_features, method_spec};
 use crate::model::{Candidate, DbDataGap, IntradayTodayBar, Method, PreparedDataset, PreparedRow};
-use crate::review::fill_missing_display_instrument_info;
 use crate::screening::load_db_native_prepared_window;
 
 const FEATURE_VECTORS_ARTIFACT: &str = "feature_vectors.json";

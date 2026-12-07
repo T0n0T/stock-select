@@ -13,6 +13,10 @@ use stock_select::db::{
     fetch_db_native_daily_rows_unordered_stream, fetch_db_native_daily_window, fetch_index_history,
     fetch_instrument_info, fetch_stock_period_macd_states, resolve_previous_trade_date,
 };
+use stock_select::display::table::{
+    DisplayOutputFormat, SelectionContextSummary, SelectionTableFormatter,
+    fill_missing_display_instrument_info, limit_display_rows,
+};
 use stock_select::engine::artifacts::{
     ArtifactStore, SELECTION_ARTIFACT_SCHEMA_VERSION, SelectionRunPaths, artifact_key_for_run,
 };
@@ -27,10 +31,6 @@ use stock_select::environment::{
 use stock_select::intraday::TushareRestProvider;
 use stock_select::model::{InstrumentInfo, MarketDataset, Method};
 use stock_select::record::{RunRecordConfig, update_run_record};
-use stock_select::review::table::{
-    ReviewContextSummary, ReviewOutputFormat, ReviewTableFormatter,
-    fill_missing_display_instrument_info, limit_display_rows,
-};
 use stock_select::screening::{
     PoolSource, ScreenRequest, ScreeningPipeline, StreamOrder,
     run_db_native_screen_with_dataset_loader, run_db_native_screen_with_stream_loader,
@@ -50,7 +50,7 @@ enum Commands {
     DbQuery,
     Screen(ScreenArgs),
     CleanIntraday(CleanIntradayArgs),
-    ReviewList(ReviewListArgs),
+    Show(ShowArgs),
     Run(RunArgs),
     ModelPredict(ModelPredictArgs),
     Completions(CompletionsArgs),
@@ -108,7 +108,7 @@ struct ScreenArgs {
 }
 
 #[derive(Debug, Args)]
-struct ReviewListArgs {
+struct ShowArgs {
     #[command(flatten)]
     method: MethodArgs,
 
@@ -117,7 +117,7 @@ struct ReviewListArgs {
 
     /// 输出格式：auto在终端显示对齐表格，管道输出TSV
     #[arg(long, value_enum, default_value = "auto")]
-    format: ReviewOutputFormat,
+    format: DisplayOutputFormat,
 
     #[arg(long)]
     runtime_root: Option<PathBuf>,
@@ -127,36 +127,6 @@ struct ReviewListArgs {
 
     #[arg(long)]
     pick_date: Option<NaiveDate>,
-
-    #[arg(long)]
-    tushare_token: Option<String>,
-
-    #[arg(long)]
-    recompute: bool,
-
-    #[arg(long)]
-    pool_file: Option<PathBuf>,
-
-    #[arg(long, default_value = "turnover-top")]
-    pool_source: PoolSource,
-
-    #[arg(long)]
-    model_path: Option<PathBuf>,
-
-    #[arg(long)]
-    model_feature_metadata_path: Option<PathBuf>,
-
-    #[arg(long)]
-    environment_state: Option<String>,
-
-    #[arg(long)]
-    environment_reason: Option<String>,
-
-    #[arg(long)]
-    record: bool,
-
-    #[arg(long)]
-    record_window_trading_days: Option<usize>,
 }
 
 #[derive(Debug, Args)]
@@ -264,7 +234,7 @@ fn main() -> anyhow::Result<()> {
         }
         Commands::Screen(args) => run_screen_command(args),
         Commands::CleanIntraday(args) => run_clean_intraday_command(args),
-        Commands::ReviewList(args) => run_review_list(args),
+        Commands::Show(args) => run_show_command(args),
         Commands::Run(args) => run_selection_command(args),
         Commands::ModelPredict(args) => run_model_predict_command(args),
         Commands::Completions(args) => {
@@ -530,7 +500,7 @@ where
         return Ok(());
     };
     let mut rows = read_display_rows(paths)?;
-    fill_review_list_names(&mut rows, Some(duckdb_path), name_loader)?;
+    fill_display_instrument_names(&mut rows, Some(duckdb_path), name_loader)?;
     let count = update_run_record(
         runtime_root,
         method,
@@ -715,13 +685,13 @@ fn read_display_rows(paths: &SelectionRunPaths) -> anyhow::Result<Vec<DisplayRow
     )?)
 }
 
-fn run_review_list(args: ReviewListArgs) -> anyhow::Result<()> {
-    run_review_list_with_name_loader(args, |duckdb_path, codes| {
+fn run_show_command(args: ShowArgs) -> anyhow::Result<()> {
+    run_show_with_name_loader(args, |duckdb_path, codes| {
         fetch_instrument_info(duckdb_path, codes)
     })
 }
 
-fn run_review_list_with_name_loader<F>(args: ReviewListArgs, name_loader: F) -> anyhow::Result<()>
+fn run_show_with_name_loader<F>(args: ShowArgs, name_loader: F) -> anyhow::Result<()>
 where
     F: FnOnce(&str, &[String]) -> anyhow::Result<BTreeMap<String, InstrumentInfo>>,
 {
@@ -730,125 +700,20 @@ where
     let runtime_root = resolve_runtime_root(args.runtime_root.as_deref());
     let duckdb_path = resolve_config_value(args.duckdb_path.as_deref(), "DUCKDB_PATH");
 
-    // Resolve pick date early so we can check cache
-    let pick_date = resolve_pick_date(args.pick_date, intraday, "review-list")?;
+    let pick_date = resolve_pick_date(args.pick_date, intraday, "show")?;
     let artifact_key = artifact_key_for_run(pick_date, intraday);
     let paths = SelectionRunPaths::new(&runtime_root, method, &artifact_key);
     let display_path = paths.display_path();
-
-    // Try reading from cache first
-    if display_path.exists() && !args.recompute {
-        return render_review_list_display(
-            &paths,
-            method,
-            args.limit,
-            args.format,
-            duckdb_path.as_deref(),
-            name_loader,
-            true,
+    if !display_path.exists() {
+        let intraday_flag = if intraday { " --intraday" } else { "" };
+        anyhow::bail!(
+            "selection display artifact not found: {}. Run `stock-select-rs run --method {method} --pick-date {pick_date}{intraday_flag}` first.",
+            display_path.display()
         );
     }
 
-    // Model-first review: run screen + selection, then display
-    let duckdb_path_val = duckdb_path.clone().unwrap_or_default();
-    let candidates_path = {
-        let request = ScreenRequest {
-            method,
-            pick_date,
-            runtime_root: runtime_root.clone(),
-            duckdb_path: duckdb_path_val.clone(),
-            recompute: args.recompute,
-            write_prepared_cache: true,
-            pool_source: if args.pool_file.is_some() {
-                PoolSource::Custom
-            } else {
-                args.pool_source
-            },
-            pool_file: args.pool_file.clone(),
-            export_factors: false,
-            environment_state: None,
-        };
-        if intraday {
-            let token = resolve_config_value(args.tushare_token.as_deref(), "TUSHARE_TOKEN")
-                .ok_or_else(|| anyhow::anyhow!("A Tushare token is required for intraday mode."))?;
-            let provider = TushareRestProvider::new(token)?;
-            run_db_native_intraday_screen(request, &provider)?
-        } else {
-            run_db_native_screen_with_dataset_loader(
-                request,
-                fetch_db_native_daily_dataset_if_configured,
-            )?
-        }
-    };
-
-    let environment = resolve_command_environment(
-        &runtime_root,
-        pick_date,
-        intraday,
-        &duckdb_path_val,
-        args.environment_state.clone(),
-        args.environment_reason.clone(),
-    )?;
-    let record_config = if intraday {
-        None
-    } else {
-        RunRecordConfig::for_run(method, args.record, args.record_window_trading_days)?
-    };
-
-    run_selection(SelectionRunRequest {
-        method,
-        pick_date,
-        runtime_root: runtime_root.clone(),
-        duckdb_path: duckdb_path_val.clone(),
-        intraday,
-        candidates_path,
-        model_path: args.model_path.clone(),
-        model_feature_metadata_path: args.model_feature_metadata_path.clone(),
-        environment: Some(environment),
-        record: record_config.is_some(),
-        record_window_trading_days: record_config
-            .as_ref()
-            .map(|config| config.window_trading_days),
-        record_limit: record_config.as_ref().map(|config| config.record_limit),
-    })?;
-    maybe_update_run_record(
-        &runtime_root,
-        &paths,
-        method,
-        pick_date,
-        intraday,
-        record_config.as_ref(),
-        &duckdb_path_val,
-    )?;
-
-    // Read and display results from the now-existing artifact
-    render_review_list_display(
-        &paths,
-        method,
-        args.limit,
-        args.format,
-        duckdb_path.as_deref(),
-        name_loader,
-        false,
-    )
-}
-
-fn render_review_list_display<F>(
-    paths: &SelectionRunPaths,
-    method: Method,
-    limit: Option<usize>,
-    format: ReviewOutputFormat,
-    duckdb_path: Option<&str>,
-    name_loader: F,
-    best_effort_names: bool,
-) -> anyhow::Result<()>
-where
-    F: FnOnce(&str, &[String]) -> anyhow::Result<BTreeMap<String, InstrumentInfo>>,
-{
-    let payload: serde_json::Value = ArtifactStore::read_validated_path(
-        &paths.display_path(),
-        SELECTION_ARTIFACT_SCHEMA_VERSION,
-    )?;
+    let payload: serde_json::Value =
+        ArtifactStore::read_validated_path(&display_path, SELECTION_ARTIFACT_SCHEMA_VERSION)?;
     let mut all_rows: Vec<DisplayRow> = serde_json::from_value(
         payload
             .get("rows")
@@ -856,14 +721,10 @@ where
             .ok_or_else(|| anyhow::anyhow!("display artifact missing rows"))?,
     )?;
     stock_select::engine::entry::mark_uncalibrated_display(&mut all_rows, method);
-    let context = load_review_context_summary(paths, &all_rows);
-    let mut rows = limit_display_rows(all_rows, limit)?;
-    if best_effort_names {
-        let _ = fill_review_list_names(&mut rows, duckdb_path, name_loader);
-    } else {
-        fill_review_list_names(&mut rows, duckdb_path, name_loader)?;
-    }
-    let formatter = ReviewTableFormatter::new(format);
+    let context = load_selection_context_summary(&paths, &all_rows);
+    let mut rows = limit_display_rows(all_rows, args.limit)?;
+    let _ = fill_display_instrument_names(&mut rows, duckdb_path.as_deref(), name_loader);
+    let formatter = SelectionTableFormatter::new(args.format);
     for line in
         formatter.format_with_context(&rows, context.as_ref(), std::io::stdout().is_terminal())
     {
@@ -872,20 +733,20 @@ where
     Ok(())
 }
 
-fn load_review_context_summary(
+fn load_selection_context_summary(
     paths: &SelectionRunPaths,
     rows: &[DisplayRow],
-) -> Option<ReviewContextSummary> {
+) -> Option<SelectionContextSummary> {
     let run_path = paths.run_path();
     if !run_path.exists() {
         return None;
     }
     let run_payload: serde_json::Value =
         ArtifactStore::read_validated_path(&run_path, SELECTION_ARTIFACT_SCHEMA_VERSION).ok()?;
-    ReviewContextSummary::from_run_json(&run_payload, rows)
+    SelectionContextSummary::from_run_json(&run_payload, rows)
 }
 
-fn fill_review_list_names<F>(
+fn fill_display_instrument_names<F>(
     rows: &mut [DisplayRow],
     duckdb_path: Option<&str>,
     name_loader: F,
@@ -1078,7 +939,7 @@ mod tests {
     }
 
     #[test]
-    fn review_list_loads_instrument_info_for_missing_display_fields_only() {
+    fn show_loads_instrument_info_for_missing_display_fields_only() {
         let mut rows = vec![
             DisplayRow {
                 code: "000001.SZ".to_string(),
@@ -1112,7 +973,7 @@ mod tests {
             },
         ];
 
-        fill_review_list_names(&mut rows, Some("fixture.duckdb"), |duckdb_path, codes| {
+        fill_display_instrument_names(&mut rows, Some("fixture.duckdb"), |duckdb_path, codes| {
             assert_eq!(duckdb_path, "fixture.duckdb");
             assert_eq!(codes, &["000001.SZ".to_string(), "000002.SZ".to_string()]);
             Ok(BTreeMap::from([
@@ -1143,7 +1004,7 @@ mod tests {
     }
 
     #[test]
-    fn review_list_name_fill_skips_blank_resolved_duckdb_path() {
+    fn show_name_fill_skips_blank_resolved_duckdb_path() {
         let mut rows = vec![DisplayRow {
             code: "000001.SZ".to_string(),
             name: None,
@@ -1155,20 +1016,21 @@ mod tests {
             today_bar: None,
         }];
 
-        fill_review_list_names(&mut rows, Some("   "), |_duckdb_path, _codes| {
+        fill_display_instrument_names(&mut rows, Some("   "), |_duckdb_path, _codes| {
             panic!("blank DuckDB path must not trigger instrument name loading")
         })
         .unwrap();
     }
 
     #[test]
-    fn review_list_cache_hit_fills_missing_names_and_ignores_loader_errors() {
+    fn show_fills_missing_names_and_ignores_loader_errors() {
         let temp = tempfile::tempdir().unwrap();
         let runtime_root = temp.path();
         let paths = SelectionRunPaths::new(runtime_root, Method::Pbm, "2026-12-02");
         write_selection_json(
             &paths.display_path(),
             &json!({
+                "schema_version": 2,
                 "rows": [
                     {
                         "code": "000858.SZ",
@@ -1176,39 +1038,27 @@ mod tests {
                         "industry": null,
                         "model_rank": 1,
                         "model_score": 1.0,
-                        "raw_model_score": 1.2839,
-                        "llm_action": null,
-                        "llm_risk_flags": []
+                        "raw_model_score": 1.2839
                     }
                 ]
             }),
         )
         .unwrap();
 
-        let make_args = || ReviewListArgs {
+        let make_args = || ShowArgs {
             method: MethodArgs {
                 method: Method::Pbm,
                 intraday: false,
             },
             limit: Some(5),
-            format: ReviewOutputFormat::Tsv,
+            format: DisplayOutputFormat::Tsv,
             runtime_root: Some(runtime_root.to_path_buf()),
             duckdb_path: Some("fixture.duckdb".to_string()),
             pick_date: NaiveDate::from_ymd_opt(2026, 12, 2),
-            tushare_token: None,
-            recompute: false,
-            pool_file: None,
-            pool_source: PoolSource::TurnoverTop,
-            model_path: None,
-            model_feature_metadata_path: None,
-            environment_state: None,
-            environment_reason: None,
-            record: false,
-            record_window_trading_days: None,
         };
 
         let mut called = false;
-        run_review_list_with_name_loader(make_args(), |duckdb_path, codes| {
+        run_show_with_name_loader(make_args(), |duckdb_path, codes| {
             called = true;
             assert_eq!(duckdb_path, "fixture.duckdb");
             assert_eq!(codes, &["000858.SZ".to_string()]);
@@ -1221,13 +1071,10 @@ mod tests {
             )]))
         })
         .unwrap();
-        assert!(
-            called,
-            "cached review-list should try to fill missing instrument info"
-        );
+        assert!(called, "show should try to fill missing instrument info");
 
-        // Loader errors on cached display must degrade gracefully without failing review-list
-        run_review_list_with_name_loader(make_args(), |_duckdb_path, _codes| {
+        // Loader errors on cached display must degrade gracefully without failing show
+        run_show_with_name_loader(make_args(), |_duckdb_path, _codes| {
             anyhow::bail!("simulated unavailable db")
         })
         .unwrap();
