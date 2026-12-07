@@ -1,6 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-#[cfg(test)]
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -11,13 +9,16 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use bytes::Bytes;
 use chrono::{Datelike, NaiveDate};
-use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::{ArrowWriter, ProjectionMask};
 use parquet::basic::Compression;
 use parquet::file::properties::WriterProperties;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::factors::history::RAW_MARKET_AMOUNT_FACTOR;
+use crate::factors::market_state::MarketStateByDateAccumulator;
+use crate::factors::series::FactorList;
 use crate::model::{DbDataGap, Method, PreparedDataset, PreparedRow, db_data_gap_warning_message};
 
 pub const PREPARED_CACHE_ARTIFACT_VERSION: u32 = 1;
@@ -57,6 +58,19 @@ pub struct PreparedCachePaths {
     pub data_path: PathBuf,
     pub context_data_path: PathBuf,
     pub meta_path: PathBuf,
+}
+
+/// 面向单日选股路径的候选作用域 prepared 缓存加载结果。
+///
+/// 通过 Parquet 列裁剪与流式市场状态聚合，仅对目标候选股解码完整 `PreparedRow` 与
+/// `db_factors`，同时保持全市场日度横截面统计、选股日市场状态与元数据/窗口校验语义
+/// 与 [`load_prepared_dataset_for_mode`] 完全一致。
+#[derive(Debug, Clone)]
+pub struct PreparedSelectionCache {
+    pub candidate_rows: Vec<PreparedRow>,
+    pub market_state_by_date: BTreeMap<NaiveDate, FactorList>,
+    pub pick_date_market_state: Option<String>,
+    pub db_data_gaps: BTreeMap<String, DbDataGap>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1282,6 +1296,422 @@ pub fn load_prepared_dataset_for_mode(
     }))
 }
 
+/// 按候选股票集合加载 prepared 缓存，并流式聚合全市场 `market_state_by_date`。
+///
+/// 相比 [`load_prepared_dataset_for_mode`]，本接口跳过对非候选股票构建
+/// `PreparedRow` 和 `BTreeMap<String, f64>`，同时保留全部文件头、行数、日期窗口和
+/// `.context.parquet` 完整性校验。
+pub fn load_prepared_selection_cache_for_mode(
+    runtime_root: &Path,
+    method: Method,
+    pick_date: NaiveDate,
+    start_date: NaiveDate,
+    end_date: NaiveDate,
+    intraday: bool,
+    candidate_codes: &BTreeSet<String>,
+) -> anyhow::Result<Option<PreparedSelectionCache>> {
+    let paths = prepared_cache_paths(runtime_root, pick_date, intraday);
+    if !paths.meta_path.exists() || !paths.data_path.exists() {
+        return Ok(None);
+    }
+
+    let metadata: PreparedCacheMetadata =
+        serde_json::from_slice(&std::fs::read(&paths.meta_path)?)?;
+    if !metadata_matches(&metadata, method, pick_date, start_date, end_date) {
+        return Ok(None);
+    }
+    if !is_parquet_cache_file(&paths.data_path)? {
+        return Ok(None);
+    }
+
+    let has_context_file = paths.context_data_path.exists();
+    let scan = scan_prepared_parquet_market_state(
+        &paths.data_path,
+        end_date,
+        candidate_codes,
+        has_context_file,
+    )?;
+    if scan.total_rows != metadata.row_count {
+        return Ok(None);
+    }
+    if !decoded_trade_dates_match_db_native_window(
+        &metadata,
+        start_date,
+        end_date,
+        &scan.trade_dates,
+    ) {
+        return Ok(None);
+    }
+    if !scan.trade_dates.contains(&end_date) {
+        return Ok(None);
+    }
+
+    let mut candidate_rows = decode_prepared_cache_rows_for_codes_from_parquet(
+        &paths.data_path,
+        Some(end_date),
+        candidate_codes,
+        &scan.matching_row_groups,
+    )?;
+    if has_context_file
+        && !validate_and_merge_pick_date_context_for_codes(
+            &paths.context_data_path,
+            &mut candidate_rows,
+            end_date,
+            &scan.end_date_codes,
+            candidate_codes,
+        )?
+    {
+        return Ok(None);
+    }
+
+    warn_prepared_cache_gaps_once(&paths.meta_path, pick_date, &metadata.db_data_gaps);
+    let market_state_by_date = scan.market_state_accumulator.finish();
+    let pick_date_market_state = scan
+        .market_state_accumulator
+        .market_state_for_date(pick_date);
+    Ok(Some(PreparedSelectionCache {
+        candidate_rows,
+        market_state_by_date,
+        pick_date_market_state,
+        db_data_gaps: metadata.db_data_gaps,
+    }))
+}
+
+struct PreparedParquetMarketStateScan {
+    total_rows: usize,
+    trade_dates: BTreeSet<NaiveDate>,
+    end_date_codes: HashSet<String>,
+    matching_row_groups: Vec<usize>,
+    market_state_accumulator: MarketStateByDateAccumulator,
+}
+
+fn validate_prepared_parquet_schema(schema: &Schema) -> anyhow::Result<()> {
+    if schema.fields().len() < 26 {
+        anyhow::bail!(
+            "prepared Parquet schema has {} columns; expected at least 26",
+            schema.fields().len()
+        );
+    }
+    if schema.field(0).name() != "ts_code" || *schema.field(0).data_type() != DataType::Utf8 {
+        anyhow::bail!("prepared Parquet column 0 must be ts_code: Utf8");
+    }
+    if schema.field(1).name() != "trade_date" || *schema.field(1).data_type() != DataType::Date32 {
+        anyhow::bail!("prepared Parquet column 1 must be trade_date: Date32");
+    }
+    for index in 2..=20 {
+        if *schema.field(index).data_type() != DataType::Float64 {
+            anyhow::bail!("prepared Parquet column {index} has an unexpected type");
+        }
+    }
+    for index in 21..=25 {
+        if *schema.field(index).data_type() != DataType::Boolean {
+            anyhow::bail!("prepared Parquet column {index} has an unexpected type");
+        }
+    }
+    for index in 26..schema.fields().len() {
+        if *schema.field(index).data_type() != DataType::Float64 {
+            anyhow::bail!("prepared Parquet column {index} has an unexpected type");
+        }
+    }
+    Ok(())
+}
+
+fn open_verified_parquet_file(path: &Path) -> anyhow::Result<std::fs::File> {
+    let mut file = std::fs::File::open(path)?;
+    let mut magic = [0_u8; 4];
+    file.read_exact(&mut magic)?;
+    if &magic != PARQUET_MAGIC {
+        anyhow::bail!("binary prepared caches are no longer supported; expected Parquet")
+    }
+    file.seek(SeekFrom::Start(0))?;
+    Ok(file)
+}
+
+fn scan_prepared_parquet_market_state(
+    path: &Path,
+    end_date: NaiveDate,
+    candidate_codes: &BTreeSet<String>,
+    collect_end_date_codes: bool,
+) -> anyhow::Result<PreparedParquetMarketStateScan> {
+    let file = open_verified_parquet_file(path)?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
+    let schema = builder.schema().clone();
+    validate_prepared_parquet_schema(&schema)?;
+
+    let mut projected_roots = vec![0usize, 1, 2, 5, 6, 20];
+    let optional_market_cols = [
+        RAW_MARKET_AMOUNT_FACTOR,
+        "net_mf_amount_to_amount_pct",
+        "dist_to_up_limit_pct",
+        "dist_to_down_limit_pct",
+    ];
+    for name in optional_market_cols {
+        if let Ok(index) = schema.index_of(name)
+            && index >= 26
+        {
+            projected_roots.push(index);
+        }
+    }
+    projected_roots.sort_unstable();
+    projected_roots.dedup();
+    let mask = ProjectionMask::roots(builder.parquet_schema(), projected_roots);
+
+    let file_meta = builder.metadata().clone();
+    let mut rg_end_offsets = Vec::with_capacity(file_meta.num_row_groups());
+    let mut running = 0usize;
+    for rg_idx in 0..file_meta.num_row_groups() {
+        running += usize::try_from(file_meta.row_group(rg_idx).num_rows())?;
+        rg_end_offsets.push(running);
+    }
+
+    let mut batches = builder.with_projection(mask).build()?;
+    let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).expect("Unix epoch is valid");
+    let mut total_rows = 0usize;
+    let mut current_rg = 0usize;
+    let mut trade_dates = BTreeSet::new();
+    let mut end_date_codes = HashSet::new();
+    let mut matching_row_groups = BTreeSet::new();
+    let mut market_state_accumulator = MarketStateByDateAccumulator::new();
+
+    while let Some(batch) = batches.next() {
+        let batch = batch?;
+        let ts_codes = string_column_by_name(&batch, "ts_code")?;
+        let trade_dates_col = array_column_by_name::<Date32Array>(&batch, "trade_date")?;
+        let opens = array_column_by_name::<Float64Array>(&batch, "open")?;
+        let closes = array_column_by_name::<Float64Array>(&batch, "close")?;
+        let volumes = array_column_by_name::<Float64Array>(&batch, "volume")?;
+        let chg_ds = array_column_by_name::<Float64Array>(&batch, "chg_d")?;
+        let raw_market_amounts = optional_float_column_by_name(&batch, RAW_MARKET_AMOUNT_FACTOR)?;
+        let net_mfs = optional_float_column_by_name(&batch, "net_mf_amount_to_amount_pct")?;
+        let dist_ups = optional_float_column_by_name(&batch, "dist_to_up_limit_pct")?;
+        let dist_downs = optional_float_column_by_name(&batch, "dist_to_down_limit_pct")?;
+
+        for row_index in 0..batch.num_rows() {
+            while current_rg < rg_end_offsets.len() && total_rows >= rg_end_offsets[current_rg] {
+                current_rg += 1;
+            }
+            let trade_date = epoch
+                .checked_add_signed(chrono::Duration::days(i64::from(
+                    trade_dates_col.value(row_index),
+                )))
+                .ok_or_else(|| anyhow::anyhow!("cached trade_date is out of range"))?;
+            trade_dates.insert(trade_date);
+            let code = ts_codes.value(row_index);
+            if collect_end_date_codes && trade_date == end_date {
+                end_date_codes.insert(code.to_string());
+            }
+            if !candidate_codes.is_empty() && candidate_codes.contains(code) {
+                matching_row_groups.insert(current_rg);
+            }
+            market_state_accumulator.observe_values(
+                trade_date,
+                opens.value(row_index),
+                closes.value(row_index),
+                volumes.value(row_index),
+                optional_float_value(chg_ds, row_index),
+                raw_market_amounts.and_then(|col| optional_float_value(col, row_index)),
+                net_mfs.and_then(|col| optional_float_value(col, row_index)),
+                dist_ups.and_then(|col| optional_float_value(col, row_index)),
+                dist_downs.and_then(|col| optional_float_value(col, row_index)),
+            );
+            total_rows += 1;
+        }
+    }
+
+    Ok(PreparedParquetMarketStateScan {
+        total_rows,
+        trade_dates,
+        end_date_codes,
+        matching_row_groups: matching_row_groups.into_iter().collect(),
+        market_state_accumulator,
+    })
+}
+
+fn optional_float_column_by_name<'a>(
+    batch: &'a RecordBatch,
+    name: &str,
+) -> anyhow::Result<Option<&'a Float64Array>> {
+    match batch.schema().index_of(name) {
+        Ok(index) => Ok(Some(array_column::<Float64Array>(batch, index)?)),
+        Err(_) => Ok(None),
+    }
+}
+
+fn decode_prepared_cache_rows_for_codes_from_parquet(
+    path: &Path,
+    context_date: Option<NaiveDate>,
+    candidate_codes: &BTreeSet<String>,
+    matching_row_groups: &[usize],
+) -> anyhow::Result<Vec<PreparedRow>> {
+    if candidate_codes.is_empty() || matching_row_groups.is_empty() {
+        return Ok(Vec::new());
+    }
+    let file = open_verified_parquet_file(path)?;
+    let mut batches = ParquetRecordBatchReaderBuilder::try_new(file)?
+        .with_row_groups(matching_row_groups.to_vec())
+        .build()?;
+    let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).expect("Unix epoch is valid");
+    let mut rows = Vec::new();
+    while let Some(batch) = batches.next() {
+        let batch = batch?;
+        let ts_codes = string_column_by_name(&batch, "ts_code")?;
+        let matching_indices: Vec<usize> = (0..batch.num_rows())
+            .filter(|&row_index| candidate_codes.contains(ts_codes.value(row_index)))
+            .collect();
+        if matching_indices.is_empty() {
+            continue;
+        }
+        let schema = batch.schema();
+        let trade_dates = array_column_by_name::<Date32Array>(&batch, "trade_date")?;
+        let floats = (2..=20)
+            .map(|index| array_column::<Float64Array>(&batch, index))
+            .collect::<Result<Vec<_>, _>>()?;
+        let booleans = (21..=25)
+            .map(|index| array_column::<BooleanArray>(&batch, index))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut history_factor_columns = Vec::new();
+        let mut context_factor_columns = Vec::new();
+        for (index, field) in schema.fields().iter().enumerate().skip(26) {
+            let column = (
+                field.name().to_string(),
+                array_column::<Float64Array>(&batch, index)?,
+            );
+            if is_pick_date_context_factor(&column.0) {
+                context_factor_columns.push(column);
+            } else {
+                history_factor_columns.push(column);
+            }
+        }
+        for row_index in matching_indices {
+            let trade_date = epoch
+                .checked_add_signed(chrono::Duration::days(i64::from(
+                    trade_dates.value(row_index),
+                )))
+                .ok_or_else(|| anyhow::anyhow!("cached trade_date is out of range"))?;
+            let mut db_factors: BTreeMap<String, f64> = history_factor_columns
+                .iter()
+                .filter_map(|(key, values)| {
+                    (!values.is_null(row_index)).then_some((key.clone(), values.value(row_index)))
+                })
+                .collect();
+            if context_date.is_none_or(|date| date == trade_date) {
+                db_factors.extend(context_factor_columns.iter().filter_map(|(key, values)| {
+                    (!values.is_null(row_index)).then_some((key.clone(), values.value(row_index)))
+                }));
+            }
+            rows.push(PreparedRow {
+                ts_code: ts_codes.value(row_index).to_string(),
+                trade_date,
+                open: floats[0].value(row_index),
+                high: floats[1].value(row_index),
+                low: floats[2].value(row_index),
+                close: floats[3].value(row_index),
+                volume: floats[4].value(row_index),
+                turnover_n: floats[5].value(row_index),
+                turnover_rate: optional_float_value(floats[6], row_index),
+                k: floats[7].value(row_index),
+                d: floats[8].value(row_index),
+                j: floats[9].value(row_index),
+                zxdq: optional_float_value(floats[10], row_index),
+                zxdkx: optional_float_value(floats[11], row_index),
+                dif: floats[12].value(row_index),
+                dea: floats[13].value(row_index),
+                macd_hist: floats[14].value(row_index),
+                ma25: optional_float_value(floats[15], row_index),
+                ma60: optional_float_value(floats[16], row_index),
+                ma144: optional_float_value(floats[17], row_index),
+                chg_d: optional_float_value(floats[18], row_index),
+                weekly_ma_bull: booleans[0].value(row_index),
+                max_vol_not_bearish: booleans[1].value(row_index),
+                v_shrink: booleans[2].value(row_index),
+                safe_mode: booleans[3].value(row_index),
+                lt_filter: booleans[4].value(row_index),
+                db_factors,
+            });
+        }
+    }
+    Ok(rows)
+}
+
+fn validate_and_merge_pick_date_context_for_codes(
+    context_path: &Path,
+    candidate_rows: &mut [PreparedRow],
+    context_date: NaiveDate,
+    end_date_codes: &HashSet<String>,
+    candidate_codes: &BTreeSet<String>,
+) -> anyhow::Result<bool> {
+    let file = open_verified_parquet_file(context_path)?;
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
+    let schema = builder.schema().clone();
+    validate_prepared_parquet_schema(&schema)?;
+
+    let latest_indices = candidate_rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.trade_date == context_date)
+        .map(|(index, row)| (row.ts_code.clone(), index))
+        .collect::<HashMap<_, _>>();
+
+    let need_context_values = !candidate_codes.is_empty() && !latest_indices.is_empty();
+    let mut batches = if need_context_values {
+        builder.build()?
+    } else {
+        let mut projected_roots = vec![0usize, 1];
+        for (index, field) in schema.fields().iter().enumerate().skip(26) {
+            if !is_pick_date_context_factor(field.name()) {
+                projected_roots.push(index);
+            }
+        }
+        let mask = ProjectionMask::roots(builder.parquet_schema(), projected_roots);
+        builder.with_projection(mask).build()?
+    };
+
+    let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).expect("Unix epoch is valid");
+    while let Some(batch) = batches.next() {
+        let batch = batch?;
+        let batch_schema = batch.schema();
+        let ts_codes = string_column_by_name(&batch, "ts_code")?;
+        let trade_dates = array_column_by_name::<Date32Array>(&batch, "trade_date")?;
+
+        let mut context_factor_columns = Vec::new();
+        for (index, field) in batch_schema.fields().iter().enumerate() {
+            let name = field.name();
+            if name == "ts_code" || name == "trade_date" || (need_context_values && index < 26) {
+                continue;
+            }
+            let values = array_column::<Float64Array>(&batch, index)?;
+            if is_pick_date_context_factor(name) {
+                if need_context_values {
+                    context_factor_columns.push((name.to_string(), values));
+                }
+            } else if values.null_count() < values.len() {
+                return Ok(false);
+            }
+        }
+
+        for row_index in 0..batch.num_rows() {
+            let trade_date = epoch
+                .checked_add_signed(chrono::Duration::days(i64::from(
+                    trade_dates.value(row_index),
+                )))
+                .ok_or_else(|| anyhow::anyhow!("cached trade_date is out of range"))?;
+            let code = ts_codes.value(row_index);
+            if trade_date != context_date || !end_date_codes.contains(code) {
+                return Ok(false);
+            }
+            if need_context_values && let Some(&target_index) = latest_indices.get(code) {
+                let target_factors = &mut candidate_rows[target_index].db_factors;
+                for (key, values) in &context_factor_columns {
+                    if !values.is_null(row_index) {
+                        target_factors.insert(key.clone(), values.value(row_index));
+                    }
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
 fn warn_prepared_cache_gaps_once(
     metadata_path: &Path,
     pick_date: NaiveDate,
@@ -1315,6 +1745,25 @@ fn decoded_rows_match_db_native_window(
         .iter()
         .map(|row| row.trade_date)
         .collect::<BTreeSet<_>>();
+    decoded_trade_dates_match_db_native_window(
+        metadata,
+        requested_start_date,
+        requested_end_date,
+        &trade_dates,
+    )
+}
+
+fn decoded_trade_dates_match_db_native_window(
+    metadata: &PreparedCacheMetadata,
+    requested_start_date: NaiveDate,
+    requested_end_date: NaiveDate,
+    trade_dates: &BTreeSet<NaiveDate>,
+) -> bool {
+    if metadata.source_table != DB_NATIVE_PREPARED_CACHE_SOURCE
+        || metadata.mode.as_deref() == Some("intraday_snapshot")
+    {
+        return true;
+    }
     let Some(actual_start) = trade_dates.first().copied() else {
         return false;
     };
@@ -1401,32 +1850,63 @@ pub fn history_payload_for_code(rows: &[PreparedRow], code: &str) -> Vec<Value> 
 
     rows.into_iter()
         .filter(|row| prepared_history_row_has_required_values(row))
-        .map(|row| {
-            json!({
-                "trade_date": row.trade_date,
-                "open": row.open,
-                "high": row.high,
-                "low": row.low,
-                "close": row.close,
-                "volume": row.volume,
-                "turnover_n": row.turnover_n,
-                "turnover_rate": row.turnover_rate,
-                "k": row.k,
-                "d": row.d,
-                "j": row.j,
-                "zxdq": row.zxdq,
-                "zxdkx": row.zxdkx,
-                "dif": row.dif,
-                "dea": row.dea,
-                "macd_hist": row.macd_hist,
-                "ma25": row.ma25,
-                "ma60": row.ma60,
-                "ma144": row.ma144,
-                "chg_d": row.chg_d,
-                "db_factors": row.db_factors,
-            })
+        .map(prepared_row_to_history_value)
+        .collect()
+}
+
+/// 单遍扫描 `rows` 并按目标候选股票集合 `codes` 分组生成历史载荷，
+/// 避免对多候选逐票重复线性扫描全市场行。
+pub fn history_payloads_by_code(
+    rows: &[PreparedRow],
+    codes: &BTreeSet<String>,
+) -> BTreeMap<String, Vec<Value>> {
+    if codes.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut grouped: BTreeMap<&str, Vec<&PreparedRow>> = BTreeMap::new();
+    for row in rows {
+        if codes.contains(row.ts_code.as_str()) {
+            grouped.entry(row.ts_code.as_str()).or_default().push(row);
+        }
+    }
+    grouped
+        .into_iter()
+        .map(|(code, mut group)| {
+            group.sort_by_key(|row| row.trade_date);
+            let payload = group
+                .into_iter()
+                .filter(|row| prepared_history_row_has_required_values(row))
+                .map(prepared_row_to_history_value)
+                .collect();
+            (code.to_string(), payload)
         })
         .collect()
+}
+
+fn prepared_row_to_history_value(row: &PreparedRow) -> Value {
+    json!({
+        "trade_date": row.trade_date,
+        "open": row.open,
+        "high": row.high,
+        "low": row.low,
+        "close": row.close,
+        "volume": row.volume,
+        "turnover_n": row.turnover_n,
+        "turnover_rate": row.turnover_rate,
+        "k": row.k,
+        "d": row.d,
+        "j": row.j,
+        "zxdq": row.zxdq,
+        "zxdkx": row.zxdkx,
+        "dif": row.dif,
+        "dea": row.dea,
+        "macd_hist": row.macd_hist,
+        "ma25": row.ma25,
+        "ma60": row.ma60,
+        "ma144": row.ma144,
+        "chg_d": row.chg_d,
+        "db_factors": row.db_factors,
+    })
 }
 
 fn prepared_history_row_has_required_values(row: &PreparedRow) -> bool {

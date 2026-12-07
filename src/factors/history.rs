@@ -35,10 +35,12 @@ pub struct StockHistoryView<'a> {
     ma60: OnceCell<Vec<Option<f64>>>,
     zxdkx: OnceCell<Vec<Option<f64>>>,
     zxdq: OnceCell<Vec<Option<f64>>>,
+    derived_zx: OnceCell<(Vec<f64>, Vec<Option<f64>>)>,
     dif: OnceCell<Vec<Option<f64>>>,
     dea: OnceCell<Vec<Option<f64>>>,
     macd_hist: OnceCell<Vec<Option<f64>>>,
     derived_macd: OnceCell<(Vec<f64>, Vec<f64>, Vec<f64>)>,
+    resolved_dif_dea: OnceCell<(Vec<f64>, Vec<f64>)>,
     weekly_closes: OnceCell<Vec<f64>>,
     monthly_closes: OnceCell<Vec<f64>>,
     materialized_input_rows: OnceCell<Vec<FactorInputRow>>,
@@ -78,10 +80,12 @@ impl<'a> StockHistoryView<'a> {
             ma60: OnceCell::new(),
             zxdkx: OnceCell::new(),
             zxdq: OnceCell::new(),
+            derived_zx: OnceCell::new(),
             dif: OnceCell::new(),
             dea: OnceCell::new(),
             macd_hist: OnceCell::new(),
             derived_macd: OnceCell::new(),
+            resolved_dif_dea: OnceCell::new(),
             weekly_closes: OnceCell::new(),
             monthly_closes: OnceCell::new(),
             materialized_input_rows: OnceCell::new(),
@@ -155,73 +159,113 @@ impl<'a> StockHistoryView<'a> {
     }
 
     pub fn ma25(&self) -> &[Option<f64>] {
-        self.ma25.get_or_init(|| {
-            let derived = rolling_mean_series(self.close(), 25, 25);
-            match self.rows {
-                HistorySlice::Borrowed(rows) => rows
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, row)| row.ma25.or(derived[idx]))
-                    .collect(),
-                HistorySlice::Owned(rows) => rows
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, row)| row.ma25.or(derived[idx]))
-                    .collect(),
+        self.ma25.get_or_init(|| match self.rows {
+            HistorySlice::Borrowed(rows) => {
+                if rows.iter().all(|row| row.ma25.is_some()) {
+                    rows.iter().map(|row| row.ma25).collect()
+                } else {
+                    let derived = rolling_mean_series(self.close(), 25, 25);
+                    rows.iter()
+                        .enumerate()
+                        .map(|(idx, row)| row.ma25.or(derived[idx]))
+                        .collect()
+                }
+            }
+            HistorySlice::Owned(rows) => {
+                if rows.iter().all(|row| row.ma25.is_some()) {
+                    rows.iter().map(|row| row.ma25).collect()
+                } else {
+                    let derived = rolling_mean_series(self.close(), 25, 25);
+                    rows.iter()
+                        .enumerate()
+                        .map(|(idx, row)| row.ma25.or(derived[idx]))
+                        .collect()
+                }
             }
         })
     }
 
     pub fn ma60(&self) -> &[Option<f64>] {
-        self.ma60.get_or_init(|| {
-            let derived = rolling_mean_series(self.close(), 60, 60);
-            match self.rows {
-                HistorySlice::Borrowed(rows) => rows
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, row)| row.ma60.or(derived[idx]))
-                    .collect(),
-                HistorySlice::Owned(rows) => rows
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, row)| row.ma60.or(derived[idx]))
-                    .collect(),
+        self.ma60.get_or_init(|| match self.rows {
+            HistorySlice::Borrowed(rows) => {
+                if rows.iter().all(|row| row.ma60.is_some()) {
+                    rows.iter().map(|row| row.ma60).collect()
+                } else {
+                    let derived = rolling_mean_series(self.close(), 60, 60);
+                    rows.iter()
+                        .enumerate()
+                        .map(|(idx, row)| row.ma60.or(derived[idx]))
+                        .collect()
+                }
+            }
+            HistorySlice::Owned(rows) => {
+                if rows.iter().all(|row| row.ma60.is_some()) {
+                    rows.iter().map(|row| row.ma60).collect()
+                } else {
+                    let derived = rolling_mean_series(self.close(), 60, 60);
+                    rows.iter()
+                        .enumerate()
+                        .map(|(idx, row)| row.ma60.or(derived[idx]))
+                        .collect()
+                }
             }
         })
     }
 
+    fn derived_zx(&self) -> &(Vec<f64>, Vec<Option<f64>>) {
+        self.derived_zx.get_or_init(|| zx_lines(self.close()))
+    }
+
     pub fn zxdkx(&self) -> &[Option<f64>] {
-        self.zxdkx.get_or_init(|| {
-            let (_, derived_zxdkx) = zx_lines(self.close());
-            match self.rows {
-                HistorySlice::Borrowed(rows) => rows
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, row)| row.zxdkx.or(derived_zxdkx[idx]))
-                    .collect(),
-                HistorySlice::Owned(rows) => rows
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, row)| row.zxdkx.or(derived_zxdkx[idx]))
-                    .collect(),
+        self.zxdkx.get_or_init(|| match self.rows {
+            HistorySlice::Borrowed(rows) => {
+                if rows.iter().all(|row| row.zxdkx.is_some()) {
+                    rows.iter().map(|row| row.zxdkx).collect()
+                } else {
+                    let (_, derived_zxdkx) = self.derived_zx();
+                    rows.iter()
+                        .enumerate()
+                        .map(|(idx, row)| row.zxdkx.or(derived_zxdkx[idx]))
+                        .collect()
+                }
+            }
+            HistorySlice::Owned(rows) => {
+                if rows.iter().all(|row| row.zxdkx.is_some()) {
+                    rows.iter().map(|row| row.zxdkx).collect()
+                } else {
+                    let (_, derived_zxdkx) = self.derived_zx();
+                    rows.iter()
+                        .enumerate()
+                        .map(|(idx, row)| row.zxdkx.or(derived_zxdkx[idx]))
+                        .collect()
+                }
             }
         })
     }
 
     pub fn zxdq(&self) -> &[Option<f64>] {
-        self.zxdq.get_or_init(|| {
-            let (derived_zxdq, _) = zx_lines(self.close());
-            match self.rows {
-                HistorySlice::Borrowed(rows) => rows
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, row)| Some(row.zxdq.unwrap_or(derived_zxdq[idx])))
-                    .collect(),
-                HistorySlice::Owned(rows) => rows
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, row)| Some(row.zxdq.unwrap_or(derived_zxdq[idx])))
-                    .collect(),
+        self.zxdq.get_or_init(|| match self.rows {
+            HistorySlice::Borrowed(rows) => {
+                if rows.iter().all(|row| row.zxdq.is_some()) {
+                    rows.iter().map(|row| row.zxdq).collect()
+                } else {
+                    let (derived_zxdq, _) = self.derived_zx();
+                    rows.iter()
+                        .enumerate()
+                        .map(|(idx, row)| Some(row.zxdq.unwrap_or(derived_zxdq[idx])))
+                        .collect()
+                }
+            }
+            HistorySlice::Owned(rows) => {
+                if rows.iter().all(|row| row.zxdq.is_some()) {
+                    rows.iter().map(|row| row.zxdq).collect()
+                } else {
+                    let (derived_zxdq, _) = self.derived_zx();
+                    rows.iter()
+                        .enumerate()
+                        .map(|(idx, row)| Some(row.zxdq.unwrap_or(derived_zxdq[idx])))
+                        .collect()
+                }
             }
         })
     }
@@ -381,6 +425,100 @@ impl<'a> StockHistoryView<'a> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_materialized_input_rows(&self) -> bool {
+        self.materialized_input_rows.get().is_some()
+    }
+
+    pub(crate) fn row_trade_date(&self, idx: usize) -> Option<NaiveDate> {
+        match self.rows {
+            HistorySlice::Borrowed(rows) => rows.get(idx).map(|row| row.trade_date),
+            HistorySlice::Owned(rows) => rows.get(idx).and_then(|row| row.trade_date),
+        }
+    }
+
+    pub(crate) fn row_open(&self, idx: usize) -> f64 {
+        match self.rows {
+            HistorySlice::Borrowed(rows) => rows[idx].open,
+            HistorySlice::Owned(rows) => rows[idx].open,
+        }
+    }
+
+    pub(crate) fn row_low(&self, idx: usize) -> f64 {
+        match self.rows {
+            HistorySlice::Borrowed(rows) => rows[idx].low,
+            HistorySlice::Owned(rows) => rows[idx].low,
+        }
+    }
+
+    pub(crate) fn row_volume(&self, idx: usize) -> f64 {
+        match self.rows {
+            HistorySlice::Borrowed(rows) => rows[idx].volume,
+            HistorySlice::Owned(rows) => rows[idx].volume,
+        }
+    }
+
+    pub(crate) fn latest_d(&self) -> Option<f64> {
+        match self.rows {
+            HistorySlice::Borrowed(rows) => rows.last().map(|row| row.d),
+            HistorySlice::Owned(rows) => rows.last().and_then(|row| row.d),
+        }
+    }
+
+    pub(crate) fn row_db_factor(&self, idx: usize, key: &str) -> Option<f64> {
+        match self.rows {
+            HistorySlice::Owned(rows) => rows.get(idx)?.db_factors.get(key).copied(),
+            HistorySlice::Borrowed(rows) => {
+                let row = rows.get(idx)?;
+                let latest_date = self.pick_date.or_else(|| rows.last().map(|r| r.trade_date));
+                if latest_date == Some(row.trade_date) || is_required_history_db_factor_key(key) {
+                    row.db_factors.get(key).copied()
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    pub(crate) fn resolved_dif_dea(&self) -> (&[f64], &[f64]) {
+        let (dif, dea) = self.resolved_dif_dea.get_or_init(|| match self.rows {
+            HistorySlice::Borrowed(rows) => (
+                rows.iter().map(|row| row.dif).collect(),
+                rows.iter().map(|row| row.dea).collect(),
+            ),
+            HistorySlice::Owned(rows) => {
+                if rows
+                    .iter()
+                    .all(|row| row.dif.is_some() && row.dea.is_some())
+                {
+                    (
+                        rows.iter().map(|row| row.dif.unwrap()).collect(),
+                        rows.iter().map(|row| row.dea.unwrap()).collect(),
+                    )
+                } else {
+                    let (derived_dif, derived_dea, _) = self.derived_macd();
+                    (
+                        rows.iter()
+                            .enumerate()
+                            .map(|(idx, row)| row.dif.unwrap_or(derived_dif[idx]))
+                            .collect(),
+                        rows.iter()
+                            .enumerate()
+                            .map(|(idx, row)| row.dea.unwrap_or(derived_dea[idx]))
+                            .collect(),
+                    )
+                }
+            }
+        });
+        (dif, dea)
+    }
+
+    pub(crate) fn dated_closes_or_synthetic(&self) -> Vec<(NaiveDate, f64)> {
+        (0..self.len())
+            .map(|idx| (self.row_date_or_synthetic(idx), self.row_close(idx)))
+            .collect()
+    }
+
     fn compute_period_closes(&self, kind: PeriodKind) -> Vec<f64> {
         let len = self.len();
         if len == 0 {
@@ -412,7 +550,7 @@ impl<'a> StockHistoryView<'a> {
         }
     }
 
-    fn row_close(&self, idx: usize) -> f64 {
+    pub(crate) fn row_close(&self, idx: usize) -> f64 {
         match self.rows {
             HistorySlice::Borrowed(rows) => rows[idx].close,
             HistorySlice::Owned(rows) => rows[idx].close,
@@ -430,12 +568,14 @@ fn period_key(date: NaiveDate, kind: PeriodKind) -> i64 {
     }
 }
 
+fn is_required_history_db_factor_key(key: &str) -> bool {
+    key.starts_with("_czsc_") || HISTORY_DB_FACTOR_KEYS.contains(&key)
+}
+
 pub(crate) fn required_history_db_factors(row: &PreparedRow) -> BTreeMap<String, f64> {
     row.db_factors
         .iter()
-        .filter(|(key, _)| {
-            key.starts_with("_czsc_") || HISTORY_DB_FACTOR_KEYS.contains(&key.as_str())
-        })
+        .filter(|(key, _)| is_required_history_db_factor_key(key))
         .map(|(key, value)| (key.clone(), *value))
         .collect()
 }

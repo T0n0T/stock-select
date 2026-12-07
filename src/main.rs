@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
@@ -6,7 +6,7 @@ use chrono::{Local, NaiveDate};
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use clap_complete::{Shell, generate};
 use serde_json::json;
-use stock_select::cache::{load_prepared_cache_for_mode, prepared_cache_start_date};
+use stock_select::cache::{load_prepared_selection_cache_for_mode, prepared_cache_start_date};
 use stock_select::charts::renderer::{ChartRenderer, deterministic_chart_path};
 use stock_select::config::{resolve_config_value, resolve_runtime_root};
 use stock_select::db::{
@@ -23,9 +23,8 @@ use stock_select::engine::run::{SelectionRunRequest, run_selection};
 use stock_select::engine::types::{DisplayRow, LlmAnnotation};
 use stock_select::environment::{
     ResolvedEnvironment, ensure_market_environment, normalize_environment_state,
-    persist_prepared_market_environment, prepared_market_state,
-    resolve_intraday_market_environment, resolve_market_environment,
-    resolve_window_environment_with_loader,
+    persist_prepared_market_environment, resolve_intraday_market_environment,
+    resolve_market_environment, resolve_window_environment_with_loader,
 };
 use stock_select::intraday::TushareRestProvider;
 use stock_select::model::{InstrumentInfo, MarketDataset, Method};
@@ -831,20 +830,21 @@ fn resolve_prepared_market_environment(
     pick_date: NaiveDate,
 ) -> anyhow::Result<ResolvedEnvironment> {
     let start_date = prepared_cache_start_date(pick_date);
-    let Some(rows) = load_prepared_cache_for_mode(
+    let Some(cache) = load_prepared_selection_cache_for_mode(
         runtime_root,
         Method::B2,
         pick_date,
         start_date,
         pick_date,
         false,
+        &BTreeSet::new(),
     )?
     else {
         anyhow::bail!(
             "No manual, persisted, or prepared market environment is available for {pick_date}."
         );
     };
-    let state = prepared_market_state(&rows, pick_date).ok_or_else(|| {
+    let state = cache.pick_date_market_state.ok_or_else(|| {
         anyhow::anyhow!("Prepared cache has no usable market state for {pick_date}.")
     })?;
     persist_prepared_market_environment(

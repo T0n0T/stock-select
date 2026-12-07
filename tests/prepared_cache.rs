@@ -7,13 +7,21 @@ use std::thread::sleep;
 use std::time::Duration;
 use stock_select::cache::{
     LOCAL_DERIVED_PREPARED_CACHE_SOURCE, PREPARED_CACHE_SCHEMA_VERSION, decode_prepared_cache_rows,
-    history_payload_for_code, load_prepared_cache, load_prepared_cache_for_mode,
-    load_prepared_dataset, prepared_cache_data_path, prepared_cache_meta_path,
+    history_payload_for_code, history_payloads_by_code, load_prepared_cache,
+    load_prepared_cache_for_mode, load_prepared_dataset, load_prepared_dataset_for_mode,
+    load_prepared_selection_cache_for_mode, prepared_cache_data_path, prepared_cache_meta_path,
     prepared_cache_paths, prepared_cache_retention_limit_from_sources,
     prune_eod_prepared_cache_to_limit, write_db_native_prepared_cache,
     write_db_native_prepared_dataset, write_prepared_cache, write_prepared_cache_for_mode,
 };
-use stock_select::model::{DbDataGap, DbDataGapReason, Method, PreparedDataset, PreparedRow};
+use stock_select::environment::prepared_market_state;
+use stock_select::factors::market_state::MarketStateByDateAccumulator;
+use stock_select::factors::registry::{
+    build_candidate_factor_rows_from_refs, build_candidate_factor_rows_with_market_state,
+};
+use stock_select::model::{
+    Candidate, DbDataGap, DbDataGapReason, Method, PreparedDataset, PreparedRow,
+};
 
 #[test]
 fn prepared_cache_schema_version_marks_parquet_format() {
@@ -1291,6 +1299,271 @@ fn history_payload_skips_rows_with_non_finite_required_prices() {
     assert_eq!(history.len(), 1);
     assert_eq!(history[0]["trade_date"], "2026-05-25");
     assert_eq!(history[0]["open"], 10.0);
+}
+
+#[test]
+fn selection_cache_matches_full_prepared_dataset_for_candidates_and_market_state() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let root = tempfile::tempdir().unwrap();
+    let pick_date = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+    let start_date = NaiveDate::from_ymd_opt(2025, 6, 13).unwrap();
+
+    let mut all_rows = Vec::new();
+    for (idx, code) in ["000001.SZ", "000002.SZ", "600519.SH"].iter().enumerate() {
+        let mut rows = db_native_window_rows(code, start_date, pick_date, 235);
+        for (day_idx, row) in rows.iter_mut().enumerate() {
+            row.chg_d = Some(match idx {
+                0 => 6.2 - (day_idx % 5) as f64,
+                1 => -5.5 + (day_idx % 7) as f64,
+                _ => 1.1,
+            });
+            row.db_factors.insert(
+                "_raw_market_amount".to_string(),
+                100_000.0 * (idx + 1) as f64 + day_idx as f64 * 10.0,
+            );
+            row.db_factors.insert(
+                "net_mf_amount_to_amount_pct".to_string(),
+                0.5 * (idx as f64 - 0.5),
+            );
+            row.db_factors.insert(
+                "dist_to_up_limit_pct".to_string(),
+                if idx == 0 { 0.1 } else { 3.5 },
+            );
+            row.db_factors.insert(
+                "dist_to_down_limit_pct".to_string(),
+                if idx == 1 { 0.15 } else { 4.2 },
+            );
+            row.db_factors
+                .insert("_czsc_available_finished_bi_count".to_string(), 6.0);
+        }
+        let latest = rows.last_mut().unwrap();
+        latest.db_factors.insert(
+            "market_index_sse50_idx_close".to_string(),
+            3200.0 + idx as f64,
+        );
+        latest.db_factors.insert(
+            "sw_l2_main_index_idx_close".to_string(),
+            1800.0 + idx as f64,
+        );
+        all_rows.extend(rows);
+    }
+
+    let mut gaps = BTreeMap::new();
+    gaps.insert("moneyflow".to_string(), DbDataGap::missing_table());
+    write_db_native_prepared_dataset(
+        root.path(),
+        Method::Pbm,
+        pick_date,
+        start_date,
+        pick_date,
+        235,
+        &PreparedDataset {
+            rows: all_rows,
+            db_data_gaps: gaps,
+        },
+    )
+    .unwrap();
+
+    let full = load_prepared_dataset_for_mode(
+        root.path(),
+        Method::Pbm,
+        pick_date,
+        start_date,
+        pick_date,
+        false,
+    )
+    .unwrap()
+    .unwrap();
+
+    let candidate_codes = BTreeSet::from(["000002.SZ".to_string()]);
+    let scoped = load_prepared_selection_cache_for_mode(
+        root.path(),
+        Method::Pbm,
+        pick_date,
+        start_date,
+        pick_date,
+        false,
+        &candidate_codes,
+    )
+    .unwrap()
+    .unwrap();
+
+    let expected_candidate_rows: Vec<PreparedRow> = full
+        .rows
+        .iter()
+        .filter(|row| row.ts_code == "000002.SZ")
+        .cloned()
+        .collect();
+    assert_eq!(scoped.candidate_rows, expected_candidate_rows);
+    assert_eq!(scoped.db_data_gaps, full.db_data_gaps);
+
+    let mut full_acc = MarketStateByDateAccumulator::new();
+    for row in &full.rows {
+        full_acc.observe_row(row);
+    }
+    assert_eq!(scoped.market_state_by_date, full_acc.finish());
+    assert_eq!(
+        scoped.pick_date_market_state,
+        prepared_market_state(&full.rows, pick_date)
+    );
+
+    let candidate = Candidate {
+        code: "000002.SZ".to_string(),
+        pick_date,
+        close: 12.0,
+        turnover_n: 12.0,
+        signal: Some("PBM".to_string()),
+    };
+    let full_refs: Vec<&PreparedRow> = full.rows.iter().collect();
+    let scoped_refs: Vec<&PreparedRow> = scoped.candidate_rows.iter().collect();
+    let expected_factors = build_candidate_factor_rows_from_refs(
+        &[candidate.clone()],
+        &full_refs,
+        Method::Pbm,
+        Some("neutral"),
+    );
+    let scoped_factors = build_candidate_factor_rows_with_market_state(
+        &[candidate],
+        &scoped_refs,
+        Method::Pbm,
+        Some("neutral"),
+        &scoped.market_state_by_date,
+    );
+    assert_eq!(scoped_factors, expected_factors);
+}
+
+#[test]
+fn selection_cache_handles_empty_candidates_and_rejects_invalid_metadata_or_context() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let root = tempfile::tempdir().unwrap();
+    let pick_date = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+    let start_date = NaiveDate::from_ymd_opt(2025, 6, 13).unwrap();
+    let mut rows = db_native_window_rows("000001.SZ", start_date, pick_date, 235);
+    rows.last_mut()
+        .unwrap()
+        .db_factors
+        .insert("market_index_sse50_idx_close".to_string(), 3200.0);
+
+    write_db_native_prepared_dataset(
+        root.path(),
+        Method::Scm,
+        pick_date,
+        start_date,
+        pick_date,
+        235,
+        &PreparedDataset {
+            rows: rows.clone(),
+            db_data_gaps: BTreeMap::new(),
+        },
+    )
+    .unwrap();
+
+    let empty = load_prepared_selection_cache_for_mode(
+        root.path(),
+        Method::Scm,
+        pick_date,
+        start_date,
+        pick_date,
+        false,
+        &BTreeSet::new(),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(empty.candidate_rows.is_empty());
+    assert_eq!(
+        empty.pick_date_market_state,
+        prepared_market_state(&rows, pick_date)
+    );
+
+    // 篡改 metadata.row_count 必须与全量路径一致返回 None
+    let meta_path = prepared_cache_meta_path(root.path(), pick_date);
+    let original_meta = std::fs::read(&meta_path).unwrap();
+    let mut tampered: serde_json::Value = serde_json::from_slice(&original_meta).unwrap();
+    tampered["row_count"] = json!(rows.len() + 1);
+    std::fs::write(&meta_path, serde_json::to_vec_pretty(&tampered).unwrap()).unwrap();
+    assert!(
+        load_prepared_selection_cache_for_mode(
+            root.path(),
+            Method::Scm,
+            pick_date,
+            start_date,
+            pick_date,
+            false,
+            &BTreeSet::from(["000001.SZ".to_string()]),
+        )
+        .unwrap()
+        .is_none()
+    );
+    std::fs::write(&meta_path, &original_meta).unwrap();
+
+    // 篡改 context.parquet 含未知股票必须返回 None
+    let paths = prepared_cache_paths(root.path(), pick_date, false);
+    let rogue_dir = tempfile::tempdir().unwrap();
+    let mut rogue_rows = db_native_window_rows("999999.SZ", start_date, pick_date, 235);
+    rogue_rows
+        .last_mut()
+        .unwrap()
+        .db_factors
+        .insert("market_index_sse50_idx_close".to_string(), 3200.0);
+    write_db_native_prepared_dataset(
+        rogue_dir.path(),
+        Method::Scm,
+        pick_date,
+        start_date,
+        pick_date,
+        235,
+        &PreparedDataset {
+            rows: rogue_rows,
+            db_data_gaps: BTreeMap::new(),
+        },
+    )
+    .unwrap();
+    let rogue_paths = prepared_cache_paths(rogue_dir.path(), pick_date, false);
+    std::fs::copy(&rogue_paths.context_data_path, &paths.context_data_path).unwrap();
+    assert!(
+        load_prepared_selection_cache_for_mode(
+            root.path(),
+            Method::Scm,
+            pick_date,
+            start_date,
+            pick_date,
+            false,
+            &BTreeSet::from(["000001.SZ".to_string()]),
+        )
+        .unwrap()
+        .is_none()
+    );
+}
+
+#[test]
+fn history_payloads_by_code_matches_single_code_helper() {
+    use std::collections::BTreeSet;
+
+    let d1 = NaiveDate::from_ymd_opt(2026, 5, 25).unwrap();
+    let d2 = NaiveDate::from_ymd_opt(2026, 5, 26).unwrap();
+    let mut invalid = prepared_row("000001.SZ", d2, f64::NAN);
+    invalid.open = f64::NAN;
+    let rows = vec![
+        prepared_row("000002.SZ", d2, 11.2),
+        prepared_row("000001.SZ", d1, 10.0),
+        prepared_row("600519.SH", d1, 1500.0),
+        prepared_row("000002.SZ", d1, 11.0),
+        invalid,
+    ];
+    let codes = BTreeSet::from([
+        "000001.SZ".to_string(),
+        "000002.SZ".to_string(),
+        "300750.SZ".to_string(),
+    ]);
+    let grouped = history_payloads_by_code(&rows, &codes);
+    for code in &codes {
+        let expected = history_payload_for_code(&rows, code);
+        let actual = grouped.get(code).cloned().unwrap_or_default();
+        assert_eq!(actual, expected, "code={code}");
+    }
+    assert!(!grouped.contains_key("600519.SH"));
 }
 
 fn prepared_row(code: &str, trade_date: NaiveDate, close: f64) -> PreparedRow {

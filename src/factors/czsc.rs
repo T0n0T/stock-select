@@ -1,5 +1,6 @@
 use chrono::{Duration, NaiveDate};
 
+use crate::factors::history::StockHistoryView;
 use crate::factors::series::{FactorList, pct_change, push_bool, push_category, push_number};
 use crate::factors::types::FactorInputRow;
 
@@ -69,36 +70,57 @@ pub(crate) const PRICING_LIFECYCLE_OUTPUT: (&str, &str) =
 pub(crate) const ZS_LIFECYCLE_OUTPUT: (&str, &str) = ("czsc_zs", "czsc_zs_upper_active_flag");
 
 pub fn push_czsc_factors(factors: &mut FactorList, history: &[FactorInputRow]) {
-    let latest = history.last();
-    let intraday = latest
-        .and_then(|row| raw(row, "intraday_structure_source_previous_eod"))
+    let view = StockHistoryView::from_input_rows(history);
+    push_czsc_factors_from_view(factors, &view);
+}
+
+pub(crate) fn push_czsc_factors_from_view(
+    factors: &mut FactorList,
+    history: &StockHistoryView<'_>,
+) {
+    let latest_idx = history.len().checked_sub(1);
+    let intraday = latest_idx
+        .and_then(|idx| raw(history, idx, "intraday_structure_source_previous_eod"))
         .is_some_and(|value| value == 1.0);
-    let official_history = if intraday && !history.is_empty() {
-        &history[..history.len() - 1]
+    let official_len = if intraday && !history.is_empty() {
+        history.len() - 1
     } else {
-        history
+        history.len()
     };
     for (raw_prefix, factor_prefix) in SNAPSHOT_PREFIXES {
-        push_snapshot_factors(factors, official_history, latest, raw_prefix, factor_prefix);
+        push_snapshot_factors(
+            factors,
+            history,
+            official_len,
+            latest_idx,
+            raw_prefix,
+            factor_prefix,
+        );
     }
-    let intraday_close = latest.filter(|_| intraday).map(|row| row.close);
+    let intraday_close = latest_idx
+        .filter(|_| intraday)
+        .map(|idx| history.row_close(idx));
     for (output, input) in INTRADAY_DISTANCE_FIELDS {
-        let base = latest.and_then(|row| raw(row, &format!("_czsc_{input}")));
+        let base = latest_idx.and_then(|idx| raw(history, idx, &format!("_czsc_{input}")));
         push_number(factors, output, pct_change(intraday_close, base));
     }
-    push_pricing_lifecycle_factors(factors, official_history);
-    push_zs_lifecycle_factors(factors, official_history);
+    push_pricing_lifecycle_factors(factors, history, official_len);
+    push_zs_lifecycle_factors(factors, history, official_len);
 }
 
 fn push_snapshot_factors(
     factors: &mut FactorList,
-    official_history: &[FactorInputRow],
-    latest: Option<&FactorInputRow>,
+    history: &StockHistoryView<'_>,
+    official_len: usize,
+    latest_idx: Option<usize>,
     raw_prefix: &str,
     factor_prefix: &str,
 ) {
-    let value = |field: &str| latest.and_then(|row| raw(row, &format!("{raw_prefix}{field}")));
-    let day = |field: &str| latest.and_then(|row| raw_day(row, &format!("{raw_prefix}{field}")));
+    let value =
+        |field: &str| latest_idx.and_then(|idx| raw(history, idx, &format!("{raw_prefix}{field}")));
+    let day = |field: &str| {
+        latest_idx.and_then(|idx| raw_day(history, idx, &format!("{raw_prefix}{field}")))
+    };
     let snapshot_available = value("snapshot_available").is_some_and(|value| value == 1.0);
     push_bool(
         factors,
@@ -133,7 +155,9 @@ fn push_snapshot_factors(
         value("recent_bi_count"),
     );
 
-    let close = official_history.last().map(|row| row.close);
+    let close = official_len
+        .checked_sub(1)
+        .map(|idx| history.row_close(idx));
     let bi_high = value("last_bi_high");
     let bi_low = value("last_bi_low");
     let bi_mid = value("last_bi_mid");
@@ -186,7 +210,8 @@ fn push_snapshot_factors(
         factors,
         &format!("{factor_prefix}last_bi_duration_trade_days"),
         trading_day_span(
-            official_history,
+            history,
+            official_len,
             day("last_bi_start_day"),
             day("last_bi_end_day"),
         ),
@@ -230,7 +255,8 @@ fn push_snapshot_factors(
         factors,
         &format!("{factor_prefix}zs_duration_trade_days"),
         trading_day_span(
-            official_history,
+            history,
+            official_len,
             day("latest_zs_start_day"),
             day("latest_zs_end_day"),
         ),
@@ -256,7 +282,7 @@ fn push_snapshot_factors(
     push_number(
         factors,
         &format!("{factor_prefix}recent_peak_age_trade_days"),
-        trading_days_since(official_history, peak_day),
+        trading_days_since(history, official_len, peak_day),
     );
 
     let pricing_open = value("post_peak_first_bear_open");
@@ -280,7 +306,7 @@ fn push_snapshot_factors(
     push_number(
         factors,
         &format!("{factor_prefix}pricing_line_age_trade_days"),
-        trading_days_since(official_history, pricing_day),
+        trading_days_since(history, official_len, pricing_day),
     );
     let bear_high = value("post_peak_first_bear_high");
     let bear_low = value("post_peak_first_bear_low");
@@ -310,7 +336,9 @@ fn push_snapshot_factors(
         &format!("{factor_prefix}close_to_pricing_bear_close_pct"),
         pct_change(close, bear_close),
     );
-    let asof = official_history.last().and_then(|row| row.trade_date);
+    let asof = official_len
+        .checked_sub(1)
+        .and_then(|idx| history.row_trade_date(idx));
     for (output, input) in SNAPSHOT_AGE_FIELDS {
         push_number(
             factors,
@@ -394,30 +422,47 @@ impl Default for LifecycleResult {
     }
 }
 
-fn push_pricing_lifecycle_factors(factors: &mut FactorList, history: &[FactorInputRow]) {
+fn push_pricing_lifecycle_factors(
+    factors: &mut FactorList,
+    history: &StockHistoryView<'_>,
+    official_len: usize,
+) {
     let (prefix, active_key) = PRICING_LIFECYCLE_OUTPUT;
     push_lifecycle_factors(
         factors,
         history,
+        official_len,
         prefix,
         active_key,
         pricing_lifecycle_input,
     );
 }
 
-fn push_zs_lifecycle_factors(factors: &mut FactorList, history: &[FactorInputRow]) {
+fn push_zs_lifecycle_factors(
+    factors: &mut FactorList,
+    history: &StockHistoryView<'_>,
+    official_len: usize,
+) {
     let (prefix, active_key) = ZS_LIFECYCLE_OUTPUT;
-    push_lifecycle_factors(factors, history, prefix, active_key, zs_lifecycle_input);
+    push_lifecycle_factors(
+        factors,
+        history,
+        official_len,
+        prefix,
+        active_key,
+        zs_lifecycle_input,
+    );
 }
 
 fn push_lifecycle_factors(
     factors: &mut FactorList,
-    history: &[FactorInputRow],
+    history: &StockHistoryView<'_>,
+    official_len: usize,
     prefix: &str,
     active_key: &str,
-    input: fn(&FactorInputRow) -> Option<(LifecycleIdentity, f64, f64)>,
+    input: fn(&StockHistoryView<'_>, usize) -> Option<(LifecycleIdentity, f64, f64)>,
 ) {
-    let lifecycle = derive_lifecycle(history, input);
+    let lifecycle = derive_lifecycle(history, official_len, input);
     let state = lifecycle
         .as_ref()
         .map(|value| value.state.as_str())
@@ -447,7 +492,7 @@ fn push_lifecycle_factors(
         &format!("{prefix}_pullback_count"),
         lifecycle.as_ref().map(|value| value.pullback_count as f64),
     );
-    let latest_index = history.len().checked_sub(1);
+    let latest_index = official_len.checked_sub(1);
     push_number(
         factors,
         &format!("{prefix}_days_since_breakout"),
@@ -507,15 +552,16 @@ fn push_lifecycle_factors(
 }
 
 fn derive_lifecycle(
-    history: &[FactorInputRow],
-    input: fn(&FactorInputRow) -> Option<(LifecycleIdentity, f64, f64)>,
+    history: &StockHistoryView<'_>,
+    official_len: usize,
+    input: fn(&StockHistoryView<'_>, usize) -> Option<(LifecycleIdentity, f64, f64)>,
 ) -> Option<LifecycleResult> {
     let mut current_identity = None;
     let mut result = LifecycleResult::default();
     let mut saw_identity = false;
 
-    for (index, row) in history.iter().enumerate() {
-        let Some((identity, trigger_line, support_line)) = input(row) else {
+    for index in 0..official_len {
+        let Some((identity, trigger_line, support_line)) = input(history, index) else {
             current_identity = None;
             result = LifecycleResult::default();
             continue;
@@ -529,18 +575,23 @@ fn derive_lifecycle(
             }
             continue;
         }
-        let previous_close = index.checked_sub(1).map(|previous| history[previous].close);
+        let previous_close = index
+            .checked_sub(1)
+            .map(|previous| history.row_close(previous));
+        let row_close = history.row_close(index);
+        let row_low = history.row_low(index);
+        let row_volume = history.row_volume(index);
 
         if result.state != LifecycleState::Active {
             let breakout = pct_change(previous_close, Some(trigger_line))
                 .is_some_and(|value| value < BREAKOUT_MIN_PCT)
-                && pct_change(Some(row.close), Some(trigger_line))
+                && pct_change(Some(row_close), Some(trigger_line))
                     .is_some_and(|value| value >= BREAKOUT_MIN_PCT);
             if breakout {
                 result.state = LifecycleState::Active;
                 result.cycle_count += 1;
                 result.breakout_index = Some(index);
-                result.breakout_volume = row.volume.is_finite().then_some(row.volume);
+                result.breakout_volume = row_volume.is_finite().then_some(row_volume);
                 result.pullback_count = 0;
                 result.first_pullback_index = None;
                 result.latest_pullback_index = None;
@@ -552,7 +603,7 @@ fn derive_lifecycle(
             continue;
         }
 
-        if row.close < support_line * (1.0 - LINE_TOLERANCE_RATIO) {
+        if row_close < support_line * (1.0 - LINE_TOLERANCE_RATIO) {
             result.state = LifecycleState::WaitingRebreak;
             result.failed_cycle_count += 1;
             result.breakout_index = None;
@@ -563,16 +614,16 @@ fn derive_lifecycle(
         let after_breakout = result
             .breakout_index
             .is_some_and(|breakout| index > breakout);
-        let touched = row.low >= support_line * (1.0 - LINE_TOLERANCE_RATIO)
-            && row.low <= support_line * (1.0 + LINE_TOLERANCE_RATIO);
+        let touched = row_low >= support_line * (1.0 - LINE_TOLERANCE_RATIO)
+            && row_low <= support_line * (1.0 + LINE_TOLERANCE_RATIO);
         if after_breakout && touched {
             result.pullback_count += 1;
             result.first_pullback_index.get_or_insert(index);
             result.latest_pullback_index = Some(index);
-            result.latest_pullback_distance_pct = pct_change(Some(row.low), Some(support_line));
-            result.latest_pullback_volume_to_breakout = ratio(row.volume, result.breakout_volume);
+            result.latest_pullback_distance_pct = pct_change(Some(row_low), Some(support_line));
+            result.latest_pullback_volume_to_breakout = ratio(row_volume, result.breakout_volume);
             result.latest_pullback_volume_to_prev5 = previous_volume_mean(history, index, 5)
-                .and_then(|average| ratio(row.volume, Some(average)));
+                .and_then(|average| ratio(row_volume, Some(average)));
             result.latest_pullback_shrink = result
                 .latest_pullback_volume_to_breakout
                 .zip(result.latest_pullback_volume_to_prev5)
@@ -585,11 +636,14 @@ fn derive_lifecycle(
     saw_identity.then_some(result)
 }
 
-fn pricing_lifecycle_input(row: &FactorInputRow) -> Option<(LifecycleIdentity, f64, f64)> {
-    let peak_day = raw_day(row, "_czsc_recent_peak_day")?;
-    let peak_high = raw(row, "_czsc_recent_peak_high")?;
-    let bear_day = raw_day(row, "_czsc_post_peak_first_bear_day")?;
-    let pricing_open = raw(row, "_czsc_post_peak_first_bear_open")?;
+fn pricing_lifecycle_input(
+    history: &StockHistoryView<'_>,
+    index: usize,
+) -> Option<(LifecycleIdentity, f64, f64)> {
+    let peak_day = raw_day(history, index, "_czsc_recent_peak_day")?;
+    let peak_high = raw(history, index, "_czsc_recent_peak_high")?;
+    let bear_day = raw_day(history, index, "_czsc_post_peak_first_bear_day")?;
+    let pricing_open = raw(history, index, "_czsc_post_peak_first_bear_open")?;
     Some((
         LifecycleIdentity {
             first_day: peak_day,
@@ -602,11 +656,14 @@ fn pricing_lifecycle_input(row: &FactorInputRow) -> Option<(LifecycleIdentity, f
     ))
 }
 
-fn zs_lifecycle_input(row: &FactorInputRow) -> Option<(LifecycleIdentity, f64, f64)> {
-    let start_day = raw_day(row, "_czsc_latest_zs_start_day")?;
-    let end_day = raw_day(row, "_czsc_latest_zs_end_day")?;
-    let zg = raw(row, "_czsc_latest_zs_zg")?;
-    let zd = raw(row, "_czsc_latest_zs_zd")?;
+fn zs_lifecycle_input(
+    history: &StockHistoryView<'_>,
+    index: usize,
+) -> Option<(LifecycleIdentity, f64, f64)> {
+    let start_day = raw_day(history, index, "_czsc_latest_zs_start_day")?;
+    let end_day = raw_day(history, index, "_czsc_latest_zs_end_day")?;
+    let zg = raw(history, index, "_czsc_latest_zs_zg")?;
+    let zd = raw(history, index, "_czsc_latest_zs_zd")?;
     Some((
         LifecycleIdentity {
             first_day: start_day,
@@ -625,33 +682,36 @@ fn ratio(current: f64, base: Option<f64>) -> Option<f64> {
 }
 
 fn previous_volume_mean(
-    history: &[FactorInputRow],
+    history: &StockHistoryView<'_>,
     current_index: usize,
     window: usize,
 ) -> Option<f64> {
     if current_index < window || window == 0 {
         return None;
     }
-    let values = &history[current_index - window..current_index];
-    values
-        .iter()
-        .all(|row| row.volume.is_finite())
-        .then(|| values.iter().map(|row| row.volume).sum::<f64>() / window as f64)
+    let mut sum = 0.0;
+    for idx in (current_index - window)..current_index {
+        let vol = history.row_volume(idx);
+        if !vol.is_finite() {
+            return None;
+        }
+        sum += vol;
+    }
+    Some(sum / window as f64)
 }
 
 fn index_age(latest: Option<usize>, event: Option<usize>) -> Option<f64> {
     Some(latest?.checked_sub(event?)? as f64)
 }
 
-fn raw(row: &FactorInputRow, key: &str) -> Option<f64> {
-    row.db_factors
-        .get(key)
-        .copied()
+fn raw(history: &StockHistoryView<'_>, index: usize, key: &str) -> Option<f64> {
+    history
+        .row_db_factor(index, key)
         .filter(|value| value.is_finite())
 }
 
-fn raw_day(row: &FactorInputRow, key: &str) -> Option<NaiveDate> {
-    let days = raw(row, key)? as i64;
+fn raw_day(history: &StockHistoryView<'_>, index: usize, key: &str) -> Option<NaiveDate> {
+    let days = raw(history, index, key)? as i64;
     NaiveDate::from_ymd_opt(EPOCH_YEAR, 1, 1)?.checked_add_signed(Duration::days(days))
 }
 
@@ -697,38 +757,47 @@ fn zs_region(
 }
 
 fn trading_day_span(
-    history: &[FactorInputRow],
+    history: &StockHistoryView<'_>,
+    official_len: usize,
     start: Option<NaiveDate>,
     end: Option<NaiveDate>,
 ) -> Option<f64> {
     let (Some(start), Some(end)) = (start, end) else {
         return None;
     };
-    let first = history.first()?.trade_date?;
-    let latest = history.last()?.trade_date?;
+    if official_len == 0 {
+        return None;
+    }
+    let first = history.row_trade_date(0)?;
+    let latest = history.row_trade_date(official_len - 1)?;
     if start < first || end > latest || start > end {
         return None;
     }
     Some(
-        history
-            .iter()
-            .filter_map(|row| row.trade_date)
+        (0..official_len)
+            .filter_map(|idx| history.row_trade_date(idx))
             .filter(|date| *date >= start && *date <= end)
             .count() as f64,
     )
 }
 
-fn trading_days_since(history: &[FactorInputRow], event: Option<NaiveDate>) -> Option<f64> {
+fn trading_days_since(
+    history: &StockHistoryView<'_>,
+    official_len: usize,
+    event: Option<NaiveDate>,
+) -> Option<f64> {
     let event = event?;
-    let first = history.first()?.trade_date?;
-    let latest = history.last()?.trade_date?;
+    if official_len == 0 {
+        return None;
+    }
+    let first = history.row_trade_date(0)?;
+    let latest = history.row_trade_date(official_len - 1)?;
     if event < first || event > latest {
         return None;
     }
     Some(
-        history
-            .iter()
-            .filter_map(|row| row.trade_date)
+        (0..official_len)
+            .filter_map(|idx| history.row_trade_date(idx))
             .filter(|date| *date > event && *date <= latest)
             .count() as f64,
     )
@@ -806,20 +875,26 @@ mod tests {
     fn structural_trade_day_counts_do_not_silently_clip_to_the_loaded_window() {
         let date = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
         let history = [pricing_row(date, 0, 10.0, 9.0, 1000.0)];
+        let view = StockHistoryView::from_input_rows(&history);
         assert_eq!(
-            trading_day_span(&history, Some(date - Duration::days(400)), Some(date)),
+            trading_day_span(
+                &view,
+                history.len(),
+                Some(date - Duration::days(400)),
+                Some(date)
+            ),
             None
         );
         assert_eq!(
-            trading_days_since(&history, Some(date - Duration::days(400))),
+            trading_days_since(&view, history.len(), Some(date - Duration::days(400))),
             None
         );
         assert_eq!(
-            trading_days_since(&history, Some(date + Duration::days(1))),
+            trading_days_since(&view, history.len(), Some(date + Duration::days(1))),
             None
         );
         assert_eq!(
-            trading_day_span(&history, Some(date), Some(date)),
+            trading_day_span(&view, history.len(), Some(date), Some(date)),
             Some(1.0)
         );
     }

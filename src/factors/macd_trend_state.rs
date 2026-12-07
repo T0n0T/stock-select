@@ -73,11 +73,25 @@ struct StateMachineResult {
 pub fn classify_daily_macd_trend(history: &[PreparedRow]) -> MacdTrendState {
     let dif = history.iter().map(|row| row.dif).collect::<Vec<_>>();
     let dea = history.iter().map(|row| row.dea).collect::<Vec<_>>();
-    classify_macd_trend_with_state_machine_from_lines(&dif, &dea)
+    classify_daily_macd_trend_from_lines(&dif, &dea)
+}
+
+pub(crate) fn classify_daily_macd_trend_from_lines(dif: &[f64], dea: &[f64]) -> MacdTrendState {
+    classify_macd_trend_with_state_machine_from_lines(dif, dea)
 }
 
 pub fn classify_weekly_macd_trend(history: &[PreparedRow]) -> MacdTrendState {
-    let closes = weekly_close(history)
+    let dated_closes = history
+        .iter()
+        .map(|row| (row.trade_date, row.close))
+        .collect::<Vec<_>>();
+    classify_weekly_macd_trend_from_dated_closes(&dated_closes)
+}
+
+pub(crate) fn classify_weekly_macd_trend_from_dated_closes(
+    dated_closes: &[(NaiveDate, f64)],
+) -> MacdTrendState {
+    let closes = weekly_close_from_dated_closes(dated_closes)
         .into_iter()
         .map(|(_date, close)| close)
         .collect::<Vec<_>>();
@@ -1531,22 +1545,31 @@ fn score_b2_method_bias(daily_stage: &ScoreStage) -> f64 {
     }
 }
 
+#[cfg(test)]
 fn weekly_close(history: &[PreparedRow]) -> Vec<(NaiveDate, f64)> {
+    let dated_closes = history
+        .iter()
+        .map(|row| (row.trade_date, row.close))
+        .collect::<Vec<_>>();
+    weekly_close_from_dated_closes(&dated_closes)
+}
+
+fn weekly_close_from_dated_closes(dated_closes: &[(NaiveDate, f64)]) -> Vec<(NaiveDate, f64)> {
     let mut out: Vec<(NaiveDate, f64)> = Vec::new();
     let mut current_week: Option<(i32, u32)> = None;
-    let pick_date = history.iter().map(|row| row.trade_date).max();
-    for row in history.iter().filter(|row| row.close.is_finite()) {
-        let week_end = week_ending_friday(row.trade_date);
+    let pick_date = dated_closes.iter().map(|(date, _)| *date).max();
+    for &(trade_date, close) in dated_closes.iter().filter(|(_, close)| close.is_finite()) {
+        let week_end = week_ending_friday(trade_date);
         if pick_date.is_some_and(|pick| week_end > pick) {
             continue;
         }
-        let iso = row.trade_date.iso_week();
+        let iso = trade_date.iso_week();
         let week = (iso.year(), iso.week());
         if current_week != Some(week) {
-            out.push((row.trade_date, row.close));
+            out.push((trade_date, close));
             current_week = Some(week);
         } else if let Some(last) = out.last_mut() {
-            *last = (row.trade_date, row.close);
+            *last = (trade_date, close);
         }
     }
     out

@@ -1,7 +1,7 @@
 # Python 与 Rust 架构改进计划
 
 日期：2026-12-06  
-状态：2026-12-06 审查基线。阶段一至阶段五已于 2026-12-07 完成验收，待推进阶段六与阶段七。
+状态：2026-12-06 审查基线。阶段一至阶段六已于 2026-12-07 完成验收，待推进阶段七。
 
 ## 目标
 
@@ -13,7 +13,7 @@
 
 当前分层总体可继续沿用：Rust 负责行情读取、候选筛选、因子计算和生产推理；Python 负责数据集构建、训练、验证和回测。DuckDB 数据访问已拆为 `client`、`sql`、`mapper`、`repository` 等模块。Rust 因子路径已有 `StockHistoryView`、`FactorProfile`、`FactorFamily`、`FactorPipeline` 和 `FactorWriter`，模型侧已有批量 `RankingModel::score_batch` 与格式分发。Python 已有共享 `FactorManifest`、`RankDatasetBuilder`、`RankModelAdapter` 和折内预处理协议。Selection 产物也已有 `ArtifactEnvelope` 与 `ArtifactStore`。
 
-建议保持这些边界，不再按旧设计稿整体重建对象架构。截至 2026-12-07，阶段一至阶段五已完成：因子计算声明与 `FactorManifest` 已形成可验证闭环，真实 Rust 产物到 Python 的跨语言 parity golden 已落地，Python 训练与数据集选列已统一收口至 `FactorManifest`，静态 `FactorFamily` / `FactorProfile` / `FactorEnricher` 注册目录与 `FactorWriter` 覆盖边界已通过契约测试固化，方法策略边界（`MethodSpec::entry_policy_default` 与 `post_rerank`）、LightGBM/`linear_json` 格式分发与旧版 metadata 兼容、以及 selection artifact 的旧版读取/schema 上限/SHA-256 溯源/原子写均已收口验证。接下来重点推进阶段六（按基准决定数据路径优化）和阶段七（标签口径独立决策与架构文档同步）。`src/main.rs` 和 `src/factors/registry.rs` 仍较大，但单凭文件行数不足以支持机械拆分；应按命令职责和可测试边界逐步整理。
+建议保持这些边界，不再按旧设计稿整体重建对象架构。截至 2026-12-07，阶段一至阶段六已完成：因子计算声明与 `FactorManifest` 已形成可验证闭环，真实 Rust 产物到 Python 的跨语言 parity golden 已落地，Python 训练与数据集选列已统一收口至 `FactorManifest`，静态 `FactorFamily` / `FactorProfile` / `FactorEnricher` 注册目录与 `FactorWriter` 覆盖边界已通过契约测试固化，方法策略边界（`MethodSpec::entry_policy_default` 与 `post_rerank`）、LightGBM/`linear_json` 格式分发与旧版 metadata 兼容、selection artifact 的旧版读取/schema 上限/SHA-256 溯源/原子写均已收口验证，阶段六亦已基于真实 `2026-12-03` 单日全市场基线完成候选作用域流式 Parquet 读取、单遍分组历史注入与 `StockHistoryView` 借用零拷贝三项局部优化并通过逐字节 parity 验证。接下来重点推进阶段七（标签口径独立决策与架构文档同步）。`src/main.rs` 和 `src/factors/registry.rs` 仍较大，但单凭文件行数不足以支持机械拆分；应按命令职责和可测试边界逐步整理。
 
 ### 因子注册边界
 
@@ -172,6 +172,18 @@ flowchart LR
 - 仅对主耗时且能保持语义的路径提出局部优化，包含格式转换成本和内存变化。
 
 **验收标准：** 报告注明数据范围、机器与测量方式；优化前后使用同一输入对比；性能收益达到预先写明的阈值且数值 parity 通过才合并。无明确收益时保留现有实现。
+
+**阶段六实现记录（2026-12-07）**
+
+- **完整单日基准工具与报告**：新增只读可复现基准示例 [bench_single_day.rs](../../../examples/bench_single_day.rs)（支持 `--mode full`、`--mode run-only` 与 `--include-db`），在 Intel i7-14700KF / 15 GiB RAM Linux 机器上针对 `2026-12-03` 真实全市场缓存（`1,337,183` 行、`5,609` 股、`261.94 MiB` 主 Parquet + `3.18 MiB` `2,057` 列上下文 Parquet）分段采集 DB 流式筛选、prepared 缓存读写、历史注入、市场状态聚合、`StockHistoryView` 借用/Owned、逐 Family 因子计算、模型推理、产物写入耗时与峰值 RSS，完整基准与对比报告见 [单日数据路径性能基准报告](../../benchmarks/2026-12-07-single-day-data-path-benchmark.md)。
+- **达标局部优化与同输入实测收益（5 次中位数，零新增依赖）**：
+  1. **候选作用域流式 Parquet 读取器**：在 [market_state.rs](../../../src/factors/market_state.rs) 新增 `MarketStateByDateAccumulator::observe_values`，在 [cache.rs](../../../src/cache.rs) 新增 `PreparedSelectionCache` 与 `load_prepared_selection_cache_for_mode`（Pass 1 用 `ProjectionMask` 投影 ≤10 列流式完成全市场状态聚合与完整元数据/行数/窗口校验，Pass 2 按命中 Row Group 仅解码候选股，`.context.parquet` 全行校验并仅向候选股合并上下文列），接入 [run.rs](../../../src/engine/run.rs) 与 [main.rs](../../../src/main.rs)（`resolve_prepared_market_environment`），保持 `load_prepared_dataset_for_mode` 与无缓存 DB 回退路径不变；
+  2. **单遍分组历史注入**：在 [cache.rs](../../../src/cache.rs) 新增 `history_payloads_by_code` 替代 `inject_prepared_history_if_available` 中的逐票 $O(C \times N)$ 线性扫描（`pbm` 从 `834.36 ms` 降至全量 `107.02 ms` / 候选作用域 `53.54 ms`）；
+  3. **`StockHistoryView` 借用零拷贝与 `ma25_semantic` 去重**：在 [history.rs](../../../src/factors/history.rs)、[macd_trend_state.rs](../../../src/factors/macd_trend_state.rs)、[macd.rs](../../../src/factors/macd.rs)、[czsc.rs](../../../src/factors/czsc.rs)、[semantic.rs](../../../src/factors/semantic.rs) 与 [family.rs](../../../src/factors/family.rs) 移除借用路径上的 `as_input_rows()` 物化与 `ma25_semantic` 双次 `prepared_rows`/MACD 分类，`pbm` 借用路径从 `120.85 ms` 降至 `27.53 ms`（4.39×，Owned 从 `62.61 ms` 降至 `27.91 ms`，`ma25_semantic` 从 `37.10 ms` 降至 `1.22 ms`）。
+  - **独立进程端到端 `run_selection` 收益**：`pbm`（29 候选）中位耗时 `10,104.6 ms -> 1,135.1 ms`（8.90×，-88.8%）、峰值内存 `5,937.6 MiB -> 335.6 MiB`（-94.3%）；`scm`（4 候选，本地缓存 CYQ）`9,290.0 ms -> 724.7 ms`（12.82×，-92.2%）、峰值内存 `6,111.5 MiB -> 280.8 MiB`（-95.4%）。
+  - **100% 逐字节 Parity**：`pbm` 与 `scm` 的 `candidates.json`、`factors.json`、`ranked.json`、`feature_vectors.json`、`display.json` 优化前后 SHA-256 逐字节完全一致。
+- **未达标项明确保持现状**：模型推理（`< 1.3 ms`）、产物写入（`< 35 ms`）、`db_extras`/`FactorWriter` 合并（`8–9.5 ms`）、Polars/二进制重写与 DB 流式重算（`70.64 s`，每日一次）均不改动。
+- TDD 验证记录：按 2 步先红后绿执行——（1）先在 [prepared_cache.rs](../../../tests/prepared_cache.rs) 新增多股 `load_prepared_selection_cache_for_mode` 完整一致性、空候选与异常元数据/上下文拒绝及 `history_payloads_by_code` 回归复现编译红灯，实现流式读取与单遍注入并接入 `run.rs`/`main.rs` 转绿；（2）先在 [pipeline.rs](../../../src/factors/pipeline.rs) 新增 `borrowed_pipeline_avoids_input_row_materialization_and_matches_owned_for_all_methods` 复现借用路径触发 `as_input_rows()` 物化红灯，完成零拷贝 `StockHistoryView` 适配与 `semantic` 去重后全绿。
 
 ### 阶段七：标签口径独立决策与架构文档同步
 

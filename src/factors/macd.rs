@@ -1,5 +1,6 @@
-use chrono::Datelike;
+use chrono::{Datelike, NaiveDate};
 
+use crate::factors::history::StockHistoryView;
 use crate::factors::series::{FactorList, ema, pct_of, push_number};
 use crate::factors::types::{FactorInputRow, FactorValue};
 
@@ -102,6 +103,14 @@ pub fn push_macd_numeric_factors(
 }
 
 pub fn push_b2_period_macd_factors(factors: &mut FactorList, history: &[FactorInputRow]) {
+    let view = StockHistoryView::from_input_rows(history);
+    push_b2_period_macd_factors_from_view(factors, &view);
+}
+
+pub(crate) fn push_b2_period_macd_factors_from_view(
+    factors: &mut FactorList,
+    history: &StockHistoryView<'_>,
+) {
     let weekly = period_macd_snapshot(history, PeriodKind::Weekly);
     push_number(
         factors,
@@ -140,7 +149,7 @@ enum PeriodKind {
 }
 
 fn period_macd_snapshot(
-    history: &[FactorInputRow],
+    history: &StockHistoryView<'_>,
     kind: PeriodKind,
 ) -> Option<PeriodMacdSnapshot> {
     let closes = period_asof_closes(history, kind);
@@ -167,24 +176,25 @@ fn period_macd_snapshot(
     })
 }
 
-fn period_asof_closes(history: &[FactorInputRow], kind: PeriodKind) -> Vec<f64> {
+fn period_asof_closes(history: &StockHistoryView<'_>, kind: PeriodKind) -> Vec<f64> {
+    let len = history.len();
     let mut closes = Vec::new();
     let mut current_key: Option<i64> = None;
-    for (idx, row) in history.iter().enumerate() {
-        let key = period_key(row, idx, kind);
+    for idx in 0..len {
+        let key = period_key(history.row_trade_date(idx), idx, kind);
         if current_key.is_some_and(|current| current != key) {
-            closes.push(history[idx - 1].close);
+            closes.push(history.row_close(idx - 1));
         }
         current_key = Some(key);
     }
-    if let Some(latest) = history.last() {
-        closes.push(latest.close);
+    if len > 0 {
+        closes.push(history.row_close(len - 1));
     }
     closes
 }
 
-fn period_key(row: &FactorInputRow, idx: usize, kind: PeriodKind) -> i64 {
-    if let Some(date) = row.trade_date {
+fn period_key(trade_date: Option<NaiveDate>, idx: usize, kind: PeriodKind) -> i64 {
+    if let Some(date) = trade_date {
         return match kind {
             PeriodKind::Weekly => {
                 let week = date.iso_week();

@@ -13,7 +13,9 @@ use crate::factors::history::StockHistoryView;
 use crate::factors::ma::{push_ma_support_factors, push_ma25_position_factors};
 use crate::factors::macd::push_macd_numeric_factors;
 use crate::factors::price_position::{push_price_position_factors, push_range_compression};
-use crate::factors::semantic::{push_b2_semantic_factors, push_ma25_semantic_factors};
+use crate::factors::semantic::{
+    push_b2_semantic_factors_from_view, push_ma25_semantic_factors_from_view,
+};
 use crate::factors::series::{FactorList, mean_tail, push_number, round4};
 use crate::factors::stk_factor_pro::push_stk_factor_pro_factors;
 use crate::factors::types::FactorValue;
@@ -618,7 +620,7 @@ impl FactorFamily for CzscFamily {
     ) {
         if !history.is_empty() {
             let mut factors = FactorList::new();
-            czsc::push_czsc_factors(&mut factors, history.as_input_rows());
+            czsc::push_czsc_factors_from_view(&mut factors, history);
             out.extend_unique(factors);
         }
         record_czsc_snapshot_diagnostic(out, history.latest_db_factors());
@@ -726,9 +728,9 @@ impl FactorFamily for B2SemanticFamily {
             return;
         }
         let mut factors = FactorList::new();
-        push_b2_semantic_factors(
+        push_b2_semantic_factors_from_view(
             &mut factors,
-            history.as_input_rows(),
+            history,
             ctx.environment_state,
             history.ma60().last().copied().flatten(),
         );
@@ -796,7 +798,7 @@ impl FactorFamily for Ma25SemanticFamily {
             return;
         }
         let mut factors = FactorList::new();
-        push_ma25_semantic_factors(&mut factors, history.as_input_rows());
+        push_ma25_semantic_factors_from_view(&mut factors, history);
         out.extend_overwrite(factors);
     }
 }

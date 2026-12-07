@@ -36,25 +36,46 @@ struct MarketStateAccumulator {
 
 impl MarketStateAccumulator {
     fn observe(&mut self, row: &PreparedRow) {
-        if let Some(pct_change) = row.chg_d.filter(|value| value.is_finite()) {
+        self.observe_values(
+            row.open,
+            row.close,
+            row.volume,
+            row.chg_d,
+            row.db_factors.get(RAW_MARKET_AMOUNT_FACTOR).copied(),
+            row.db_factors.get("net_mf_amount_to_amount_pct").copied(),
+            row.db_factors.get("dist_to_up_limit_pct").copied(),
+            row.db_factors.get("dist_to_down_limit_pct").copied(),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn observe_values(
+        &mut self,
+        open: f64,
+        close: f64,
+        volume: f64,
+        chg_d: Option<f64>,
+        raw_market_amount: Option<f64>,
+        net_mf_amount_to_amount_pct: Option<f64>,
+        dist_to_up_limit_pct: Option<f64>,
+        dist_to_down_limit_pct: Option<f64>,
+    ) {
+        if let Some(pct_change) = chg_d.filter(|value| value.is_finite()) {
             self.pct_changes.push(pct_change);
         }
-        if let Some(amount) = market_amount(row).filter(|value| value.is_finite()) {
-            self.amount_total += amount;
-        }
-        if let Some(net_mf) = row
-            .db_factors
-            .get("net_mf_amount_to_amount_pct")
-            .copied()
+        if let Some(amount) = market_amount_from_values(open, close, volume, raw_market_amount)
             .filter(|value| value.is_finite())
         {
+            self.amount_total += amount;
+        }
+        if let Some(net_mf) = net_mf_amount_to_amount_pct.filter(|value| value.is_finite()) {
             self.net_mf_total += net_mf;
             self.net_mf_count += 1;
         }
-        if near_limit_factor(row, "dist_to_up_limit_pct") {
+        if is_near_limit_value(dist_to_up_limit_pct) {
             self.approx_limit_up_count += 1;
         }
-        if near_limit_factor(row, "dist_to_down_limit_pct") {
+        if is_near_limit_value(dist_to_down_limit_pct) {
             self.approx_limit_down_count += 1;
         }
     }
@@ -79,6 +100,36 @@ impl MarketStateByDateAccumulator {
             .entry(row.trade_date)
             .or_default()
             .observe(row);
+    }
+
+    /// 直接按列标量值聚合单行市场状态，供列式 Parquet 流式扫描路径复用，
+    /// 避免为非候选股票构造 `PreparedRow` 与 `BTreeMap<String, f64>`。
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_values(
+        &mut self,
+        trade_date: NaiveDate,
+        open: f64,
+        close: f64,
+        volume: f64,
+        chg_d: Option<f64>,
+        raw_market_amount: Option<f64>,
+        net_mf_amount_to_amount_pct: Option<f64>,
+        dist_to_up_limit_pct: Option<f64>,
+        dist_to_down_limit_pct: Option<f64>,
+    ) {
+        self.accumulators
+            .entry(trade_date)
+            .or_default()
+            .observe_values(
+                open,
+                close,
+                volume,
+                chg_d,
+                raw_market_amount,
+                net_mf_amount_to_amount_pct,
+                dist_to_up_limit_pct,
+                dist_to_down_limit_pct,
+            );
     }
 
     pub fn finish(&self) -> BTreeMap<NaiveDate, FactorList> {
@@ -200,13 +251,16 @@ fn market_amount_ma5_ratio_by_date(
     ratios
 }
 
-fn market_amount(row: &PreparedRow) -> Option<f64> {
-    row.db_factors
-        .get(RAW_MARKET_AMOUNT_FACTOR)
-        .copied()
+fn market_amount_from_values(
+    open: f64,
+    close: f64,
+    volume: f64,
+    raw_market_amount: Option<f64>,
+) -> Option<f64> {
+    raw_market_amount
         .filter(|value| value.is_finite())
         .or_else(|| {
-            let amount = ((row.open + row.close) / 2.0) * row.volume;
+            let amount = ((open + close) / 2.0) * volume;
             amount.is_finite().then_some(amount)
         })
 }
@@ -232,10 +286,8 @@ fn mean_totals(total: f64, count: usize) -> Option<f64> {
     (count > 0).then_some(total / count as f64)
 }
 
-fn near_limit_factor(row: &PreparedRow, key: &str) -> bool {
-    row.db_factors
-        .get(key)
-        .is_some_and(|value| value.is_finite() && *value <= 0.2)
+fn is_near_limit_value(value: Option<f64>) -> bool {
+    value.is_some_and(|value| value.is_finite() && value <= 0.2)
 }
 
 #[cfg(test)]

@@ -488,4 +488,95 @@ mod tests {
 
         assert_eq!(pipeline_row, legacy_row);
     }
+
+    #[test]
+    fn borrowed_pipeline_avoids_input_row_materialization_and_matches_owned_for_all_methods() {
+        let base_date = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+        let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+        let peak_day = (base_date + chrono::Duration::days(10) - epoch).num_days() as f64;
+        let bear_day = (base_date + chrono::Duration::days(12) - epoch).num_days() as f64;
+        let zs_start = (base_date + chrono::Duration::days(5) - epoch).num_days() as f64;
+        let zs_end = (base_date + chrono::Duration::days(20) - epoch).num_days() as f64;
+
+        let prepared = (0..80)
+            .map(|offset| {
+                let mut db_factors = BTreeMap::new();
+                db_factors.insert("history_non_czsc_leak".to_string(), 99.0);
+                db_factors.insert("_raw_market_amount".to_string(), 500_000.0 + offset as f64);
+                if offset >= 15 {
+                    db_factors.insert("_czsc_recent_peak_day".to_string(), peak_day);
+                    db_factors.insert("_czsc_recent_peak_high".to_string(), 11.2);
+                    db_factors.insert("_czsc_post_peak_first_bear_day".to_string(), bear_day);
+                    db_factors.insert("_czsc_post_peak_first_bear_open".to_string(), 11.0);
+                    db_factors.insert("_czsc_latest_zs_start_day".to_string(), zs_start);
+                    db_factors.insert("_czsc_latest_zs_end_day".to_string(), zs_end);
+                    db_factors.insert("_czsc_latest_zs_zg".to_string(), 11.5);
+                    db_factors.insert("_czsc_latest_zs_zd".to_string(), 10.5);
+                    db_factors.insert("_czsc_latest_zs_zz".to_string(), 11.0);
+                }
+                if offset == 79 {
+                    db_factors.insert("close_to_ma25_pct".to_string(), 3.0);
+                    db_factors.insert("_czsc_snapshot_available".to_string(), 1.0);
+                    db_factors.insert("_czsc_status_code".to_string(), 4.0);
+                    db_factors.insert("_czsc_last_bi_high".to_string(), 18.0);
+                    db_factors.insert("_czsc_last_bi_low".to_string(), 10.0);
+                    db_factors.insert("_czsc_last_bi_mid".to_string(), 14.0);
+                    db_factors.insert("_czsc_last_bi_direction_code".to_string(), 1.0);
+                }
+                let mut row = prepared_row(offset, db_factors);
+                row.dif = 0.05 * (offset as f64 - 20.0);
+                row.dea = 0.03 * (offset as f64 - 20.0);
+                row.macd_hist = (row.dif - row.dea) * 2.0;
+                if offset >= 30 {
+                    row.ma25 = Some(row.close - 0.3);
+                    row.zxdkx = Some(row.close - 0.5);
+                    row.zxdq = Some(row.close - 0.2);
+                }
+                row
+            })
+            .collect::<Vec<_>>();
+        let refs = prepared.iter().collect::<Vec<_>>();
+        let last_date = prepared.last().unwrap().trade_date;
+        let later_pick_date = last_date + chrono::Duration::days(3);
+
+        for pick_date in [last_date, later_pick_date] {
+            for method in [Method::B2, Method::Scm, Method::Pbm] {
+                let borrowed = StockHistoryView::from_prepared_for_pick_date(&refs, pick_date);
+                let pipeline = FactorPipeline::for_method(method);
+                let borrowed_row = pipeline.compute_row(
+                    "000001.SZ",
+                    17.9,
+                    1_000_000.0,
+                    Some(method.as_str()),
+                    Some("neutral"),
+                    &borrowed,
+                    None,
+                    "prepared_cache",
+                );
+                assert!(
+                    !borrowed.has_materialized_input_rows(),
+                    "Borrowed StockHistoryView must not materialize Vec<FactorInputRow> for {method:?} pick_date={pick_date}"
+                );
+
+                let owned_rows = StockHistoryView::from_prepared_for_pick_date(&refs, pick_date)
+                    .as_input_rows()
+                    .to_vec();
+                let owned = StockHistoryView::from_input_rows(&owned_rows);
+                let owned_row = pipeline.compute_row(
+                    "000001.SZ",
+                    17.9,
+                    1_000_000.0,
+                    Some(method.as_str()),
+                    Some("neutral"),
+                    &owned,
+                    None,
+                    "prepared_cache",
+                );
+                assert_eq!(
+                    borrowed_row, owned_row,
+                    "Borrowed and Owned must match identically for {method:?} pick_date={pick_date}"
+                );
+            }
+        }
+    }
 }

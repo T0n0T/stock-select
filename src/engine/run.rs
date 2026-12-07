@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -6,7 +6,8 @@ use chrono::NaiveDate;
 use serde_json::{Value, json};
 
 use crate::cache::{
-    history_payload_for_code, load_prepared_dataset_for_mode, prepared_cache_start_date,
+    PreparedSelectionCache, history_payloads_by_code, load_prepared_selection_cache_for_mode,
+    prepared_cache_start_date,
 };
 use crate::db::fetch_instrument_info;
 use crate::engine::artifacts::{
@@ -27,11 +28,13 @@ use crate::engine::types::{
     DisplayRow, FactorRow, FactorValue, RankedCandidate, SelectionCandidate,
 };
 use crate::environment::ResolvedEnvironment;
+use crate::factors::market_state::MarketStateByDateAccumulator;
 use crate::factors::registry::{
-    build_candidate_factor_rows_from_refs, write_factor_artifact_with_db_data_gaps,
+    build_candidate_factor_rows_with_market_state, write_factor_artifact_with_db_data_gaps,
 };
+use crate::factors::series::FactorList;
 use crate::methods::{EnrichContext, enrichers_for_required_features, method_spec};
-use crate::model::{Candidate, Method, PreparedDataset, PreparedRow};
+use crate::model::{Candidate, DbDataGap, Method, PreparedDataset, PreparedRow};
 use crate::review::fill_missing_display_instrument_info;
 use crate::screening::load_db_native_prepared_window;
 
@@ -92,18 +95,23 @@ pub fn run_selection(request: SelectionRunRequest) -> anyhow::Result<SelectionRu
         candidates.len(),
         display_candidate_source(&request.runtime_root, &request.candidates_path)
     );
-    let prepared_dataset = load_prepared_dataset_for_selection(
+    let candidate_codes = candidates
+        .iter()
+        .map(|candidate| candidate.code.clone())
+        .collect::<BTreeSet<_>>();
+    let prepared_context = load_prepared_context_for_selection(
         &request.runtime_root,
         &request.duckdb_path,
         request.method,
         request.pick_date,
         request.intraday,
+        &candidate_codes,
     )?;
-    inject_prepared_history_if_available(&mut candidates, prepared_dataset.as_ref());
+    inject_prepared_history_if_available(&mut candidates, prepared_context.as_ref());
     eprintln!("[selection] prepared history injection checked");
     let factor_started = Instant::now();
-    let mut factors = match factor_rows_from_prepared_dataset(
-        prepared_dataset.as_ref(),
+    let mut factors = match factor_rows_from_prepared_context(
+        prepared_context.as_ref(),
         request.method,
         request.pick_date,
         request
@@ -147,9 +155,9 @@ pub fn run_selection(request: SelectionRunRequest) -> anyhow::Result<SelectionRu
         }
     }
     let empty_db_data_gaps = BTreeMap::new();
-    let db_data_gaps = prepared_dataset
+    let db_data_gaps = prepared_context
         .as_ref()
-        .map(|dataset| &dataset.db_data_gaps)
+        .map(|context| &context.db_data_gaps)
         .unwrap_or(&empty_db_data_gaps);
     write_factor_artifact_with_db_data_gaps(
         &request.runtime_root,
@@ -375,23 +383,57 @@ fn display_candidate_source(runtime_root: &Path, candidates_path: &Path) -> Stri
         .to_string()
 }
 
-fn load_prepared_dataset_for_selection(
+struct SelectionPreparedContext {
+    candidate_rows: Vec<PreparedRow>,
+    market_state_by_date: BTreeMap<NaiveDate, FactorList>,
+    db_data_gaps: BTreeMap<String, DbDataGap>,
+}
+
+impl SelectionPreparedContext {
+    fn from_selection_cache(cache: PreparedSelectionCache) -> Self {
+        Self {
+            candidate_rows: cache.candidate_rows,
+            market_state_by_date: cache.market_state_by_date,
+            db_data_gaps: cache.db_data_gaps,
+        }
+    }
+
+    fn from_full_dataset(dataset: PreparedDataset, candidate_codes: &BTreeSet<String>) -> Self {
+        let mut market_state_accumulator = MarketStateByDateAccumulator::new();
+        let mut candidate_rows = Vec::new();
+        for row in dataset.rows {
+            market_state_accumulator.observe_row(&row);
+            if candidate_codes.contains(row.ts_code.as_str()) {
+                candidate_rows.push(row);
+            }
+        }
+        Self {
+            candidate_rows,
+            market_state_by_date: market_state_accumulator.finish(),
+            db_data_gaps: dataset.db_data_gaps,
+        }
+    }
+}
+
+fn load_prepared_context_for_selection(
     runtime_root: &Path,
     duckdb_path: &str,
     method: Method,
     pick_date: NaiveDate,
     intraday: bool,
-) -> anyhow::Result<Option<PreparedDataset>> {
+    candidate_codes: &BTreeSet<String>,
+) -> anyhow::Result<Option<SelectionPreparedContext>> {
     let start_date = prepared_cache_start_date(pick_date);
-    if let Some(dataset) = load_prepared_dataset_for_mode(
+    if let Some(cache) = load_prepared_selection_cache_for_mode(
         runtime_root,
         method,
         pick_date,
         start_date,
         pick_date,
         intraday,
+        candidate_codes,
     )? {
-        return Ok(Some(dataset));
+        return Ok(Some(SelectionPreparedContext::from_selection_cache(cache)));
     }
     // Without a cache, selection needs the same history factors; rebuild the EOD window in memory
     // instead of silently degrading to payload-only factors. Intraday has no in-memory rebuild path.
@@ -399,32 +441,41 @@ fn load_prepared_dataset_for_selection(
         return Ok(None);
     }
     eprintln!("[selection] prepared cache missing; rebuilding EOD window in memory");
-    load_db_native_prepared_window(duckdb_path, pick_date)
+    Ok(load_db_native_prepared_window(duckdb_path, pick_date)?
+        .map(|dataset| SelectionPreparedContext::from_full_dataset(dataset, candidate_codes)))
 }
 
 fn inject_prepared_history_if_available(
     candidates: &mut [SelectionCandidate],
-    prepared_dataset: Option<&PreparedDataset>,
+    prepared_context: Option<&SelectionPreparedContext>,
 ) {
-    if candidates.iter().all(candidate_has_complete_history) {
+    let needed_codes = candidates
+        .iter()
+        .filter(|candidate| !candidate_has_complete_history(candidate))
+        .map(|candidate| candidate.code.clone())
+        .collect::<BTreeSet<_>>();
+    if needed_codes.is_empty() {
         return;
     }
-    let Some(dataset) = prepared_dataset else {
+    let Some(context) = prepared_context else {
         return;
     };
 
+    let histories_by_code = history_payloads_by_code(&context.candidate_rows, &needed_codes);
     for candidate in candidates {
         if candidate_has_complete_history(candidate) {
             continue;
         }
-        let history = history_payload_for_code(&dataset.rows, &candidate.code);
+        let Some(history) = histories_by_code.get(&candidate.code) else {
+            continue;
+        };
         if history.is_empty() {
             continue;
         }
         let Some(object) = candidate.raw_payload.as_object_mut() else {
             continue;
         };
-        object.insert("history".to_string(), Value::Array(history));
+        object.insert("history".to_string(), Value::Array(history.clone()));
         object.insert(
             "history_source".to_string(),
             Value::String("prepared_cache".to_string()),
@@ -432,18 +483,18 @@ fn inject_prepared_history_if_available(
     }
 }
 
-fn factor_rows_from_prepared_dataset(
-    prepared_dataset: Option<&PreparedDataset>,
+fn factor_rows_from_prepared_context(
+    prepared_context: Option<&SelectionPreparedContext>,
     method: Method,
     pick_date: NaiveDate,
     environment_state: Option<&str>,
     candidates: &[SelectionCandidate],
 ) -> anyhow::Result<Option<Vec<FactorRow>>> {
-    let Some(dataset) = prepared_dataset else {
+    let Some(context) = prepared_context else {
         return Ok(None);
     };
-    let latest_by_code = dataset
-        .rows
+    let latest_by_code = context
+        .candidate_rows
         .iter()
         .filter(|row| row.trade_date == pick_date)
         .map(|row| (row.ts_code.as_str(), row))
@@ -455,12 +506,13 @@ fn factor_rows_from_prepared_dataset(
     else {
         return Ok(None);
     };
-    let prepared_refs = dataset.rows.iter().collect::<Vec<&PreparedRow>>();
-    Ok(Some(build_candidate_factor_rows_from_refs(
+    let prepared_refs = context.candidate_rows.iter().collect::<Vec<&PreparedRow>>();
+    Ok(Some(build_candidate_factor_rows_with_market_state(
         &model_candidates,
         &prepared_refs,
         method,
         environment_state,
+        &context.market_state_by_date,
     )))
 }
 
