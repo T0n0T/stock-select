@@ -21,7 +21,7 @@ use stock_select::engine::artifacts::{
     ArtifactStore, SELECTION_ARTIFACT_SCHEMA_VERSION, SelectionRunPaths, artifact_key_for_run,
 };
 use stock_select::engine::inference::ModelRegistry;
-use stock_select::engine::run::{SelectionRunRequest, run_selection};
+use stock_select::engine::run::{SelectionRunRequest, SelectionRunResult, run_selection};
 use stock_select::engine::types::DisplayRow;
 use stock_select::environment::{
     ResolvedEnvironment, ensure_market_environment, normalize_environment_state,
@@ -113,7 +113,7 @@ struct ScreenArgs {
 #[derive(Debug, Args)]
 struct ShowArgs {
     #[command(flatten)]
-    method: MethodArgs,
+    run: RunArgs,
 
     #[arg(long)]
     limit: Option<usize>,
@@ -121,15 +121,6 @@ struct ShowArgs {
     /// 输出格式：auto在终端显示对齐表格，管道输出TSV
     #[arg(long, value_enum, default_value = "auto")]
     format: DisplayOutputFormat,
-
-    #[arg(long)]
-    runtime_root: Option<PathBuf>,
-
-    #[arg(long)]
-    duckdb_path: Option<String>,
-
-    #[arg(long)]
-    pick_date: Option<NaiveDate>,
 }
 
 #[derive(Debug, Args)]
@@ -332,122 +323,149 @@ fn run_screen_command(args: ScreenArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn run_selection_command(args: RunArgs) -> anyhow::Result<()> {
-    let runtime_root = resolve_runtime_root(args.runtime_root.as_deref());
-    let duckdb_path =
-        resolve_config_value(args.duckdb_path.as_deref(), "DUCKDB_PATH").unwrap_or_default();
-    let _tushare_token = resolve_config_value(args.tushare_token.as_deref(), "TUSHARE_TOKEN");
-    let pick_date = resolve_pick_date(args.pick_date, args.method.intraday, "run")?;
-    eprintln!(
-        "[run] start method={} pick_date={} intraday={} runtime_root={}",
-        args.method.method,
-        pick_date,
-        args.method.intraday,
-        runtime_root.display()
-    );
-    let candidates_path = match args.candidates_path {
-        Some(path) => {
-            eprintln!("[run] candidates explicit path={}", path.display());
-            path
-        }
-        None => {
-            eprintln!("[run] candidates auto-screen start");
-            let request = ScreenRequest {
-                method: args.method.method,
-                pick_date,
-                runtime_root: runtime_root.clone(),
-                duckdb_path: duckdb_path.clone(),
-                recompute: args.recompute,
-                write_prepared_cache: true,
-                pool_source: if args.pool_file.is_some() {
-                    PoolSource::Custom
-                } else {
-                    args.pool_source
-                },
-                pool_file: args.pool_file,
-                export_factors: false,
-                environment_state: None,
-            };
-            let path = if args.method.intraday {
-                let token = resolve_config_value(args.tushare_token.as_deref(), "TUSHARE_TOKEN")
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("A Tushare token is required for intraday mode.")
-                    })?;
-                let provider = TushareRestProvider::new(token)?;
-                run_db_native_intraday_screen(request, &provider)?
-            } else if should_use_streaming_screen(&request) {
-                run_db_native_screen_with_stream_loader(
-                    request,
-                    fetch_db_native_daily_rows_stream_if_configured,
-                )?
-            } else {
-                run_db_native_screen_with_dataset_loader(
-                    request,
-                    fetch_db_native_daily_dataset_if_configured,
-                )?
-            };
-            let display_path = path.strip_prefix(&runtime_root).unwrap_or(&path);
-            eprintln!(
-                "[run] candidates auto-screen complete path={}",
-                display_path.display()
-            );
-            path
-        }
-    };
-    eprintln!("[run] selection start");
-    let environment = resolve_command_environment(
-        &runtime_root,
-        pick_date,
-        args.method.intraday,
-        duckdb_path.as_str(),
-        args.environment_state.clone(),
-        args.environment_reason.clone(),
-    )?;
-    let record_config = if args.method.intraday {
-        None
-    } else {
-        RunRecordConfig::for_run(
+struct SelectionRunOutcome {
+    runtime_root: PathBuf,
+    result: SelectionRunResult,
+}
+
+struct SelectionRunCommand {
+    args: RunArgs,
+    command_name: &'static str,
+}
+
+impl SelectionRunCommand {
+    fn new(args: RunArgs, command_name: &'static str) -> Self {
+        Self { args, command_name }
+    }
+
+    fn execute(self) -> anyhow::Result<SelectionRunOutcome> {
+        let args = self.args;
+        let runtime_root = resolve_runtime_root(args.runtime_root.as_deref());
+        let duckdb_path =
+            resolve_config_value(args.duckdb_path.as_deref(), "DUCKDB_PATH").unwrap_or_default();
+        let _tushare_token = resolve_config_value(args.tushare_token.as_deref(), "TUSHARE_TOKEN");
+        let pick_date = resolve_pick_date(args.pick_date, args.method.intraday, self.command_name)?;
+        eprintln!(
+            "[run] start method={} pick_date={} intraday={} runtime_root={}",
             args.method.method,
-            args.record,
-            args.record_window_trading_days,
-        )?
-    };
-    let result = run_selection(SelectionRunRequest {
-        method: args.method.method,
-        pick_date,
-        runtime_root: runtime_root.clone(),
-        duckdb_path: duckdb_path.clone(),
-        intraday: args.method.intraday,
-        candidates_path,
-        model_path: args.model_path.clone(),
-        model_feature_metadata_path: args.model_feature_metadata_path.clone(),
-        environment: Some(environment.clone()),
-        record: record_config.is_some(),
-        record_window_trading_days: record_config
-            .as_ref()
-            .map(|config| config.window_trading_days),
-        record_limit: record_config.as_ref().map(|config| config.record_limit),
-    })?;
-    let artifact_key = artifact_key_for_run(pick_date, args.method.intraday);
-    let paths = SelectionRunPaths::new(&runtime_root, args.method.method, &artifact_key);
-    maybe_update_run_record(
-        &runtime_root,
-        &paths,
-        args.method.method,
-        pick_date,
-        args.method.intraday,
-        record_config.as_ref(),
-        &duckdb_path,
-    )?;
-    let display_run_dir = result
+            pick_date,
+            args.method.intraday,
+            runtime_root.display()
+        );
+        let candidates_path = match args.candidates_path {
+            Some(path) => {
+                eprintln!("[run] candidates explicit path={}", path.display());
+                path
+            }
+            None => {
+                eprintln!("[run] candidates auto-screen start");
+                let request = ScreenRequest {
+                    method: args.method.method,
+                    pick_date,
+                    runtime_root: runtime_root.clone(),
+                    duckdb_path: duckdb_path.clone(),
+                    recompute: args.recompute,
+                    write_prepared_cache: true,
+                    pool_source: if args.pool_file.is_some() {
+                        PoolSource::Custom
+                    } else {
+                        args.pool_source
+                    },
+                    pool_file: args.pool_file,
+                    export_factors: false,
+                    environment_state: None,
+                };
+                let path = if args.method.intraday {
+                    let token =
+                        resolve_config_value(args.tushare_token.as_deref(), "TUSHARE_TOKEN")
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("A Tushare token is required for intraday mode.")
+                            })?;
+                    let provider = TushareRestProvider::new(token)?;
+                    run_db_native_intraday_screen(request, &provider)?
+                } else if should_use_streaming_screen(&request) {
+                    run_db_native_screen_with_stream_loader(
+                        request,
+                        fetch_db_native_daily_rows_stream_if_configured,
+                    )?
+                } else {
+                    run_db_native_screen_with_dataset_loader(
+                        request,
+                        fetch_db_native_daily_dataset_if_configured,
+                    )?
+                };
+                let display_path = path.strip_prefix(&runtime_root).unwrap_or(&path);
+                eprintln!(
+                    "[run] candidates auto-screen complete path={}",
+                    display_path.display()
+                );
+                path
+            }
+        };
+        eprintln!("[run] selection start");
+        let environment = resolve_command_environment(
+            &runtime_root,
+            pick_date,
+            args.method.intraday,
+            duckdb_path.as_str(),
+            args.environment_state.clone(),
+            args.environment_reason.clone(),
+        )?;
+        let record_config = if args.method.intraday {
+            None
+        } else {
+            RunRecordConfig::for_run(
+                args.method.method,
+                args.record,
+                args.record_window_trading_days,
+            )?
+        };
+        let result = run_selection(SelectionRunRequest {
+            method: args.method.method,
+            pick_date,
+            runtime_root: runtime_root.clone(),
+            duckdb_path: duckdb_path.clone(),
+            intraday: args.method.intraday,
+            candidates_path,
+            model_path: args.model_path.clone(),
+            model_feature_metadata_path: args.model_feature_metadata_path.clone(),
+            environment: Some(environment),
+            record: record_config.is_some(),
+            record_window_trading_days: record_config
+                .as_ref()
+                .map(|config| config.window_trading_days),
+            record_limit: record_config.as_ref().map(|config| config.record_limit),
+        })?;
+        let artifact_key = artifact_key_for_run(pick_date, args.method.intraday);
+        let paths = SelectionRunPaths::new(&runtime_root, args.method.method, &artifact_key);
+        maybe_update_run_record(
+            &runtime_root,
+            &paths,
+            args.method.method,
+            pick_date,
+            args.method.intraday,
+            record_config.as_ref(),
+            &duckdb_path,
+        )?;
+        Ok(SelectionRunOutcome {
+            runtime_root,
+            result,
+        })
+    }
+}
+
+fn run_selection_command(args: RunArgs) -> anyhow::Result<()> {
+    let outcome = SelectionRunCommand::new(args, "run").execute()?;
+    let display_run_dir = outcome
+        .result
         .run_dir
-        .strip_prefix(&runtime_root)
-        .unwrap_or(&result.run_dir);
+        .strip_prefix(&outcome.runtime_root)
+        .unwrap_or(&outcome.result.run_dir);
     println!(
         "selection run complete: {} rows={} artifact_key={}",
         display_run_dir.display(),
-        result.rows,
-        result.artifact_key
+        outcome.result.rows,
+        outcome.result.artifact_key
     );
     Ok(())
 }
@@ -637,21 +655,24 @@ fn run_show_with_name_loader<F>(args: ShowArgs, name_loader: F) -> anyhow::Resul
 where
     F: FnOnce(&str, &[String]) -> anyhow::Result<BTreeMap<String, InstrumentInfo>>,
 {
-    let method = args.method.method;
-    let intraday = args.method.intraday;
-    let runtime_root = resolve_runtime_root(args.runtime_root.as_deref());
-    let duckdb_path = resolve_config_value(args.duckdb_path.as_deref(), "DUCKDB_PATH");
+    if args.limit == Some(0) {
+        anyhow::bail!("show limit must be greater than 0");
+    }
+    let method = args.run.method.method;
+    let intraday = args.run.method.intraday;
+    let runtime_root = resolve_runtime_root(args.run.runtime_root.as_deref());
+    let duckdb_path = resolve_config_value(args.run.duckdb_path.as_deref(), "DUCKDB_PATH");
 
-    let pick_date = resolve_pick_date(args.pick_date, intraday, "show")?;
+    let pick_date = resolve_pick_date(args.run.pick_date, intraday, "show")?;
     let artifact_key = artifact_key_for_run(pick_date, intraday);
     let paths = SelectionRunPaths::new(&runtime_root, method, &artifact_key);
     let display_path = paths.display_path();
-    if !display_path.exists() {
-        let intraday_flag = if intraday { " --intraday" } else { "" };
-        anyhow::bail!(
-            "selection display artifact not found: {}. Run `stock-select-rs run --method {method} --pick-date {pick_date}{intraday_flag}` first.",
+    if !display_path.exists() || args.run.recompute {
+        eprintln!(
+            "[show] display artifact missing or recompute requested; routing to run ({})",
             display_path.display()
         );
+        SelectionRunCommand::new(args.run, "show").execute()?;
     }
 
     let payload: serde_json::Value =
@@ -988,15 +1009,28 @@ mod tests {
         .unwrap();
 
         let make_args = || ShowArgs {
-            method: MethodArgs {
-                method: Method::Pbm,
-                intraday: false,
+            run: RunArgs {
+                method: MethodArgs {
+                    method: Method::Pbm,
+                    intraday: false,
+                },
+                runtime_root: Some(runtime_root.to_path_buf()),
+                duckdb_path: Some("fixture.duckdb".to_string()),
+                tushare_token: None,
+                pick_date: NaiveDate::from_ymd_opt(2026, 12, 2),
+                candidates_path: None,
+                pool_file: None,
+                pool_source: PoolSource::TurnoverTop,
+                environment_state: None,
+                environment_reason: None,
+                model_path: None,
+                model_feature_metadata_path: None,
+                record: false,
+                record_window_trading_days: None,
+                recompute: false,
             },
             limit: Some(5),
             format: DisplayOutputFormat::Tsv,
-            runtime_root: Some(runtime_root.to_path_buf()),
-            duckdb_path: Some("fixture.duckdb".to_string()),
-            pick_date: NaiveDate::from_ymd_opt(2026, 12, 2),
         };
 
         let mut called = false;

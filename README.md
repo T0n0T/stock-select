@@ -38,7 +38,7 @@ cargo run -- screen --method b2 --pick-date 2026-06-05 --export-factors
 cargo run -- run --method b2 --pick-date 2026-06-05
 ```
 
-只读查看排序结果：
+查看排序结果（缺失 `display.json` 或传入 `--recompute` 时会自动先路由到 `run`）：
 
 ```bash
 cargo run -- show --method b2 --pick-date 2026-06-05 --limit 20

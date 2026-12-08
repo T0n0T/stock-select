@@ -40,7 +40,7 @@ stock-select-rs show \
 
 输出位于 `select/<YYYY-MM-DD>.<method>/`，包含 `run.json`（整批 `run_id` 清单，末步原子发布）、精简 `candidates.json`、`ranked.json`、`display.json` 与可选 `feature_vectors.json`；因子统一写入 `factors/<YYYY-MM-DD>.<method>/` 并通过 `run.json.factors_source` 关联当次 `run_id` 隔离快照。
 
-`show` 为纯只读命令，若目标日期产物不存在会报错并提示先运行 `stock-select-rs run`。`--format table` 在顶部显示市场环境、情绪周期和开仓门控摘要，列 5 为 `开仓 / 原分` 或 `原分 / 归一`；脚本消费 `--format tsv` 时保持严格 5 列。
+`show` 优先读取已有 `display.json` 展示；若目标日期产物不存在或传入 `--recompute`，自动先路由到 `run` 补跑选股后再展示结果。`--format table` 在顶部显示市场环境、情绪周期和开仓门控摘要，列 5 为 `开仓 / 原分` 或 `原分 / 归一`；脚本消费 `--format tsv` 时保持严格 5 列。
 
 ## 盘中筛选排序
 

@@ -1,6 +1,6 @@
 ---
 name: stock-select
-description: Use when operating the local stock-select Rust CLI workspace for A-share screening, EOD or intraday ranking runs, or read-only show inspection.
+description: Use when operating the local stock-select Rust CLI workspace for A-share screening, EOD or intraday ranking runs, or show inspection.
 ---
 
 # Stock Select CLI
@@ -17,7 +17,7 @@ description: Use when operating the local stock-select Rust CLI workspace for A-
 
 ## 何时使用
 
-- 用户要用 CLI 做某个交易日的盘后筛选排序、盘中筛选排序或只读查看榜单。
+- 用户要用 CLI 做某个交易日的盘后筛选排序、盘中筛选排序或查看榜单。
 - 用户要让智能体理解 `runtime/` 目录结构与只读选股产物契约（`schema_version = 2`、整批 `run_id` 清单、`factors_source` 快照隔离与盘中 `today_bar`）。
 - 视觉 K 线画图、多模态子代理复盘与 HTML 报告已从 `stock-select` 退役，移交独立只读下游复盘工作台（`stock-review`）承接。
 
@@ -39,7 +39,7 @@ stock-select-rs show --method b2 --intraday --limit 20
 
 盘中 artifact key 是 `<date>.intraday.<method>`；盘中查询 `show` 也要带 `--intraday`。盘中没有可用上一交易日环境时，补 `--environment-state weak|neutral|strong --environment-reason "<reason>"`。
 
-`show` 为纯只读榜单查看器（不触发筛选、推理或写 `record.csv`；产物缺失时明确提示先执行 `stock-select-rs run`）。`show --format table` 在表格前显示市场状态、情绪周期和开仓门控摘要，列 5 根据策略显示 `开仓 / 原分` 或 `原分 / 归一`。脚本消费请使用 `--format tsv`，其输出严格为 5 列（`排名 | 代码 | 名称 | 行业 | 开仓 / 原分`）。
+`show` 优先读取已有 `display.json` 展示；若产物缺失或传入 `--recompute`，自动路由到 `run` 流水线补跑选股后再展示 5 列结果（进度走 stderr，stdout 保持纯净）。`show --format table` 在表格前显示市场状态、情绪周期和开仓门控摘要，列 5 根据策略显示 `开仓 / 原分` 或 `原分 / 归一`。脚本消费请使用 `--format tsv`，其输出严格为 5 列（`排名 | 代码 | 名称 | 行业 | 开仓 / 原分`）。
 
 ## References
 

@@ -30,7 +30,7 @@ source: src/main.rs
 |------|------|
 | `screen` | 筛选候选股，可选导出因子与写 prepared cache |
 | `run` | 完整流水线：screen → 环境评估 → selection（因子/补数/推理/门控）→ 整批原子发布 → 可选更新 `record.csv` |
-| `show` | 纯只读查看排序榜单（5 列，含环境/情绪/门控摘要与开仓状态） |
+| `show` | 查看排序榜单（5 列，含环境/情绪/门控摘要与开仓状态；缺 `display.json` 或 `--recompute` 时先自动路由到 `run` 再展示） |
 
 ### 内部隐藏子命令（`#[command(hide = true)]`，仅供 Python 侧与契约测试调用）
 
@@ -82,7 +82,7 @@ stock-select-rs run --method b2 --pick-date 2026-06-05
 stock-select-rs show --method scm --pick-date 2026-06-05 --limit 20
 ```
 
-纯只读榜单查看器：仅读取已有 `display.json` 与 `run.json`，不触发筛选、模型推理或写 `record.csv`；若产物不存在则明确提示先执行 `stock-select-rs run`。默认在终端显示按中文显示宽度对齐的 5 列表格；管道和重定向时输出 5 列 TSV，也可用 `--format table|tsv` 显式指定。第五列显示开仓状态与原始分数（无开仓评估时显示原分/归一分或模型评分）：
+榜单查看入口：优先读取已有 `display.json` 与 `run.json` 展示；若 `display.json` 不存在或传入 `--recompute`，自动路由到 `run` 流水线补跑选股排序（进度日志输出到 stderr，stdout 保持纯净榜单）再展示。默认在终端显示按中文显示宽度对齐的 5 列表格；管道和重定向时输出 5 列 TSV，也可用 `--format table|tsv` 显式指定。第五列显示开仓状态与原始分数（无开仓评估时显示原分/归一分或模型评分）：
 
 ```text
 排名  代码       名称      行业  开仓 / 原分
@@ -145,7 +145,7 @@ flowchart TD
         CMD["Commands"]
         CMD --> SCREEN["screen"]
         CMD --> RUN["run<br/>(全流水线)"]
-        CMD --> SHOW["show<br/>(纯只读 5 列)"]
+        CMD --> SHOW["show<br/>(5 列榜单，缺缓存路由至 run)"]
         CMD -. "hidden internal" .-> INT["db-query · model-predict<br/>factor-manifest · market-regime"]
     end
 

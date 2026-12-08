@@ -16,7 +16,7 @@ stock-select-rs run \
   --method b2 \
   --pick-date 2026-06-05
 
-# 2. 只读查看排序结果（5 列）
+# 2. 查看排序结果（5 列；若缺 display.json 也可直接执行 show 自动补跑）
 stock-select-rs show \
   --method b2 \
   --pick-date 2026-06-05 \
@@ -25,7 +25,7 @@ stock-select-rs show \
 
 SCM 的 `show` 第五列简写为 `开仓 | +0.123456`、`观察 | +0.228483` 或 `丢弃 | -0.300000`，原始分数保留正负号和六位小数。详细原因、门槛和试验状态保存在 `display.json` 的 `entry_assessment` 中。门槛使用模型原始分数；原有按当日名次归一化的 `model_score` 不作为开仓门槛。
 
-`show` 为纯只读榜单查看器（产物缺失时提示先执行 `stock-select-rs run`，绝不触发补跑或写入 `record.csv`）。默认在终端显示带中文表头的 5 列对齐表格，按中文实际显示宽度排列股票名称和行业（`run` 写出 `display.json` 时自动补全名称/行业，命中旧缓存时也会 best-effort 查库补全）。当同目录存在 `run.json` 的市场状态摘要时，表格顶部自动显示 `市场状态`（环境分/5 档状态、情绪周期与涨跌停统计、候选数及门控汇总）和 `情绪说明`；管道或重定向输出（及 `--format tsv`）始终保持纯 5 列无表头 TSV，便于脚本读取。表格第五列表头按场景自动切换：
+`show` 优先读取已有 `display.json` 与 `run.json` 展示；若 `display.json` 缺失或指定 `--recompute`，会自动路由到 `run` 流水线补跑选股后再输出 5 列结果（进度日志走 stderr，stdout 保持纯净）。默认在终端显示带中文表头的 5 列对齐表格，按中文实际显示宽度排列股票名称和行业（`run` 写出 `display.json` 时自动补全名称/行业，命中旧缓存时也会 best-effort 查库补全）。当同目录存在 `run.json` 的市场状态摘要时，表格顶部自动显示 `市场状态`（环境分/5 档状态、情绪周期与涨跌停统计、候选数及门控汇总）和 `情绪说明`；管道或重定向输出（及 `--format tsv`）始终保持纯 5 列无表头 TSV，便于脚本读取。表格第五列表头按场景自动切换：
 - 绑定 `score_entry_policy`（或 `scm` 未校准）：`开仓 / 原分`（如 `开仓 | +1.283854`、`观察 | +1.526726`）；
 - 无开仓分档但有原始分：`原分 / 归一`（如 `+1.2839 (1.000)`）；
 - 老缓存仅有名次归一化分：`评分`（如 `0.700000`）。
@@ -63,7 +63,7 @@ stock-select-rs run \
   --intraday \
   --pick-date 2026-06-05
 
-# 只读查看盘中结果（也要带 --intraday）
+# 查看盘中结果（也要带 --intraday；缺失 display.json 时自动先路由到 run）
 stock-select-rs show \
   --method b2 \
   --intraday \
