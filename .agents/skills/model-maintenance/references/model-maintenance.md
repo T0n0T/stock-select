@@ -557,7 +557,7 @@ model_params
 
 ## 禁止事项
 
-- 不把 Python predict 接入 `stock-select-rs run/review`。
+- 不把 Python predict 接入 `stock-select-rs run/show`。
 - 不发布到旧长目录。
-- 不从旧 `reviews/` 构建默认 dataset。
+- 不从旧复盘产物目录构建默认 dataset。
 - 不提交 `diagnostics/` 下的大模型、大 CSV 或临时实验输出。

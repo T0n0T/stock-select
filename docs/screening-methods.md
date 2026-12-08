@@ -145,4 +145,4 @@
 - `env = neutral` 时，`cyq_winner_rate` 超过 80 会产生最高 0.14 的扣分。
 - `env = strong` 时，`cyq_cost_90_width_pct > 25` 会扣 0.35。
 
-LLM 或人工复盘只写 annotation，不改变 `model_rank` 或 `model_score`。
+复盘意见只作为下游独立注解，不改变 `model_rank` 或 `model_score`。

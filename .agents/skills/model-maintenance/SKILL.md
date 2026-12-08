@@ -5,7 +5,7 @@ description: Use when retraining, validating, exporting, promoting, rolling back
 
 # Model Maintenance
 
-本 skill 用于新 Rust CLI 仓库的模型维护。默认采用短窗滚动线性排序主轨，覆盖 b2/scm/pbm；生产 `run/review` 仍只走 Rust capability，不接入 Python predict。方法论、v13 三年基准和七条防退化铁律见 `docs/modeling-playbook-and-benchmarks.md`。
+本 skill 用于新 Rust CLI 仓库的模型维护。默认采用短窗滚动线性排序主轨，覆盖 b2/scm/pbm；生产 `run/show` 仍只走 Rust capability，不接入 Python predict。方法论、v13 三年基准和七条防退化铁律见 `docs/modeling-playbook-and-benchmarks.md`。
 
 ## 边界
 

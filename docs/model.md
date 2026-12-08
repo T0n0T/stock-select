@@ -2,7 +2,7 @@
 
 ## 总览
 
-当前生产推理统一由 Rust 执行，支持 **`linear_json`（短窗滚动线性排序 `Ridge` / `ICIR`，推荐主轨）** 与 **`lightgbm_text`（LightGBM 排序）** 两种模型格式：模型输出候选股顺序，`model_rank` 和 `model_score`（或结合 `score_entry_policy` 的 `开仓 / 原分`）决定最终展示顺序；LLM/人工复盘只做 annotation（风险标记、备注），不改 rank。
+当前生产推理统一由 Rust 执行，支持 **`linear_json`（短窗滚动线性排序 `Ridge` / `ICIR`，推荐主轨）** 与 **`lightgbm_text`（LightGBM 排序）** 两种模型格式：模型输出候选股顺序，`model_rank` 和 `model_score`（或结合 `score_entry_policy` 的 `开仓 / 原分`）决定最终展示顺序；任何下游复核只做 annotation（风险标记、备注），不改 rank。
 
 训练、导出、双端一致性校验、发布和回滚统一通过 `stock-select-ml` Python CLI 按 `--method` 维护产物，仅支持 `b2`、`scm`、`pbm`。三种方法分别构建数据集、训练和发布，模型目录互相独立；方法论原则与 3 年实验基准见 [模型训练方法论与实验基准手册](modeling-playbook-and-benchmarks.md)。
 
