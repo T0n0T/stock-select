@@ -1131,7 +1131,9 @@ fn db_extras_and_stk_factor_pro_volume_ratio_overwrite_without_panicking() {
     let date = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
 
     let mut row_with_stk = prepared_row("000001.SZ", date, 11.0, 1000.0);
-    row_with_stk.db_factors.insert("volume_ratio".to_string(), 1.25);
+    row_with_stk
+        .db_factors
+        .insert("volume_ratio".to_string(), 1.25);
     row_with_stk
         .db_factors
         .insert("_stk_volume_ratio".to_string(), 2.3456);

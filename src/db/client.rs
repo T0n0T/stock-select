@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use chrono::NaiveDate;
@@ -49,6 +49,7 @@ pub struct DuckDbConnection {
 pub(crate) enum DuckDbParameter {
     Text(String),
     TextList(Vec<String>),
+    FloatList(Vec<f64>),
     Date(NaiveDate),
 }
 
@@ -68,6 +69,17 @@ fn quack_parameter_literal(parameter: &DuckDbParameter) -> anyhow::Result<String
                 .map(|value| quack_text_literal(value))
                 .collect::<anyhow::Result<Vec<_>>>()?;
             Ok(format!("CAST([{}] AS VARCHAR[])", values.join(", ")))
+        }
+        DuckDbParameter::FloatList(values) => {
+            anyhow::ensure!(
+                values.iter().all(|value| value.is_finite()),
+                "DuckDB query float list parameters must be finite"
+            );
+            let values = values
+                .iter()
+                .map(|value| format!("{value:e}"))
+                .collect::<Vec<_>>();
+            Ok(format!("CAST([{}] AS DOUBLE[])", values.join(", ")))
         }
         DuckDbParameter::Date(value) => Ok(format!("DATE '{}'", value.format("%Y-%m-%d"))),
     }
@@ -281,6 +293,16 @@ impl DuckDbDecode for bool {
 }
 
 impl DuckDbConnection {
+    pub(crate) fn table_columns(&self, table_name: &str) -> anyhow::Result<BTreeSet<String>> {
+        self.query_map(
+            "SELECT column_name FROM information_schema.columns
+             WHERE table_schema = current_schema() AND table_name = $1",
+            &[DuckDbParameter::Text(table_name.to_string())],
+            |row| row.try_get::<String>("column_name"),
+        )
+        .map(|columns| columns.into_iter().collect())
+    }
+
     pub fn execute(&self, sql: &str) -> anyhow::Result<()> {
         self.connection.execute(sql, Parameters::None)?;
         Ok(())
@@ -340,6 +362,10 @@ impl DuckDbConnection {
                 DuckDbParameter::Text(value) => value.value(connection),
                 DuckDbParameter::TextList(values) => {
                     duckdb_neo::types::List(values.iter().cloned().map(Some).collect())
+                        .value(connection)
+                }
+                DuckDbParameter::FloatList(values) => {
+                    duckdb_neo::types::List(values.iter().copied().map(Some).collect())
                         .value(connection)
                 }
                 DuckDbParameter::Date(value) => DateValue(value.to_epoch_days()).value(connection),

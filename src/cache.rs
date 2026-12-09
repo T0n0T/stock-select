@@ -81,6 +81,30 @@ pub struct PreparedSelectionCache {
     pub db_data_gaps: BTreeMap<String, DbDataGap>,
 }
 
+impl PreparedSelectionCache {
+    pub fn from_prepared_dataset(
+        dataset: &PreparedDataset,
+        candidate_codes: &BTreeSet<String>,
+        pick_date: NaiveDate,
+    ) -> Self {
+        let mut market_state_accumulator = MarketStateByDateAccumulator::new();
+        let mut candidate_rows = Vec::new();
+        for row in &dataset.rows {
+            market_state_accumulator.observe_row(row);
+            if candidate_codes.contains(row.ts_code.as_str()) {
+                candidate_rows.push(row.clone());
+            }
+        }
+        let pick_date_market_state = market_state_accumulator.market_state_for_date(pick_date);
+        Self {
+            candidate_rows,
+            market_state_by_date: market_state_accumulator.finish(),
+            pick_date_market_state,
+            db_data_gaps: dataset.db_data_gaps.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PreparedCacheMetadata {
     pub artifact_version: u32,

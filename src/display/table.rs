@@ -89,7 +89,9 @@ impl SelectionContextSummary {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
-        let entry_summary = summarize_entry_assessments(rows);
+        let entry_summary = summarize_entry_assessments(rows).or_else(|| {
+            (intraday && env_score.is_some()).then(|| "空仓观望 (门槛仅经盘后校准)".to_string())
+        });
 
         Some(Self {
             pick_date,
@@ -517,5 +519,22 @@ mod tests {
         );
         assert_eq!(tsv.len(), 1);
         assert!(!tsv[0].contains("市场状态"));
+    }
+
+    #[test]
+    fn intraday_context_displays_eod_calibration_status_without_entry_assessments() {
+        let run_json = serde_json::json!({
+            "method": "b2",
+            "pick_date": "2026-12-08",
+            "intraday": true,
+            "rows": 1,
+            "market_env_score": { "total_score": 62.0, "state_5": "lean_strong" },
+            "sentiment_cycle": { "phase": "diffuse" }
+        });
+        let summary = SelectionContextSummary::from_run_json(&run_json, &[display_row()]).unwrap();
+        let header = &summary.format_lines()[0];
+        assert!(header.starts_with("市场状态: 2026-12-08 B2(盘中) | 环境分 62.00"));
+        assert!(header.contains(" | 情绪: "));
+        assert!(header.ends_with(" | 门控: 空仓观望 (门槛仅经盘后校准)"));
     }
 }

@@ -86,11 +86,7 @@ impl BatchPreprocessor {
     }
 }
 
-fn apply_day_rank(
-    vectors: &mut [BuiltFeatureVector],
-    col_idx: usize,
-    valid: &mut [(usize, f64)],
-) {
+fn apply_day_rank(vectors: &mut [BuiltFeatureVector], col_idx: usize, valid: &mut [(usize, f64)]) {
     let n = valid.len();
     if n <= 1 {
         return;
@@ -157,7 +153,10 @@ mod tests {
     #[test]
     fn none_mode_leaves_vectors_untouched() {
         let pp = BatchPreprocessor::from_name("none").unwrap();
-        let mut batch = vec![vec_row(vec![10.0, 20.0], vec![]), vec_row(vec![0.0, 30.0], vec!["f0"])];
+        let mut batch = vec![
+            vec_row(vec![10.0, 20.0], vec![]),
+            vec_row(vec![0.0, 30.0], vec!["f0"]),
+        ];
         let original = batch.clone();
         pp.transform_batch(&mut batch, 2);
         assert_eq!(batch, original);
@@ -181,7 +180,11 @@ mod tests {
         let expected_f0 = [-1.0, 0.0, 0.0, 0.0, 1.0];
         let expected_f1 = [1.0, 0.0, 1.0, 0.0, 1.0];
         for (i, row) in batch.iter().enumerate() {
-            assert!((row.values[0] - expected_f0[i]).abs() < 1e-12, "row {i}: {}", row.values[0]);
+            assert!(
+                (row.values[0] - expected_f0[i]).abs() < 1e-12,
+                "row {i}: {}",
+                row.values[0]
+            );
             assert_eq!(row.values[1], expected_f1[i]);
         }
     }
@@ -192,9 +195,8 @@ mod tests {
         // f0: valid [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 100.0] -> outlier z = 3.0 exactly!
         // f1: constant [5.0, 5.0, ...] -> all 0.0
         // Add one missing row on f0 so missing does not alter mean/std of the 10 valid rows.
-        let mut batch: Vec<BuiltFeatureVector> = (0..9)
-            .map(|_| vec_row(vec![0.0, 5.0], vec![]))
-            .collect();
+        let mut batch: Vec<BuiltFeatureVector> =
+            (0..9).map(|_| vec_row(vec![0.0, 5.0], vec![])).collect();
         batch.push(vec_row(vec![100.0, 5.0], vec![]));
         batch.push(vec_row(vec![0.0, 5.0], vec!["f0"]));
 
@@ -214,10 +216,7 @@ mod tests {
     fn single_valid_row_maps_to_neutral_zero_in_both_modes() {
         for mode in ["day_rank", "day_zscore"] {
             let pp = BatchPreprocessor::from_name(mode).unwrap();
-            let mut batch = vec![
-                vec_row(vec![42.0], vec![]),
-                vec_row(vec![0.0], vec!["f0"]),
-            ];
+            let mut batch = vec![vec_row(vec![42.0], vec![]), vec_row(vec![0.0], vec!["f0"])];
             pp.transform_batch(&mut batch, 1);
             assert_eq!(batch[0].values[0], 0.0);
             assert_eq!(batch[1].values[0], 0.0);

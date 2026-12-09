@@ -2,9 +2,10 @@ use std::path::{Path, PathBuf};
 
 use std::collections::BTreeSet;
 use stock_select::config::{
-    default_runtime_root_from_home, resolve_config_value_from,
-    resolve_db_check_tables_from_sources, resolve_duckdb_path_from_sources,
-    resolve_runtime_root_from_sources,
+    STOCK_SELECT_WRITE_PREPARED_CACHE_ENV, default_runtime_root_from_home,
+    resolve_config_value_from, resolve_db_check_tables_from_sources,
+    resolve_duckdb_path_from_sources, resolve_runtime_root_from_sources,
+    resolve_write_prepared_cache_from_sources,
 };
 
 #[test]
@@ -146,4 +147,40 @@ fn db_check_tables_reject_unknown_or_qualified_names() {
             "{value} should be rejected"
         );
     }
+}
+
+#[test]
+fn write_prepared_cache_uses_cli_then_shell_then_dotenv_then_default() {
+    assert_eq!(
+        STOCK_SELECT_WRITE_PREPARED_CACHE_ENV,
+        "STOCK_SELECT_WRITE_PREPARED_CACHE"
+    );
+    let dotenv_false = "STOCK_SELECT_WRITE_PREPARED_CACHE=false
+";
+    let dotenv_true = "STOCK_SELECT_WRITE_PREPARED_CACHE=1
+";
+
+    assert!(
+        resolve_write_prepared_cache_from_sources(Some(true), Some("false"), dotenv_false, false)
+            .unwrap()
+    );
+    assert!(
+        !resolve_write_prepared_cache_from_sources(Some(false), Some("true"), dotenv_true, true)
+            .unwrap()
+    );
+    assert!(
+        !resolve_write_prepared_cache_from_sources(None, Some("0"), dotenv_true, true).unwrap()
+    );
+    assert!(
+        resolve_write_prepared_cache_from_sources(None, Some("TRUE"), dotenv_false, false).unwrap()
+    );
+    assert!(!resolve_write_prepared_cache_from_sources(None, None, dotenv_false, true).unwrap());
+    assert!(resolve_write_prepared_cache_from_sources(None, None, dotenv_true, false).unwrap());
+    assert!(resolve_write_prepared_cache_from_sources(None, Some(""), "", true).unwrap());
+    assert!(!resolve_write_prepared_cache_from_sources(None, None, "", false).unwrap());
+
+    let err = resolve_write_prepared_cache_from_sources(None, Some("maybe"), "", true)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(STOCK_SELECT_WRITE_PREPARED_CACHE_ENV));
 }

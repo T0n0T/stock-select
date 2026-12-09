@@ -63,7 +63,7 @@ stock-select-rs run --method b2 --pick-date 2026-06-05
 ```
 
 完整流水线：
-1. **auto-screen** — 内部调用 screen（`export_factors: false`，写 prepared cache 供同日多方法复用）
+1. **auto-screen** — 内部调用 screen（`export_factors: false`，默认写 prepared cache 供同日多方法复用；可通过 `--write-prepared-cache` / `--no-write-prepared-cache` 或 `STOCK_SELECT_WRITE_PREPARED_CACHE` 配置，与 `--recompute` 无关）
 2. **环境评分** — 用上证指数/国证 2000 评估市场状态（weak / neutral / strong）
 3. **selection**：
    - 加载候选 → 直接使用 prepared context 计算因子（仅在部分命中回退分支内按需内存注入 prepared history）→ 按需 CYQ 补数 → 原子写 `factors/` 主文件及 `run_id` 隔离快照 → 模型推理 → 排序与开仓门控 → 原子写出全部数据产物 → **最后一步原子提交 `run.json` 批次清单**并清理过期快照
@@ -121,6 +121,7 @@ CLI 参数  >  shell 环境变量  >  当前目录 .env
 | `QUACK_DISABLE_SSL` | 设置为 `true` 时使用 HTTP；不可与 TLS 指纹同时设置 |
 | `TUSHARE_TOKEN` | Tushare API token |
 | `STOCK_SELECT_PREPARED_CACHE_LIMIT` | EOD prepared cache 最多保留数量，默认 30；盘中 cache 不计入 |
+| `STOCK_SELECT_WRITE_PREPARED_CACHE` | 是否默认持久化 prepared cache（`true`/`false`/`1`/`0`）；未设置时 `screen` 默认 `false`、`run` 默认 `true`，可被 `--write-prepared-cache` / `--no-write-prepared-cache` 覆盖，与 `--recompute` 无关 |
 | `STOCK_SELECT_RECORD_LIMIT` | 每次 `update_run_record` 最多写入排名前 N 条，默认 30 |
 | `STOCK_SELECT_BIN` | 二进制路径（用于脚本） |
 
@@ -158,7 +159,7 @@ flowchart TD
     POOLF --> WINDOW
     WINDOW --> LOCAL["enrich_local_market_factors()<br/>boll_width / bias / roc / mtm / psy / wr"]
     LOCAL --> IND["映射 DB 指标并补必要本地序列<br/>KDJ / MACD / rolling / CZSC / ZX"]
-    IND --> PREP["write_prepared_cache()<br/>仅 screen --write-prepared-cache 或 run 自动筛选时写入<br/>Parquet schema 21 → runtime/prepared/*.parquet"]
+    IND --> PREP["write_prepared_cache()<br/>按 CLI / STOCK_SELECT_WRITE_PREPARED_CACHE 配置写入（与 --recompute 无关）<br/>Parquet schema 21 → runtime/prepared/*.parquet"]
     PREP --> STRAT{"策略筛选"}
     STRAT -->|b2| B2STRAT["run_b2_strategy_from_refs()<br/>src/strategies/b2.rs"]
     STRAT -->|scm| SCMSTRAT["run_scm_strategy_from_refs()<br/>src/strategies/scm_pbm.rs"]

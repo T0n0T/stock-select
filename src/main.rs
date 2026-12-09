@@ -6,12 +6,22 @@ use chrono::{Local, NaiveDate};
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use clap_complete::{Shell, generate};
 use serde_json::json;
-use stock_select::cache::{load_prepared_selection_cache_for_mode, prepared_cache_start_date};
-use stock_select::config::{resolve_config_value, resolve_runtime_root};
+use stock_select::cache::{
+    PreparedSelectionCache, load_prepared_selection_cache_for_mode, prepared_cache_start_date,
+};
+use stock_select::config::{
+    resolve_config_value, resolve_runtime_root, resolve_write_prepared_cache,
+};
+use stock_select::data::live::tdxrs::TdxrsConfig;
+use stock_select::data::{
+    DataCapability, IntradaySourceKind, MarketDataProvider, MarketRegimeInputs,
+    build_live_quote_reader, build_market_data_provider,
+};
 use stock_select::db::{
-    MarketDataSource, fetch_db_native_daily_dataset, fetch_db_native_daily_rows_stream,
-    fetch_db_native_daily_rows_unordered_stream, fetch_db_native_daily_window, fetch_index_history,
-    fetch_instrument_info, fetch_stock_period_macd_states, resolve_previous_trade_date,
+    MarketDataSource, MarketRepository, fetch_db_native_daily_dataset,
+    fetch_db_native_daily_rows_stream, fetch_db_native_daily_rows_unordered_stream,
+    fetch_db_native_daily_window, fetch_index_history, fetch_instrument_info,
+    fetch_stock_period_macd_states, resolve_previous_trade_date,
 };
 use stock_select::display::table::{
     DisplayOutputFormat, SelectionContextSummary, SelectionTableFormatter,
@@ -21,19 +31,23 @@ use stock_select::engine::artifacts::{
     ArtifactStore, SELECTION_ARTIFACT_SCHEMA_VERSION, SelectionRunPaths, artifact_key_for_run,
 };
 use stock_select::engine::inference::ModelRegistry;
-use stock_select::engine::run::{SelectionRunRequest, SelectionRunResult, run_selection};
+use stock_select::engine::run::{
+    SelectionRunRequest, SelectionRunResult, run_selection_with_provider_and_cache,
+};
 use stock_select::engine::types::DisplayRow;
+use stock_select::environment::market_regime::{
+    IntradayRegimeBaseline, assess_daily_market_regime,
+};
 use stock_select::environment::{
     ResolvedEnvironment, ensure_market_environment, normalize_environment_state,
     persist_prepared_market_environment, resolve_intraday_market_environment,
     resolve_market_environment, resolve_window_environment_with_loader,
 };
-use stock_select::intraday::TushareRestProvider;
 use stock_select::model::{InstrumentInfo, MarketDataset, Method};
 use stock_select::record::{RunRecordConfig, update_run_record};
 use stock_select::screening::{
-    PoolSource, ScreenRequest, ScreeningPipeline, StreamOrder,
-    run_db_native_screen_with_dataset_loader, run_db_native_screen_with_stream_loader,
+    PoolSource, ScreenRequest, StreamOrder, run_screen_with_provider,
+    run_screen_with_provider_output,
 };
 
 #[derive(Debug, Parser)]
@@ -68,6 +82,77 @@ struct MethodArgs {
 
     #[arg(long)]
     intraday: bool,
+
+    /// 实时行情源，默认读取 STOCK_SELECT_INTRADAY_SOURCE，否则使用 auto。
+    #[arg(long, value_name = "auto|tushare|tdx")]
+    intraday_source: Option<IntradaySourceKind>,
+}
+
+#[derive(Debug, Args, Clone, Copy, Default)]
+struct PreparedCacheWriteArgs {
+    /// 持久化 prepared cache（优先级高于 STOCK_SELECT_WRITE_PREPARED_CACHE）
+    #[arg(long, conflicts_with = "no_write_prepared_cache")]
+    write_prepared_cache: bool,
+
+    /// 跳过写入 prepared cache（优先级高于 STOCK_SELECT_WRITE_PREPARED_CACHE）
+    #[arg(long, conflicts_with = "write_prepared_cache")]
+    no_write_prepared_cache: bool,
+}
+
+impl PreparedCacheWriteArgs {
+    fn cli_override(self) -> Option<bool> {
+        if self.write_prepared_cache {
+            Some(true)
+        } else if self.no_write_prepared_cache {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    fn resolve(self, default_value: bool) -> anyhow::Result<bool> {
+        resolve_write_prepared_cache(self.cli_override(), default_value)
+    }
+}
+impl MethodArgs {
+    fn market_data_provider(
+        &self,
+        duckdb_path: &str,
+        cli_tushare_token: Option<&str>,
+    ) -> anyhow::Result<Box<dyn MarketDataProvider>> {
+        let live_reader = if self.intraday {
+            let source = match self.intraday_source {
+                Some(source) => source,
+                None => resolve_config_value(None, "STOCK_SELECT_INTRADAY_SOURCE")
+                    .as_deref()
+                    .map(str::parse)
+                    .transpose()?
+                    .unwrap_or_default(),
+            };
+            let token = if source == IntradaySourceKind::Tdx {
+                None
+            } else {
+                resolve_config_value(cli_tushare_token, "TUSHARE_TOKEN")
+            };
+            let tdx_config = if source == IntradaySourceKind::Tushare {
+                TdxrsConfig::default()
+            } else {
+                TdxrsConfig::from_env()?
+            };
+            Some(build_live_quote_reader(
+                source,
+                token.as_deref(),
+                tdx_config,
+            )?)
+        } else {
+            None
+        };
+        Ok(build_market_data_provider(
+            ConfiguredMarketSource::new(duckdb_path),
+            !duckdb_path.trim().is_empty(),
+            live_reader,
+        ))
+    }
 }
 
 #[derive(Debug, Args)]
@@ -90,9 +175,8 @@ struct ScreenArgs {
     #[arg(long)]
     recompute: bool,
 
-    /// Persist the EOD prepared cache. Off by default; `run` rebuilds the window in memory when absent.
-    #[arg(long)]
-    write_prepared_cache: bool,
+    #[command(flatten)]
+    prepared_cache: PreparedCacheWriteArgs,
 
     #[arg(long)]
     pool_file: Option<PathBuf>,
@@ -199,6 +283,9 @@ struct RunArgs {
 
     #[arg(long)]
     recompute: bool,
+
+    #[command(flatten)]
+    prepared_cache: PreparedCacheWriteArgs,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -279,15 +366,14 @@ fn run_model_predict_command(args: ModelPredictArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn should_use_streaming_screen(request: &ScreenRequest) -> bool {
-    request.recompute
-}
-
 fn run_screen_command(args: ScreenArgs) -> anyhow::Result<()> {
     let pick_date = resolve_pick_date(args.pick_date, args.method.intraday, "screen")?;
     let runtime_root = resolve_runtime_root(args.runtime_root.as_deref());
     let duckdb_path =
         resolve_config_value(args.duckdb_path.as_deref(), "DUCKDB_PATH").unwrap_or_default();
+    let provider = args
+        .method
+        .market_data_provider(&duckdb_path, args.tushare_token.as_deref())?;
     let environment_state = args
         .environment_state
         .as_deref()
@@ -299,7 +385,7 @@ fn run_screen_command(args: ScreenArgs) -> anyhow::Result<()> {
         runtime_root: runtime_root.clone(),
         duckdb_path,
         recompute: args.recompute,
-        write_prepared_cache: args.write_prepared_cache,
+        write_prepared_cache: args.prepared_cache.resolve(false)?,
         pool_source: if args.pool_file.is_some() {
             PoolSource::Custom
         } else {
@@ -309,15 +395,7 @@ fn run_screen_command(args: ScreenArgs) -> anyhow::Result<()> {
         export_factors: args.export_factors,
         environment_state,
     };
-    let pipeline = ScreeningPipeline::new(ConfiguredMarketSource::new(request.duckdb_path.clone()));
-    let path = if args.method.intraday {
-        let token = resolve_config_value(args.tushare_token.as_deref(), "TUSHARE_TOKEN")
-            .ok_or_else(|| anyhow::anyhow!("A Tushare token is required for intraday mode."))?;
-        let provider = TushareRestProvider::new(token)?;
-        pipeline.run_intraday(request, &provider)?
-    } else {
-        pipeline.run_eod(request)?
-    };
+    let path = run_screen_with_provider(request, provider.as_ref())?;
     let display_path = path.strip_prefix(&runtime_root).unwrap_or(&path);
     println!("screen complete: {}", display_path.display());
     Ok(())
@@ -343,8 +421,10 @@ impl SelectionRunCommand {
         let runtime_root = resolve_runtime_root(args.runtime_root.as_deref());
         let duckdb_path =
             resolve_config_value(args.duckdb_path.as_deref(), "DUCKDB_PATH").unwrap_or_default();
-        let _tushare_token = resolve_config_value(args.tushare_token.as_deref(), "TUSHARE_TOKEN");
         let pick_date = resolve_pick_date(args.pick_date, args.method.intraday, self.command_name)?;
+        let provider = args
+            .method
+            .market_data_provider(&duckdb_path, args.tushare_token.as_deref())?;
         eprintln!(
             "[run] start method={} pick_date={} intraday={} runtime_root={}",
             args.method.method,
@@ -352,10 +432,11 @@ impl SelectionRunCommand {
             args.method.intraday,
             runtime_root.display()
         );
-        let candidates_path = match args.candidates_path {
+        let write_prepared_cache = args.prepared_cache.resolve(true)?;
+        let (candidates_path, preloaded_selection_cache) = match args.candidates_path {
             Some(path) => {
                 eprintln!("[run] candidates explicit path={}", path.display());
-                path
+                (path, None)
             }
             None => {
                 eprintln!("[run] candidates auto-screen start");
@@ -365,7 +446,7 @@ impl SelectionRunCommand {
                     runtime_root: runtime_root.clone(),
                     duckdb_path: duckdb_path.clone(),
                     recompute: args.recompute,
-                    write_prepared_cache: true,
+                    write_prepared_cache,
                     pool_source: if args.pool_file.is_some() {
                         PoolSource::Custom
                     } else {
@@ -375,41 +456,37 @@ impl SelectionRunCommand {
                     export_factors: false,
                     environment_state: None,
                 };
-                let path = if args.method.intraday {
-                    let token =
-                        resolve_config_value(args.tushare_token.as_deref(), "TUSHARE_TOKEN")
-                            .ok_or_else(|| {
-                                anyhow::anyhow!("A Tushare token is required for intraday mode.")
-                            })?;
-                    let provider = TushareRestProvider::new(token)?;
-                    run_db_native_intraday_screen(request, &provider)?
-                } else if should_use_streaming_screen(&request) {
-                    run_db_native_screen_with_stream_loader(
-                        request,
-                        fetch_db_native_daily_rows_stream_if_configured,
-                    )?
-                } else {
-                    run_db_native_screen_with_dataset_loader(
-                        request,
-                        fetch_db_native_daily_dataset_if_configured,
-                    )?
-                };
-                let display_path = path.strip_prefix(&runtime_root).unwrap_or(&path);
+                let output = run_screen_with_provider_output(request, provider.as_ref())?;
+                let display_path = output
+                    .candidates_path
+                    .strip_prefix(&runtime_root)
+                    .unwrap_or(&output.candidates_path);
                 eprintln!(
                     "[run] candidates auto-screen complete path={}",
                     display_path.display()
                 );
-                path
+                (output.candidates_path, Some(output.selection_cache))
             }
         };
         eprintln!("[run] selection start");
         let environment = resolve_command_environment(
             &runtime_root,
             pick_date,
-            args.method.intraday,
+            &args.method,
             duckdb_path.as_str(),
             args.environment_state.clone(),
             args.environment_reason.clone(),
+            preloaded_selection_cache.as_ref(),
+            || {
+                if provider
+                    .descriptor()
+                    .supports(DataCapability::MarketRegimeFacts)
+                {
+                    provider.load_market_regime_inputs(pick_date)
+                } else {
+                    Ok(None)
+                }
+            },
         )?;
         let record_config = if args.method.intraday {
             None
@@ -420,22 +497,26 @@ impl SelectionRunCommand {
                 args.record_window_trading_days,
             )?
         };
-        let result = run_selection(SelectionRunRequest {
-            method: args.method.method,
-            pick_date,
-            runtime_root: runtime_root.clone(),
-            duckdb_path: duckdb_path.clone(),
-            intraday: args.method.intraday,
-            candidates_path,
-            model_path: args.model_path.clone(),
-            model_feature_metadata_path: args.model_feature_metadata_path.clone(),
-            environment: Some(environment),
-            record: record_config.is_some(),
-            record_window_trading_days: record_config
-                .as_ref()
-                .map(|config| config.window_trading_days),
-            record_limit: record_config.as_ref().map(|config| config.record_limit),
-        })?;
+        let result = run_selection_with_provider_and_cache(
+            SelectionRunRequest {
+                method: args.method.method,
+                pick_date,
+                runtime_root: runtime_root.clone(),
+                duckdb_path: duckdb_path.clone(),
+                intraday: args.method.intraday,
+                candidates_path,
+                model_path: args.model_path.clone(),
+                model_feature_metadata_path: args.model_feature_metadata_path.clone(),
+                environment: Some(environment),
+                record: record_config.is_some(),
+                record_window_trading_days: record_config
+                    .as_ref()
+                    .map(|config| config.window_trading_days),
+                record_limit: record_config.as_ref().map(|config| config.record_limit),
+            },
+            provider.as_ref(),
+            preloaded_selection_cache,
+        )?;
         let artifact_key = artifact_key_for_run(pick_date, args.method.intraday);
         let paths = SelectionRunPaths::new(&runtime_root, args.method.method, &artifact_key);
         maybe_update_run_record(
@@ -446,6 +527,7 @@ impl SelectionRunCommand {
             args.method.intraday,
             record_config.as_ref(),
             &duckdb_path,
+            provider.as_ref(),
         )?;
         Ok(SelectionRunOutcome {
             runtime_root,
@@ -478,6 +560,7 @@ fn maybe_update_run_record(
     intraday: bool,
     record_config: Option<&RunRecordConfig>,
     duckdb_path: &str,
+    provider: &dyn MarketDataProvider,
 ) -> anyhow::Result<()> {
     maybe_update_run_record_with_name_loader(
         runtime_root,
@@ -487,7 +570,7 @@ fn maybe_update_run_record(
         intraday,
         record_config,
         duckdb_path,
-        fetch_instrument_info,
+        |_duckdb_path, codes| provider.load_instrument_info(codes),
     )
 }
 
@@ -543,16 +626,41 @@ fn resolve_pick_date(
 fn resolve_command_environment(
     runtime_root: &Path,
     pick_date: NaiveDate,
-    intraday: bool,
+    method: &MethodArgs,
     duckdb_path: &str,
     manual_state: Option<String>,
     manual_reason: Option<String>,
+    preloaded_selection_cache: Option<&PreparedSelectionCache>,
+    load_live_regime: impl FnOnce() -> anyhow::Result<Option<MarketRegimeInputs>>,
 ) -> anyhow::Result<ResolvedEnvironment> {
-    if intraday {
-        let previous_trade_date = if duckdb_path.trim().is_empty() {
-            Some(pick_date - chrono::Duration::days(1))
-        } else {
+    if method.intraday {
+        if manual_state.is_none() {
+            match load_live_regime() {
+                Ok(Some(inputs)) => {
+                    let score = assess_daily_market_regime(&inputs).env_score;
+                    eprintln!(
+                        "[environment] intraday state={} score={:.2} source=intraday_market_regime",
+                        score.compat_env, score.total_score,
+                    );
+                    return Ok(ResolvedEnvironment {
+                        state: score.compat_env,
+                        interval_start: Some(pick_date),
+                        interval_end: Some(pick_date),
+                        reason: Some(format!(
+                            "盘中水位分 {:.2} ({})",
+                            score.total_score, score.state_5
+                        )),
+                        source: "intraday_market_regime".to_string(),
+                    });
+                }
+                Ok(None) => {}
+                Err(_) => eprintln!("[environment] 盘中市场环境暂不可用，使用上一交易日环境"),
+            }
+        }
+        let previous_trade_date = if manual_state.is_none() && !duckdb_path.trim().is_empty() {
             resolve_previous_trade_date(duckdb_path, pick_date).ok()
+        } else {
+            None
         };
         return resolve_intraday_market_environment(
             runtime_root,
@@ -568,9 +676,22 @@ fn resolve_command_environment(
             unreachable!("manual environment state should not evaluate")
         })?
     } else {
-        match resolve_prepared_market_environment(runtime_root, pick_date)
-            .or_else(|_| resolve_market_environment(runtime_root, pick_date))
-        {
+        let prepared_env = preloaded_selection_cache
+            .and_then(|cache| cache.pick_date_market_state.clone())
+            .map(|state| {
+                persist_prepared_market_environment(
+                    runtime_root,
+                    pick_date,
+                    state,
+                    "derived from prepared market breadth factors".to_string(),
+                )
+            })
+            .transpose()
+            .and_then(|resolved| match resolved {
+                Some(environment) => Ok(environment),
+                None => resolve_prepared_market_environment(runtime_root, pick_date, method.method),
+            });
+        match prepared_env.or_else(|_| resolve_market_environment(runtime_root, pick_date)) {
             Ok(environment) => environment,
             // No cache and no persisted record: derive from an in-memory DB window, the same
             // source the cache would have held. Keep the original error when no DB is configured.
@@ -605,18 +726,37 @@ fn resolve_command_environment(
 fn resolve_prepared_market_environment(
     runtime_root: &Path,
     pick_date: NaiveDate,
+    method: Method,
 ) -> anyhow::Result<ResolvedEnvironment> {
     let start_date = prepared_cache_start_date(pick_date);
-    let Some(cache) = load_prepared_selection_cache_for_mode(
+    resolve_prepared_market_environment_with_loader(
         runtime_root,
-        Method::B2,
         pick_date,
-        start_date,
-        pick_date,
-        false,
-        &BTreeSet::new(),
-    )?
-    else {
+        method,
+        |runtime_root, method| {
+            load_prepared_selection_cache_for_mode(
+                runtime_root,
+                method,
+                pick_date,
+                start_date,
+                pick_date,
+                false,
+                &BTreeSet::new(),
+            )
+        },
+    )
+}
+
+fn resolve_prepared_market_environment_with_loader<F>(
+    runtime_root: &Path,
+    pick_date: NaiveDate,
+    method: Method,
+    loader: F,
+) -> anyhow::Result<ResolvedEnvironment>
+where
+    F: FnOnce(&Path, Method) -> anyhow::Result<Option<PreparedSelectionCache>>,
+{
+    let Some(cache) = loader(runtime_root, method)? else {
         anyhow::bail!(
             "No manual, persisted, or prepared market environment is available for {pick_date}."
         );
@@ -819,12 +959,59 @@ impl MarketDataSource for ConfiguredMarketSource {
         resolve_previous_trade_date(self.configured_path()?, trade_date)
     }
 
+    fn fetch_trade_calendar(&self) -> anyhow::Result<Vec<NaiveDate>> {
+        MarketRepository::new(self.configured_path()?).fetch_trade_calendar()
+    }
+
+    fn fetch_stock_qfq_ohlc_history(
+        &self,
+        symbols: &[String],
+        before_date: NaiveDate,
+    ) -> anyhow::Result<BTreeMap<String, Vec<stock_cache::calc::czsc::OhlcBar>>> {
+        MarketRepository::new(self.configured_path()?)
+            .fetch_stock_qfq_ohlc_history(symbols, before_date)
+    }
+
+    fn fetch_stock_raw_closes(
+        &self,
+        symbols: &[String],
+        start_date: NaiveDate,
+        end_date: NaiveDate,
+    ) -> anyhow::Result<Vec<(String, NaiveDate, f64)>> {
+        MarketRepository::new(self.configured_path()?)
+            .fetch_stock_raw_closes(symbols, start_date, end_date)
+    }
+
     fn fetch_stock_period_macd_states(
         &self,
         symbols: &[String],
         pick_date: NaiveDate,
     ) -> anyhow::Result<Vec<stock_select::intraday::MacdPeriodState>> {
         fetch_stock_period_macd_states(self.configured_path()?, symbols, pick_date)
+    }
+
+    fn fetch_eod_market_regime_inputs(
+        &self,
+        pick_date: NaiveDate,
+    ) -> anyhow::Result<Option<MarketRegimeInputs>> {
+        MarketRepository::new(self.configured_path()?).fetch_eod_market_regime_inputs(pick_date)
+    }
+
+    fn fetch_daily_macd_dea_pctiles(
+        &self,
+        targets: &[(String, f64)],
+        pick_date: NaiveDate,
+    ) -> anyhow::Result<BTreeMap<String, f64>> {
+        MarketRepository::new(self.configured_path()?)
+            .fetch_daily_macd_dea_pctiles(targets, pick_date)
+    }
+
+    fn fetch_intraday_market_regime_baseline(
+        &self,
+        previous_trade_date: NaiveDate,
+    ) -> anyhow::Result<Option<IntradayRegimeBaseline>> {
+        MarketRepository::new(self.configured_path()?)
+            .fetch_intraday_market_regime_baseline(previous_trade_date)
     }
 }
 
@@ -859,46 +1046,130 @@ fn fetch_db_native_daily_rows_stream_if_configured(
     }
 }
 
-fn run_db_native_intraday_screen(
-    request: ScreenRequest,
-    provider: &TushareRestProvider,
-) -> anyhow::Result<PathBuf> {
-    ScreeningPipeline::new(ConfiguredMarketSource::new(request.duckdb_path.clone()))
-        .run_intraday(request, provider)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use stock_select::engine::artifacts::write_selection_json;
 
-    fn screen_request(method: Method, recompute: bool) -> ScreenRequest {
-        ScreenRequest {
-            method,
-            pick_date: NaiveDate::from_ymd_opt(2026, 1, 5).unwrap(),
-            runtime_root: PathBuf::new(),
-            duckdb_path: String::new(),
-            recompute,
-            write_prepared_cache: false,
-            pool_source: PoolSource::TurnoverTop,
-            pool_file: None,
-            export_factors: true,
-            environment_state: None,
+    #[test]
+    fn live_intraday_environment_is_ephemeral_and_yields_to_manual_override() {
+        let temp = tempfile::tempdir().unwrap();
+        let pick_date = NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+        let method = MethodArgs {
+            method: Method::B2,
+            intraday: true,
+            intraday_source: None,
+        };
+        let facts = stock_select::environment::market_regime::DailyMarketFacts {
+            trade_date: pick_date,
+            total_count: 100,
+            up_count: 80,
+            down_count: 20,
+            up_ratio: Some(0.8),
+            avg_pct_chg: Some(2.0),
+            median_pct_chg: Some(2.0),
+            strong_up_pct: Some(30.0),
+            strong_down_pct: Some(0.0),
+            above_ma20_pct: Some(80.0),
+            limit_up_count: 100,
+            limit_down_count: 0,
+            broken_limit_count: 0,
+            seal_rate: Some(1.0),
+            max_board: 10,
+            promo_rate: None,
+            prev_limit_up_premium: None,
+            csi300_index_score: Some(9.0),
+            cn2000_index_score: Some(9.0),
+        };
+        let live = resolve_command_environment(
+            temp.path(),
+            pick_date,
+            &method,
+            "",
+            None,
+            None,
+            None,
+            || {
+                Ok(Some(MarketRegimeInputs {
+                    trade_date: pick_date,
+                    facts,
+                    limit_data_available: true,
+                    trailing_limit_stats: Vec::new(),
+                    breadth_by_date: BTreeMap::new(),
+                }))
+            },
+        )
+        .unwrap();
+        assert_eq!(live.source, "intraday_market_regime");
+        assert_eq!(live.state, "strong");
+        assert_eq!(live.interval_start, Some(pick_date));
+        assert_eq!(live.interval_end, Some(pick_date));
+        assert!(live.reason.unwrap().contains("盘中水位分"));
+
+        let manual = resolve_command_environment(
+            temp.path(),
+            pick_date,
+            &method,
+            "",
+            Some("weak".into()),
+            Some("手动".into()),
+            None,
+            || panic!("manual override must resolve before live regime"),
+        )
+        .unwrap();
+        assert_eq!(manual.source, "manual_override");
+        assert_eq!(manual.state, "weak");
+        assert_eq!(manual.reason.as_deref(), Some("手动"));
+        assert!(!temp.path().join("environment/daily").exists());
+    }
+
+    #[test]
+    fn intraday_source_flag_is_available_for_screen_run_and_show() {
+        for command in ["screen", "run", "show"] {
+            let cli = Cli::try_parse_from([
+                "stock-select-rs",
+                command,
+                "--intraday",
+                "--intraday-source",
+                "TDXRS",
+            ])
+            .unwrap();
+            let method = match cli.command {
+                Commands::Screen(args) => args.method,
+                Commands::Run(args) => args.method,
+                Commands::Show(args) => args.run.method,
+                _ => unreachable!(),
+            };
+            assert_eq!(method.intraday_source, Some(IntradaySourceKind::Tdx));
         }
     }
 
     #[test]
-    fn recompute_with_factor_export_uses_streaming_screen_for_all_methods() {
-        for method in [Method::B2, Method::Scm, Method::Pbm] {
-            assert!(
-                should_use_streaming_screen(&screen_request(method, true)),
-                "method={method:?}"
-            );
-            assert!(
-                !should_use_streaming_screen(&screen_request(method, false)),
-                "method={method:?}"
-            );
-        }
+    fn prepared_market_environment_loader_receives_requested_method() {
+        let temp = tempfile::tempdir().unwrap();
+        let pick_date = NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+        let mut loader_method = None;
+
+        let resolved = resolve_prepared_market_environment_with_loader(
+            temp.path(),
+            pick_date,
+            Method::Scm,
+            |_runtime_root, method| {
+                loader_method = Some(method);
+                Ok(Some(PreparedSelectionCache {
+                    candidate_rows: Vec::new(),
+                    market_state_by_date: BTreeMap::new(),
+                    pick_date_market_state: Some("strong".to_string()),
+                    db_data_gaps: BTreeMap::new(),
+                }))
+            },
+        )
+        .unwrap();
+
+        assert_eq!(loader_method, Some(Method::Scm));
+        assert_eq!(resolved.state, "strong");
+        assert_eq!(resolved.source, "prepared_market_state");
+        assert_eq!(resolved.interval_start, Some(pick_date));
     }
 
     #[test]
@@ -1013,6 +1284,7 @@ mod tests {
                 method: MethodArgs {
                     method: Method::Pbm,
                     intraday: false,
+                    intraday_source: None,
                 },
                 runtime_root: Some(runtime_root.to_path_buf()),
                 duckdb_path: Some("fixture.duckdb".to_string()),
@@ -1028,6 +1300,7 @@ mod tests {
                 record: false,
                 record_window_trading_days: None,
                 recompute: false,
+                prepared_cache: PreparedCacheWriteArgs::default(),
             },
             limit: Some(5),
             format: DisplayOutputFormat::Tsv,
@@ -1108,5 +1381,52 @@ mod tests {
 
         let record = std::fs::read_to_string(runtime_root.join("record.csv")).unwrap();
         assert!(record.contains("002384.SZ,东山精密,b2,2026-07-03,1,1"));
+    }
+
+    #[test]
+    fn cli_parses_prepared_cache_write_flags_on_screen_run_and_show() {
+        let screen = Cli::try_parse_from([
+            "stock-select-rs",
+            "screen",
+            "--no-write-prepared-cache",
+            "--recompute",
+        ])
+        .unwrap();
+        match screen.command {
+            Commands::Screen(args) => {
+                assert!(args.recompute);
+                assert_eq!(args.prepared_cache.cli_override(), Some(false));
+            }
+            other => panic!("expected screen command, got {other:?}"),
+        }
+
+        let run =
+            Cli::try_parse_from(["stock-select-rs", "run", "--no-write-prepared-cache"]).unwrap();
+        match run.command {
+            Commands::Run(args) => {
+                assert!(!args.recompute);
+                assert_eq!(args.prepared_cache.cli_override(), Some(false));
+            }
+            other => panic!("expected run command, got {other:?}"),
+        }
+
+        let show =
+            Cli::try_parse_from(["stock-select-rs", "show", "--write-prepared-cache"]).unwrap();
+        match show.command {
+            Commands::Show(args) => {
+                assert_eq!(args.run.prepared_cache.cli_override(), Some(true));
+            }
+            other => panic!("expected show command, got {other:?}"),
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "stock-select-rs",
+                "run",
+                "--write-prepared-cache",
+                "--no-write-prepared-cache",
+            ])
+            .is_err()
+        );
     }
 }

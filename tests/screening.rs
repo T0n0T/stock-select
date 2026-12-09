@@ -60,6 +60,37 @@ fn screen_skips_prepared_cache_write_when_disabled() {
 }
 
 #[test]
+fn screen_recompute_does_not_write_prepared_cache_when_disabled() {
+    let temp = tempfile::tempdir().unwrap();
+    let pick_date = NaiveDate::from_ymd_opt(2026, 5, 3).unwrap();
+    let request = ScreenRequest {
+        method: Method::B2,
+        pick_date,
+        runtime_root: temp.path().to_path_buf(),
+        duckdb_path: "fixture.duckdb".to_string(),
+        recompute: true,
+        write_prepared_cache: false,
+        pool_source: PoolSource::TurnoverTop,
+        pool_file: None,
+        export_factors: false,
+        environment_state: None,
+    };
+
+    let output_path = run_screen_with_loader(request, |_duckdb_path, _start, _end| {
+        Ok(vec![
+            market_row(1, 10.0, 100.0),
+            market_row(2, 10.1, 90.0),
+            market_row(3, 10.6, 120.0),
+        ])
+    })
+    .unwrap();
+
+    assert!(output_path.exists());
+    assert!(!prepared_cache_data_path(temp.path(), pick_date).exists());
+    assert!(!prepared_cache_meta_path(temp.path(), pick_date).exists());
+}
+
+#[test]
 fn screen_loads_market_rows_writes_prepared_cache_and_candidate_file() {
     let temp = tempfile::tempdir().unwrap();
     let pick_date = NaiveDate::from_ymd_opt(2026, 5, 3).unwrap();
@@ -2378,6 +2409,75 @@ fn intraday_screen_writes_intraday_prepared_cache_without_overwriting_eod_cache(
     .unwrap();
     assert_eq!(prepared.last().unwrap().trade_date, pick_date);
     assert_eq!(prepared.last().unwrap().close, 10.6);
+}
+
+#[test]
+fn intraday_screen_skips_prepared_cache_write_when_disabled() {
+    let temp = tempfile::tempdir().unwrap();
+    let pick_date = NaiveDate::from_ymd_opt(2026, 5, 25).unwrap();
+    let previous_trade_date = NaiveDate::from_ymd_opt(2026, 5, 24).unwrap();
+    let provider = StaticRtKProvider::new([
+        ("*.SH", vec![]),
+        (
+            "*.SZ",
+            vec![RawRtKRow::from_value(serde_json::json!({
+                "ts_code": "000001.SZ",
+                "name": "平安银行",
+                "open": 10.2,
+                "high": 10.8,
+                "low": 10.1,
+                "close": 10.6,
+                "vol": 130000.0,
+                "amount": 1390000.0,
+                "trade_time": "14:59:59"
+            }))],
+        ),
+        ("*.BJ", vec![]),
+    ]);
+
+    let output_path = run_intraday_screen_with_provider(
+        ScreenRequest {
+            method: Method::B2,
+            pick_date,
+            runtime_root: temp.path().to_path_buf(),
+            duckdb_path: "fixture.duckdb".to_string(),
+            recompute: true,
+            write_prepared_cache: false,
+            pool_source: PoolSource::TurnoverTop,
+            pool_file: None,
+            export_factors: false,
+            environment_state: None,
+        },
+        &provider,
+        "15:00:00",
+        |_duckdb_path, _start, _end| {
+            Ok(vec![MarketRow {
+                ts_code: "000001.SZ".to_string(),
+                trade_date: previous_trade_date,
+                open: 10.0,
+                high: 10.3,
+                low: 9.9,
+                close: 10.1,
+                vol: 1000.0,
+                turnover_rate: Some(1.0),
+                adj_factor: None,
+                db_factors: Default::default(),
+            }])
+        },
+    )
+    .unwrap();
+
+    assert!(output_path.exists());
+    assert!(
+        !prepared_cache_paths(temp.path(), pick_date, true)
+            .data_path
+            .exists()
+    );
+    assert!(
+        !prepared_cache_paths(temp.path(), pick_date, true)
+            .meta_path
+            .exists()
+    );
 }
 
 #[test]

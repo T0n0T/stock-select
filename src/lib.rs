@@ -1,6 +1,7 @@
 pub mod cache;
 pub mod config;
 pub mod context;
+pub mod data;
 pub mod db;
 pub mod display;
 pub mod engine;

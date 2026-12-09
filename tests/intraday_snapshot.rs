@@ -399,7 +399,12 @@ fn build_intraday_market_rows_derives_live_macd_from_period_state_with_qfq_price
         period_count: 100,
     }];
 
-    let rows = build_intraday_market_rows_with_macd_states(history, &snapshot, trade_date, &states);
+    let rows = build_intraday_market_rows_with_macd_states(
+        history.clone(),
+        &snapshot,
+        trade_date,
+        &states,
+    );
 
     let snapshot_row = rows
         .iter()
@@ -411,6 +416,23 @@ fn build_intraday_market_rows_derives_live_macd_from_period_state_with_qfq_price
     assert!((snapshot_row.db_factors["macd_daily_dea"] - live.dea).abs() < 1e-12);
     assert!((snapshot_row.db_factors["macd_daily_hist"] - live.hist).abs() < 1e-12);
     assert_eq!(snapshot_row.db_factors["macd_daily_period_count"], 101.0);
+
+    let mut db_history = history;
+    db_history[0].adj_factor = Some(142.0);
+    db_history[0]
+        .db_factors
+        .insert("_source_close_qfq".into(), 12.0);
+    let rows =
+        build_intraday_market_rows_with_macd_states(db_history, &snapshot, trade_date, &states);
+    let live_row = rows
+        .iter()
+        .find(|row| row.trade_date == trade_date)
+        .unwrap();
+    let expected_price = 5.3 * (12.0 / 10.0);
+    let expected_dea = derive_live_macd_from_period_state(&states[0], expected_price).dea;
+    assert_eq!(live_row.adj_factor, Some(142.0));
+    assert!((live_row.db_factors["intraday_price_live_qfq"] - expected_price).abs() < 1e-12);
+    assert!((live_row.db_factors["macd_daily_dea"] - expected_dea).abs() < 1e-12);
 }
 
 #[test]

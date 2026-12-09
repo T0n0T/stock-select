@@ -1,6 +1,8 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use chrono::NaiveDate;
+use stock_cache::calc::czsc::OhlcBar;
 
 use super::client::{DuckDbConnection, DuckDbParameter, open_duckdb, quack_text_literal};
 use super::mapper::{
@@ -8,14 +10,19 @@ use super::mapper::{
     db_native_pick_date_factor_columns, merge_pick_date_extras, merge_previous_month_macd,
     merge_sw_l2_extras, optional_f64, optional_option_f64,
 };
+use super::preflight::preflight_db_native_load;
 use super::sql::{
-    DB_NATIVE_DAILY_WINDOW_QUERY, DB_NATIVE_PREVIOUS_MONTH_MACD_QUERY,
-    DB_NATIVE_SW_L2_EXTRAS_QUERY, INDEX_HISTORY_QUERY, PREVIOUS_TRADE_DATE_QUERY,
-    STOCK_BASIC_INFO_QUERY, STOCK_PERIOD_MACD_STATE_QUERY, SW_L2_INDUSTRY_QUERY,
-    StockCacheQueryBuilder,
+    CACHE_TRADE_CALENDAR_QUERY, DB_NATIVE_DAILY_WINDOW_QUERY, DB_NATIVE_PREVIOUS_MONTH_MACD_QUERY,
+    DB_NATIVE_SW_L2_EXTRAS_QUERY, EMPTY_DAILY_MACD_DEA_ASOF_RELATION, INDEX_HISTORY_QUERY,
+    PREVIOUS_TRADE_DATE_QUERY, STOCK_BASIC_INFO_QUERY, STOCK_DAILY_MACD_DEA_PCTILE_QUERY,
+    STOCK_PERIOD_MACD_STATE_QUERY, STOCK_QFQ_OHLC_HISTORY_QUERY, STOCK_RAW_CLOSES_QUERY,
+    STOCK_TRADE_CALENDAR_QUERY, SW_L2_INDUSTRY_QUERY, StockCacheQueryBuilder,
 };
 use crate::config::resolve_db_check_tables;
-use super::preflight::preflight_db_native_load;
+use crate::environment::market_regime::{
+    IntradayRegimeBaseline, MarketRegimeInputs, load_intraday_regime_baseline_from_duckdb,
+    load_market_regime_inputs_series_from_duckdb,
+};
 use crate::intraday::MacdPeriodState;
 use crate::model::{DbDataGap, InstrumentInfo, MarketDataset, MarketRow};
 
@@ -60,11 +67,54 @@ pub trait MarketDataSource {
 
     fn resolve_previous_trade_date(&self, trade_date: NaiveDate) -> anyhow::Result<NaiveDate>;
 
+    fn fetch_trade_calendar(&self) -> anyhow::Result<Vec<NaiveDate>> {
+        Ok(Vec::new())
+    }
+
+    fn fetch_stock_qfq_ohlc_history(
+        &self,
+        _symbols: &[String],
+        _before_date: NaiveDate,
+    ) -> anyhow::Result<BTreeMap<String, Vec<OhlcBar>>> {
+        Ok(BTreeMap::new())
+    }
+
+    fn fetch_stock_raw_closes(
+        &self,
+        _symbols: &[String],
+        _start_date: NaiveDate,
+        _end_date: NaiveDate,
+    ) -> anyhow::Result<Vec<(String, NaiveDate, f64)>> {
+        Ok(Vec::new())
+    }
+
     fn fetch_stock_period_macd_states(
         &self,
         symbols: &[String],
         pick_date: NaiveDate,
     ) -> anyhow::Result<Vec<MacdPeriodState>>;
+
+    fn fetch_daily_macd_dea_pctiles(
+        &self,
+        _targets: &[(String, f64)],
+        _pick_date: NaiveDate,
+    ) -> anyhow::Result<BTreeMap<String, f64>> {
+        Ok(BTreeMap::new())
+    }
+
+    fn fetch_eod_market_regime_inputs(
+        &self,
+        _pick_date: NaiveDate,
+    ) -> anyhow::Result<Option<MarketRegimeInputs>> {
+        Ok(None)
+    }
+
+    fn fetch_intraday_market_regime_baseline(
+        &self,
+        _previous_trade_date: NaiveDate,
+    ) -> anyhow::Result<Option<IntradayRegimeBaseline>> {
+        Ok(None)
+    }
 }
 
 pub struct MarketRepository {
@@ -76,6 +126,12 @@ impl MarketRepository {
         Self {
             duckdb_path: duckdb_path.to_string(),
         }
+    }
+
+    fn has_trade_calendar(&self) -> anyhow::Result<bool> {
+        Ok(!open_duckdb(&self.duckdb_path)?
+            .table_columns("cache_trade_calendar")?
+            .is_empty())
     }
 }
 
@@ -136,6 +192,89 @@ impl MarketDataSource for MarketRepository {
         resolve_previous_trade_date(&self.duckdb_path, trade_date)
     }
 
+    fn fetch_trade_calendar(&self) -> anyhow::Result<Vec<NaiveDate>> {
+        let query = if self.has_trade_calendar()? {
+            CACHE_TRADE_CALENDAR_QUERY
+        } else {
+            STOCK_TRADE_CALENDAR_QUERY
+        };
+        open_duckdb(&self.duckdb_path)?.query_map(query, &[], |row| row.try_get("trade_date"))
+    }
+
+    fn fetch_stock_qfq_ohlc_history(
+        &self,
+        symbols: &[String],
+        before_date: NaiveDate,
+    ) -> anyhow::Result<BTreeMap<String, Vec<OhlcBar>>> {
+        let mut history = BTreeMap::<String, Vec<OhlcBar>>::new();
+        if symbols.is_empty() {
+            return Ok(history);
+        }
+        let columns = open_duckdb(&self.duckdb_path)?.table_columns("stock_stk_factor_pro")?;
+        if !["open_qfq", "high_qfq", "low_qfq", "close_qfq"]
+            .iter()
+            .all(|column| columns.contains(*column))
+        {
+            return Ok(history);
+        }
+        let calendar_join = if self.has_trade_calendar()? {
+            "INNER JOIN cache_trade_calendar c ON c.trade_date = s.trade_date"
+        } else {
+            ""
+        };
+        let query = STOCK_QFQ_OHLC_HISTORY_QUERY.replace("{calendar_join}", calendar_join);
+        open_duckdb(&self.duckdb_path)?.query_for_each(
+            &query,
+            &[
+                DuckDbParameter::TextList(symbols.to_vec()),
+                DuckDbParameter::Date(before_date),
+            ],
+            |row| {
+                Ok((
+                    row.try_get::<String>("ts_code")?,
+                    OhlcBar {
+                        trade_date: row.try_get("trade_date")?,
+                        open: optional_option_f64(&row, "open_qfq")?,
+                        high: optional_option_f64(&row, "high_qfq")?,
+                        low: optional_option_f64(&row, "low_qfq")?,
+                        close: optional_option_f64(&row, "close_qfq")?,
+                    },
+                ))
+            },
+            |(code, bar)| {
+                history.entry(code).or_default().push(bar);
+                Ok(())
+            },
+        )?;
+        Ok(history)
+    }
+
+    fn fetch_stock_raw_closes(
+        &self,
+        symbols: &[String],
+        start_date: NaiveDate,
+        end_date: NaiveDate,
+    ) -> anyhow::Result<Vec<(String, NaiveDate, f64)>> {
+        if symbols.is_empty() {
+            return Ok(Vec::new());
+        }
+        open_duckdb(&self.duckdb_path)?.query_map(
+            STOCK_RAW_CLOSES_QUERY,
+            &[
+                DuckDbParameter::TextList(symbols.to_vec()),
+                DuckDbParameter::Date(start_date),
+                DuckDbParameter::Date(end_date),
+            ],
+            |row| {
+                Ok((
+                    row.try_get("ts_code")?,
+                    row.try_get("trade_date")?,
+                    row.try_get("close")?,
+                ))
+            },
+        )
+    }
+
     fn fetch_stock_period_macd_states(
         &self,
         symbols: &[String],
@@ -143,6 +282,85 @@ impl MarketDataSource for MarketRepository {
     ) -> anyhow::Result<Vec<MacdPeriodState>> {
         fetch_stock_period_macd_states(&self.duckdb_path, symbols, pick_date)
     }
+
+    fn fetch_daily_macd_dea_pctiles(
+        &self,
+        targets: &[(String, f64)],
+        pick_date: NaiveDate,
+    ) -> anyhow::Result<BTreeMap<String, f64>> {
+        if targets.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let client = open_duckdb(&self.duckdb_path)?;
+        query_daily_macd_dea_pctiles(&client, targets, pick_date)
+    }
+
+    fn fetch_eod_market_regime_inputs(
+        &self,
+        pick_date: NaiveDate,
+    ) -> anyhow::Result<Option<MarketRegimeInputs>> {
+        fetch_eod_market_regime_inputs(&self.duckdb_path, pick_date)
+    }
+
+    fn fetch_intraday_market_regime_baseline(
+        &self,
+        previous_trade_date: NaiveDate,
+    ) -> anyhow::Result<Option<IntradayRegimeBaseline>> {
+        if self.duckdb_path.trim().is_empty() {
+            return Ok(None);
+        }
+        let client = open_duckdb(&self.duckdb_path)?;
+        load_intraday_regime_baseline_from_duckdb(&client, previous_trade_date).map(Some)
+    }
+}
+
+pub(super) fn query_daily_macd_dea_pctiles(
+    client: &DuckDbConnection,
+    targets: &[(String, f64)],
+    pick_date: NaiveDate,
+) -> anyhow::Result<BTreeMap<String, f64>> {
+    if targets.is_empty()
+        || !client
+            .table_columns("stock_stk_factor_pro")?
+            .contains("macd_dea_qfq")
+    {
+        return Ok(BTreeMap::new());
+    }
+    let columns = client.table_columns("calc_daily_indicators")?;
+    let query = if [
+        "ts_code",
+        "trade_date",
+        "source_dataset",
+        "calc_version",
+        "daily_macd_dea_asof",
+    ]
+    .iter()
+    .all(|column| columns.contains(*column))
+    {
+        Cow::Borrowed(STOCK_DAILY_MACD_DEA_PCTILE_QUERY)
+    } else {
+        Cow::Owned(
+            STOCK_DAILY_MACD_DEA_PCTILE_QUERY
+                .replace("calc_daily_indicators", EMPTY_DAILY_MACD_DEA_ASOF_RELATION),
+        )
+    };
+    let (symbols, values) = targets.iter().cloned().unzip();
+    client
+        .query_map(
+            &query,
+            &[
+                DuckDbParameter::TextList(symbols),
+                DuckDbParameter::FloatList(values),
+                DuckDbParameter::Date(pick_date),
+            ],
+            |row| {
+                Ok((
+                    row.try_get("ts_code")?,
+                    row.try_get("macd_daily_dea_pctile")?,
+                ))
+            },
+        )
+        .map(|rows| rows.into_iter().collect())
 }
 
 pub(crate) fn fetch_db_native_daily_window(
@@ -396,8 +614,24 @@ pub(crate) fn fetch_index_history(
     end_date: NaiveDate,
 ) -> anyhow::Result<Vec<MarketRow>> {
     let client = open_duckdb(duckdb_path)?;
+    query_index_history(&client, ts_code, start_date, end_date)
+}
+
+pub(super) fn query_index_history(
+    client: &DuckDbConnection,
+    ts_code: &str,
+    start_date: NaiveDate,
+    end_date: NaiveDate,
+) -> anyhow::Result<Vec<MarketRow>> {
+    let query = if client.table_columns("daily_index")?.is_empty()
+        && !client.table_columns("index_idx_factor_pro")?.is_empty()
+    {
+        Cow::Owned(INDEX_HISTORY_QUERY.replace("FROM daily_index", "FROM index_idx_factor_pro"))
+    } else {
+        Cow::Borrowed(INDEX_HISTORY_QUERY)
+    };
     client.query_map(
-        INDEX_HISTORY_QUERY,
+        &query,
         &[
             DuckDbParameter::Text(ts_code.to_string()),
             DuckDbParameter::Date(start_date),
@@ -476,6 +710,18 @@ pub(crate) fn fetch_instrument_info(
         }
     }
     Ok(instruments)
+}
+
+pub(crate) fn fetch_eod_market_regime_inputs(
+    duckdb_path: &str,
+    pick_date: NaiveDate,
+) -> anyhow::Result<Option<MarketRegimeInputs>> {
+    if duckdb_path.trim().is_empty() {
+        return Ok(None);
+    }
+    let client = open_duckdb(duckdb_path)?;
+    let mut series = load_market_regime_inputs_series_from_duckdb(&client, pick_date, pick_date)?;
+    Ok(series.pop())
 }
 
 pub(crate) fn clean_optional_text(value: Option<String>) -> Option<String> {

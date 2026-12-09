@@ -3,6 +3,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 pub const STOCK_SELECT_DB_CHECK_ENV: &str = "STOCK_SELECT_DB_CHECK";
+pub const STOCK_SELECT_WRITE_PREPARED_CACHE_ENV: &str = "STOCK_SELECT_WRITE_PREPARED_CACHE";
 
 pub const DB_CHECK_CORE_TABLES: &[&str] = &["stock_stk_factor_pro"];
 
@@ -110,6 +111,44 @@ pub fn resolve_db_check_tables_from_sources(
         }
     }
     Ok(strict_tables)
+}
+
+pub fn resolve_write_prepared_cache(
+    cli_override: Option<bool>,
+    default_value: bool,
+) -> anyhow::Result<bool> {
+    let env_value = env::var(STOCK_SELECT_WRITE_PREPARED_CACHE_ENV).ok();
+    let dotenv = std::fs::read_to_string(".env").unwrap_or_default();
+    resolve_write_prepared_cache_from_sources(
+        cli_override,
+        env_value.as_deref(),
+        &dotenv,
+        default_value,
+    )
+}
+
+pub fn resolve_write_prepared_cache_from_sources(
+    cli_override: Option<bool>,
+    env_value: Option<&str>,
+    dotenv_content: &str,
+    default_value: bool,
+) -> anyhow::Result<bool> {
+    if let Some(value) = cli_override {
+        return Ok(value);
+    }
+    let Some(raw) = resolve_config_value_from(
+        None,
+        env_value,
+        dotenv_content,
+        STOCK_SELECT_WRITE_PREPARED_CACHE_ENV,
+    ) else {
+        return Ok(default_value);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" => Ok(true),
+        "false" | "0" => Ok(false),
+        _ => anyhow::bail!("{STOCK_SELECT_WRITE_PREPARED_CACHE_ENV} must be true, false, 1 or 0"),
+    }
 }
 
 pub fn resolve_duckdb_path_from_env(cli_duckdb_path: Option<&str>) -> Result<String, ConfigError> {

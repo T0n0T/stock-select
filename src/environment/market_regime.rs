@@ -21,6 +21,7 @@ use crate::environment::sentiment_cycle::{
 
 pub const MIN_PROMO_POOL: usize = 10;
 pub const WEAK_VETO_SCORE_THRESHOLD: f64 = 45.0;
+pub(crate) const REGIME_INDEX_CODES: [&str; 2] = ["000300.SH", "399303.SZ"];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DailyMarketFacts {
@@ -56,6 +57,206 @@ pub struct MarketEnvScore {
     pub compat_env: String,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct MarketRegimeInputs {
+    pub trade_date: NaiveDate,
+    pub facts: DailyMarketFacts,
+    pub limit_data_available: bool,
+    pub trailing_limit_stats: Vec<DailyLimitStats>,
+    pub breadth_by_date: BTreeMap<NaiveDate, MarketBreadth>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IntradayRegimeBaseline {
+    pub previous_trade_date: NaiveDate,
+    pub trailing_breadth: BTreeMap<NaiveDate, MarketBreadth>,
+    pub trailing_limit_stats: Vec<DailyLimitStats>,
+    pub prev_limit_up_boards: BTreeMap<String, u32>,
+    pub csi300_history: Vec<(NaiveDate, f64)>,
+    pub cn2000_history: Vec<(NaiveDate, f64)>,
+    pub st_codes: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IntradayRegimeQuote {
+    pub ts_code: String,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    pub pre_close: f64,
+    pub above_ma20: Option<bool>,
+    pub is_st: bool,
+}
+
+impl IntradayRegimeQuote {
+    fn pct_change(&self) -> Option<f64> {
+        let pct = (self.close - self.pre_close) / self.pre_close * 100.0;
+        (self.close > 0.0 && self.pre_close.is_finite() && self.pre_close > 0.0 && pct.is_finite())
+            .then_some(pct)
+    }
+
+    fn price_limit_fraction(&self) -> f64 {
+        if self.ts_code.ends_with(".BJ") {
+            0.30
+        } else if ["300", "301", "688", "689"]
+            .iter()
+            .any(|p| self.ts_code.starts_with(p))
+        {
+            0.20
+        } else if self.is_st {
+            0.05
+        } else {
+            0.10
+        }
+    }
+}
+
+pub fn build_intraday_market_regime_inputs(
+    pick_date: NaiveDate,
+    baseline: &IntradayRegimeBaseline,
+    quotes: &[IntradayRegimeQuote],
+    live_indices: &BTreeMap<String, f64>,
+) -> Option<MarketRegimeInputs> {
+    if pick_date <= baseline.previous_trade_date || quotes.len() < MIN_BREADTH_SAMPLE {
+        return None;
+    }
+
+    let mut pct_changes = Vec::with_capacity(quotes.len());
+    let mut today_limit_codes = BTreeSet::new();
+    let mut prev_limit_changes = Vec::new();
+    let mut up_count = 0;
+    let mut down_count = 0;
+    let mut strong_up = 0;
+    let mut strong_down = 0;
+    let mut above_ma20 = 0;
+    let mut ma20_count = 0;
+    let mut limit_down_count = 0;
+    let mut broken_limit_count = 0;
+    let mut max_board = 0;
+    for quote in quotes {
+        let Some(pct) = quote.pct_change() else {
+            continue;
+        };
+        pct_changes.push(pct);
+        up_count += usize::from(pct > 0.0);
+        down_count += usize::from(pct < 0.0);
+        strong_up += usize::from(pct >= 3.0 - 1e-10);
+        strong_down += usize::from(pct <= -3.0 + 1e-10);
+        if let Some(above) = quote.above_ma20 {
+            ma20_count += 1;
+            above_ma20 += usize::from(above);
+        }
+
+        let fraction = quote.price_limit_fraction();
+        let limit_up_price = round2(quote.pre_close * (1.0 + fraction)) - 0.005;
+        let limit_down_price = round2(quote.pre_close * (1.0 - fraction)) + 0.005;
+        let previous_board = baseline.prev_limit_up_boards.get(&quote.ts_code);
+        if previous_board.is_some() {
+            prev_limit_changes.push(pct);
+        }
+        if quote.close >= limit_up_price {
+            today_limit_codes.insert(quote.ts_code.clone());
+            max_board = max_board.max(previous_board.copied().unwrap_or(0) + 1);
+        } else if quote.high >= limit_up_price && quote.close < quote.high {
+            broken_limit_count += 1;
+        }
+        limit_down_count += usize::from(
+            pct <= LIMIT_DOWN_PCT_THRESHOLD + 1e-10
+                || (quote.is_st && quote.close <= limit_down_price),
+        );
+    }
+
+    let total_count = pct_changes.len();
+    if total_count < MIN_BREADTH_SAMPLE {
+        return None;
+    }
+    let n = total_count as f64;
+    pct_changes.sort_unstable_by(f64::total_cmp);
+    let median = (pct_changes[(total_count - 1) / 2] + pct_changes[total_count / 2]) / 2.0;
+    let limit_up_count = today_limit_codes.len();
+    let limit_touches = limit_up_count + broken_limit_count;
+    let previous_limit_codes = baseline.prev_limit_up_boards.keys().cloned().collect();
+    let facts = DailyMarketFacts {
+        trade_date: pick_date,
+        total_count,
+        up_count,
+        down_count,
+        up_ratio: Some(up_count as f64 / n),
+        avg_pct_chg: Some(pct_changes.iter().sum::<f64>() / n),
+        median_pct_chg: Some(median),
+        strong_up_pct: Some(strong_up as f64 / n * 100.0),
+        strong_down_pct: Some(strong_down as f64 / n * 100.0),
+        above_ma20_pct: (ma20_count > 0).then(|| above_ma20 as f64 / ma20_count as f64 * 100.0),
+        limit_up_count,
+        limit_down_count,
+        broken_limit_count,
+        seal_rate: (limit_touches > 0).then(|| limit_up_count as f64 / limit_touches as f64),
+        max_board,
+        promo_rate: compute_promo_rate(&previous_limit_codes, &today_limit_codes),
+        prev_limit_up_premium: (!prev_limit_changes.is_empty())
+            .then(|| prev_limit_changes.iter().sum::<f64>() / prev_limit_changes.len() as f64),
+        csi300_index_score: intraday_index_score(
+            &baseline.csi300_history,
+            pick_date,
+            live_indices.get(REGIME_INDEX_CODES[0]).copied(),
+        ),
+        cn2000_index_score: intraday_index_score(
+            &baseline.cn2000_history,
+            pick_date,
+            live_indices.get(REGIME_INDEX_CODES[1]).copied(),
+        ),
+    };
+    let mut trailing_limit_stats: Vec<_> = baseline
+        .trailing_limit_stats
+        .iter()
+        .rev()
+        .filter(|day| day.trade_date < pick_date)
+        .take(5)
+        .cloned()
+        .collect();
+    trailing_limit_stats.reverse();
+    trailing_limit_stats.push(DailyLimitStats {
+        trade_date: pick_date,
+        limit_up_count,
+        max_board,
+    });
+    let mut breadth_by_date = baseline.trailing_breadth.clone();
+    breadth_by_date.insert(
+        pick_date,
+        MarketBreadth {
+            total_count,
+            up_count,
+            down_count,
+            up_ratio: up_count as f64 / n,
+            limit_down_count,
+            median_pct_chg: Some(median),
+        },
+    );
+    Some(MarketRegimeInputs {
+        trade_date: pick_date,
+        facts,
+        limit_data_available: true,
+        trailing_limit_stats,
+        breadth_by_date,
+    })
+}
+
+fn intraday_index_score(
+    history: &[(NaiveDate, f64)],
+    pick_date: NaiveDate,
+    live_close: Option<f64>,
+) -> Option<f64> {
+    let mut series = history.to_vec();
+    if let Some(close) = live_close.filter(|close| close.is_finite() && *close > 0.0) {
+        series.push((pick_date, close));
+    }
+    score_index_environment_series(&series)
+        .last_key_value()
+        .map(|(_, score)| *score)
+        .or_else(|| (!history.is_empty()).then_some(0.0))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DailyMarketRegime {
     pub trade_date: NaiveDate,
@@ -65,6 +266,49 @@ pub struct DailyMarketRegime {
     pub sentiment_phase: Option<SentimentPhase>,
     pub limit_up_ratio: Option<f64>,
     pub weak_vetoed: bool,
+}
+
+/// 纯函数：根据标准化市场事实与近 5 日历史底座评估市场水位分与情绪周期。
+/// 与底层数据来源（DuckDB 盘后批量聚合或盘中实时横截面）完全解耦。
+pub fn assess_daily_market_regime(inputs: &MarketRegimeInputs) -> DailyMarketRegime {
+    let env_score = compute_market_env_score_with_availability(
+        &inputs.facts,
+        inputs.limit_data_available,
+        inputs.facts.seal_rate.is_some(),
+    );
+
+    let raw_cycle = if inputs.trailing_limit_stats.is_empty() {
+        None
+    } else {
+        assess_sentiment_cycle(
+            inputs.trade_date,
+            &inputs.trailing_limit_stats,
+            &inputs.breadth_by_date,
+        )
+    };
+
+    let (sentiment_cycle, weak_vetoed) = match raw_cycle {
+        Some(cycle) => {
+            let (adjusted, vetoed) = apply_weak_regime_veto(cycle, &env_score);
+            (Some(adjusted), vetoed)
+        }
+        None => (None, false),
+    };
+    let limit_up_ratio = sentiment_cycle.as_ref().map(|c| {
+        let denom = c.limit_up_ma5.max(1.0);
+        c.limit_up_count as f64 / denom
+    });
+    let sentiment_phase = sentiment_cycle.as_ref().map(|c| c.phase);
+
+    DailyMarketRegime {
+        trade_date: inputs.trade_date,
+        facts: inputs.facts.clone(),
+        env_score,
+        sentiment_cycle,
+        sentiment_phase,
+        limit_up_ratio,
+        weak_vetoed,
+    }
 }
 
 pub fn linear_score(value: Option<f64>, low: f64, high: f64) -> f64 {
@@ -208,16 +452,6 @@ fn table_exists(conn: &DuckDbConnection, table_name: &str) -> anyhow::Result<boo
         .is_some_and(|count| count > 0))
 }
 
-fn table_columns(conn: &DuckDbConnection, table_name: &str) -> anyhow::Result<BTreeSet<String>> {
-    let rows = conn.query_rows(
-        "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1",
-        &[DuckDbParameter::Text(table_name.to_string())],
-    )?;
-    rows.into_iter()
-        .map(|row| row.try_get::<String>("column_name"))
-        .collect::<anyhow::Result<BTreeSet<_>>>()
-}
-
 #[derive(Default)]
 struct BreadthAggRow {
     total_count: usize,
@@ -233,11 +467,250 @@ struct BreadthAggRow {
     broken_limit_data_available: bool,
 }
 
+impl BreadthAggRow {
+    fn sentiment_breadth(&self) -> MarketBreadth {
+        MarketBreadth {
+            total_count: self.total_count,
+            up_count: self.up_count,
+            down_count: self.down_count,
+            up_ratio: self.up_count as f64 / self.total_count as f64,
+            limit_down_count: self.limit_down_count,
+            median_pct_chg: self.median_pct_chg,
+        }
+    }
+}
+
+pub fn load_intraday_regime_baseline_from_duckdb(
+    conn: &DuckDbConnection,
+    previous_trade_date: NaiveDate,
+) -> anyhow::Result<IntradayRegimeBaseline> {
+    let start = previous_trade_date - Duration::days(30);
+    let trailing_breadth: BTreeMap<_, _> = if table_exists(conn, "stock_stk_factor_pro")? {
+        load_breadth(conn, start, previous_trade_date)?
+            .into_iter()
+            .rev()
+            .take(20)
+            .map(|(date, breadth)| (date, breadth.sentiment_breadth()))
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
+
+    let mut boards_by_date = BTreeMap::<NaiveDate, BTreeMap<String, u32>>::new();
+    if table_exists(conn, "stock_limit_list_ths")? {
+        for row in conn.query_rows(
+            "SELECT trade_date, ts_code, limit_type, tag FROM stock_limit_list_ths
+             WHERE trade_date BETWEEN $1 AND $2",
+            &[
+                DuckDbParameter::Date(start),
+                DuckDbParameter::Date(previous_trade_date),
+            ],
+        )? {
+            let boards = boards_by_date
+                .entry(row.try_get("trade_date")?)
+                .or_default();
+            if row.try_get::<String>("limit_type")? == "涨停池" {
+                let height = parse_board_height(row.try_get::<Option<String>>("tag")?.as_deref());
+                let board = boards.entry(row.try_get("ts_code")?).or_default();
+                *board = (*board).max(height);
+            }
+        }
+        if let (Some(&first), Some(&last)) = (
+            boards_by_date.keys().next(),
+            boards_by_date.keys().next_back(),
+        ) {
+            for &date in trailing_breadth.range(first..=last).map(|(date, _)| date) {
+                boards_by_date.entry(date).or_default();
+            }
+        }
+    }
+    let mut trailing_limit_stats: Vec<_> = boards_by_date
+        .iter()
+        .rev()
+        .take(5)
+        .map(|(&trade_date, boards)| DailyLimitStats {
+            trade_date,
+            limit_up_count: boards.len(),
+            max_board: boards.values().copied().max().unwrap_or(0),
+        })
+        .collect();
+    trailing_limit_stats.reverse();
+
+    let index_start = previous_trade_date - Duration::days(260);
+    let index_table = if table_exists(conn, "index_idx_factor_pro")? {
+        Some("index_idx_factor_pro")
+    } else if table_exists(conn, "daily_index")? {
+        Some("daily_index")
+    } else {
+        None
+    };
+    let [csi300_history, cn2000_history] = if let Some(table) = index_table {
+        load_regime_index_histories(conn, table, index_start, previous_trade_date)?
+    } else {
+        [Vec::new(), Vec::new()]
+    };
+    let st_columns = conn.table_columns("stock_basic")?;
+    let st_codes = if st_columns.contains("name") && st_columns.contains("ts_code") {
+        conn.query_map(
+            "SELECT ts_code FROM stock_basic WHERE contains(upper(name), 'ST')",
+            &[],
+            |row| row.try_get("ts_code"),
+        )?
+        .into_iter()
+        .collect()
+    } else {
+        BTreeSet::new()
+    };
+    Ok(IntradayRegimeBaseline {
+        previous_trade_date,
+        trailing_breadth,
+        trailing_limit_stats,
+        prev_limit_up_boards: boards_by_date
+            .remove(&previous_trade_date)
+            .unwrap_or_default(),
+        csi300_history,
+        cn2000_history,
+        st_codes,
+    })
+}
+
+type IndexCloseSeries = Vec<(NaiveDate, f64)>;
+
+fn load_regime_index_histories(
+    conn: &DuckDbConnection,
+    table: &str,
+    start_date: NaiveDate,
+    end_date: NaiveDate,
+) -> anyhow::Result<[IndexCloseSeries; 2]> {
+    let mut histories = [Vec::new(), Vec::new()];
+    let query = format!(
+        "SELECT ts_code, trade_date, CAST(MAX(close) AS DOUBLE) AS close
+         FROM {table}
+         WHERE ts_code IN ('000300.SH', '399303.SZ')
+           AND trade_date BETWEEN $1 AND $2 AND close IS NOT NULL AND isfinite(close)
+         GROUP BY ts_code, trade_date
+         ORDER BY trade_date, ts_code"
+    );
+    for row in conn.query_rows(
+        &query,
+        &[
+            DuckDbParameter::Date(start_date),
+            DuckDbParameter::Date(end_date),
+        ],
+    )? {
+        let code = row.try_get::<String>("ts_code")?;
+        let index = usize::from(code == REGIME_INDEX_CODES[1]);
+        histories[index].push((row.try_get("trade_date")?, row.try_get("close")?));
+    }
+    Ok(histories)
+}
+
+fn load_breadth(
+    conn: &DuckDbConnection,
+    start_date: NaiveDate,
+    end_date: NaiveDate,
+) -> anyhow::Result<BTreeMap<NaiveDate, BreadthAggRow>> {
+    let mut breadth_map = BTreeMap::new();
+    let columns = conn.table_columns("stock_stk_factor_pro")?;
+    let has_ma20_columns = ["close_qfq", "ma_qfq_20"]
+        .iter()
+        .all(|column| columns.contains(*column));
+    let has_broken_price_columns = ["pre_close", "high", "close"]
+        .iter()
+        .all(|column| columns.contains(*column));
+    let above_ma20_count_sql = if has_ma20_columns {
+        "CAST(SUM(CASE WHEN close_qfq IS NOT NULL AND ma_qfq_20 IS NOT NULL AND close_qfq > ma_qfq_20 THEN 1 ELSE 0 END) AS BIGINT)"
+    } else {
+        "CAST(0 AS BIGINT)"
+    };
+    let ma20_valid_count_sql = if has_ma20_columns {
+        "CAST(SUM(CASE WHEN close_qfq IS NOT NULL AND ma_qfq_20 IS NOT NULL THEN 1 ELSE 0 END) AS BIGINT)"
+    } else {
+        "CAST(0 AS BIGINT)"
+    };
+    let broken_count_sql = if has_broken_price_columns {
+        "CAST(SUM(CASE WHEN pre_close > 0 AND high IS NOT NULL AND close IS NOT NULL AND close < high AND high >= ROUND(pre_close * (1.0 + CASE WHEN LEFT(ts_code, 3) IN ('300','301','688','689') THEN 0.20 WHEN RIGHT(ts_code, 2) = 'BJ' THEN 0.30 ELSE 0.10 END), 2) - 0.005 THEN 1 ELSE 0 END) AS BIGINT)"
+    } else {
+        "CAST(0 AS BIGINT)"
+    };
+    let sql = format!(
+        "SELECT \
+            trade_date, \
+            CAST(COUNT(*) AS BIGINT) AS total, \
+            CAST(SUM(CASE WHEN pct_chg > 0 THEN 1 ELSE 0 END) AS BIGINT) AS up_cnt, \
+            CAST(SUM(CASE WHEN pct_chg < 0 THEN 1 ELSE 0 END) AS BIGINT) AS down_cnt, \
+            CAST(AVG(pct_chg) AS DOUBLE) AS avg_pct, \
+            CAST(MEDIAN(pct_chg) AS DOUBLE) AS med_pct, \
+            CAST(SUM(CASE WHEN pct_chg >= 3.0 THEN 1 ELSE 0 END) AS BIGINT) AS strong_up_cnt, \
+            CAST(SUM(CASE WHEN pct_chg <= -3.0 THEN 1 ELSE 0 END) AS BIGINT) AS strong_down_cnt, \
+            CAST(SUM(CASE WHEN pct_chg <= {LIMIT_DOWN_PCT_THRESHOLD} THEN 1 ELSE 0 END) AS BIGINT) AS ld_cnt, \
+            {above_ma20_count_sql} AS above_ma20_cnt, \
+            {ma20_valid_count_sql} AS ma20_valid_cnt, \
+            {broken_count_sql} AS broken_cnt \
+         FROM stock_stk_factor_pro \
+         WHERE trade_date >= $1 AND trade_date <= $2 AND pct_chg IS NOT NULL AND isfinite(pct_chg) \
+         GROUP BY trade_date \
+         ORDER BY trade_date"
+    );
+    for row in conn.query_rows(
+        &sql,
+        &[
+            DuckDbParameter::Date(start_date),
+            DuckDbParameter::Date(end_date),
+        ],
+    )? {
+        let trade_date = row.try_get::<NaiveDate>("trade_date")?;
+        let total = row.try_get::<i64>("total")?.max(0) as usize;
+        if total < MIN_BREADTH_SAMPLE {
+            continue;
+        }
+        let up_count = row.try_get::<i64>("up_cnt")?.max(0) as usize;
+        let down_count = row.try_get::<i64>("down_cnt")?.max(0) as usize;
+        let strong_up_cnt = row.try_get::<i64>("strong_up_cnt")?.max(0) as usize;
+        let strong_down_cnt = row.try_get::<i64>("strong_down_cnt")?.max(0) as usize;
+        let limit_down_count = row.try_get::<i64>("ld_cnt")?.max(0) as usize;
+        let above_ma20_cnt = row.try_get::<i64>("above_ma20_cnt")?.max(0) as usize;
+        let ma20_valid_cnt = row.try_get::<i64>("ma20_valid_cnt")?.max(0) as usize;
+        let broken_limit_count = row.try_get::<i64>("broken_cnt")?.max(0) as usize;
+        breadth_map.insert(
+            trade_date,
+            BreadthAggRow {
+                total_count: total,
+                up_count,
+                down_count,
+                avg_pct_chg: row
+                    .try_get::<Option<f64>>("avg_pct")?
+                    .filter(|value| value.is_finite()),
+                median_pct_chg: row
+                    .try_get::<Option<f64>>("med_pct")?
+                    .filter(|value| value.is_finite()),
+                strong_up_pct: Some(strong_up_cnt as f64 / total as f64 * 100.0),
+                strong_down_pct: Some(strong_down_cnt as f64 / total as f64 * 100.0),
+                limit_down_count,
+                above_ma20_pct: (ma20_valid_cnt > 0)
+                    .then(|| above_ma20_cnt as f64 / ma20_valid_cnt as f64 * 100.0),
+                broken_limit_count,
+                broken_limit_data_available: has_broken_price_columns,
+            },
+        );
+    }
+    Ok(breadth_map)
+}
+
 pub fn assess_market_regime_series_from_duckdb(
     conn: &DuckDbConnection,
     start_date: NaiveDate,
     end_date: NaiveDate,
 ) -> anyhow::Result<Vec<DailyMarketRegime>> {
+    let series = load_market_regime_inputs_series_from_duckdb(conn, start_date, end_date)?;
+    Ok(series.iter().map(assess_daily_market_regime).collect())
+}
+
+pub fn load_market_regime_inputs_series_from_duckdb(
+    conn: &DuckDbConnection,
+    start_date: NaiveDate,
+    end_date: NaiveDate,
+) -> anyhow::Result<Vec<MarketRegimeInputs>> {
     if end_date < start_date {
         return Ok(Vec::new());
     }
@@ -249,92 +722,11 @@ pub fn assess_market_regime_series_from_duckdb(
     let index_lookback_start = start_date - Duration::days(260);
 
     // 1. Batch aggregate daily breadth, above_ma20_pct, strong_down_pct & broken_limit_count
-    let mut breadth_map: BTreeMap<NaiveDate, BreadthAggRow> = BTreeMap::new();
-    if has_factor_pro {
-        let columns = table_columns(conn, "stock_stk_factor_pro")?;
-        let has_ma20_columns = ["close_qfq", "ma_qfq_20"]
-            .iter()
-            .all(|column| columns.contains(*column));
-        let has_broken_price_columns = ["pre_close", "high", "close"]
-            .iter()
-            .all(|column| columns.contains(*column));
-        let above_ma20_count_sql = if has_ma20_columns {
-            "CAST(SUM(CASE WHEN close_qfq IS NOT NULL AND ma_qfq_20 IS NOT NULL AND close_qfq > ma_qfq_20 THEN 1 ELSE 0 END) AS BIGINT)"
-        } else {
-            "CAST(0 AS BIGINT)"
-        };
-        let ma20_valid_count_sql = if has_ma20_columns {
-            "CAST(SUM(CASE WHEN close_qfq IS NOT NULL AND ma_qfq_20 IS NOT NULL THEN 1 ELSE 0 END) AS BIGINT)"
-        } else {
-            "CAST(0 AS BIGINT)"
-        };
-        let broken_count_sql = if has_broken_price_columns {
-            "CAST(SUM(CASE WHEN pre_close > 0 AND high IS NOT NULL AND close IS NOT NULL AND close < high AND high >= ROUND(pre_close * (1.0 + CASE WHEN LEFT(ts_code, 3) IN ('300','301','688','689') THEN 0.20 WHEN RIGHT(ts_code, 2) = 'BJ' THEN 0.30 ELSE 0.10 END), 2) - 0.005 THEN 1 ELSE 0 END) AS BIGINT)"
-        } else {
-            "CAST(0 AS BIGINT)"
-        };
-        let sql = format!(
-            "SELECT \
-                trade_date, \
-                CAST(COUNT(*) AS BIGINT) AS total, \
-                CAST(SUM(CASE WHEN pct_chg > 0 THEN 1 ELSE 0 END) AS BIGINT) AS up_cnt, \
-                CAST(SUM(CASE WHEN pct_chg < 0 THEN 1 ELSE 0 END) AS BIGINT) AS down_cnt, \
-                CAST(AVG(pct_chg) AS DOUBLE) AS avg_pct, \
-                CAST(MEDIAN(pct_chg) AS DOUBLE) AS med_pct, \
-                CAST(SUM(CASE WHEN pct_chg >= 3.0 THEN 1 ELSE 0 END) AS BIGINT) AS strong_up_cnt, \
-                CAST(SUM(CASE WHEN pct_chg <= -3.0 THEN 1 ELSE 0 END) AS BIGINT) AS strong_down_cnt, \
-                CAST(SUM(CASE WHEN pct_chg <= {LIMIT_DOWN_PCT_THRESHOLD} THEN 1 ELSE 0 END) AS BIGINT) AS ld_cnt, \
-                {above_ma20_count_sql} AS above_ma20_cnt, \
-                {ma20_valid_count_sql} AS ma20_valid_cnt, \
-                {broken_count_sql} AS broken_cnt \
-             FROM stock_stk_factor_pro \
-             WHERE trade_date >= $1 AND trade_date <= $2 AND pct_chg IS NOT NULL AND isfinite(pct_chg) \
-             GROUP BY trade_date \
-             ORDER BY trade_date"
-        );
-        for row in conn.query_rows(
-            &sql,
-            &[
-                DuckDbParameter::Date(limit_lookback_start),
-                DuckDbParameter::Date(end_date),
-            ],
-        )? {
-            let trade_date = row.try_get::<NaiveDate>("trade_date")?;
-            let total = row.try_get::<i64>("total")?.max(0) as usize;
-            if total < MIN_BREADTH_SAMPLE {
-                continue;
-            }
-            let up_count = row.try_get::<i64>("up_cnt")?.max(0) as usize;
-            let down_count = row.try_get::<i64>("down_cnt")?.max(0) as usize;
-            let strong_up_cnt = row.try_get::<i64>("strong_up_cnt")?.max(0) as usize;
-            let strong_down_cnt = row.try_get::<i64>("strong_down_cnt")?.max(0) as usize;
-            let limit_down_count = row.try_get::<i64>("ld_cnt")?.max(0) as usize;
-            let above_ma20_cnt = row.try_get::<i64>("above_ma20_cnt")?.max(0) as usize;
-            let ma20_valid_cnt = row.try_get::<i64>("ma20_valid_cnt")?.max(0) as usize;
-            let broken_limit_count = row.try_get::<i64>("broken_cnt")?.max(0) as usize;
-            breadth_map.insert(
-                trade_date,
-                BreadthAggRow {
-                    total_count: total,
-                    up_count,
-                    down_count,
-                    avg_pct_chg: row
-                        .try_get::<Option<f64>>("avg_pct")?
-                        .filter(|value| value.is_finite()),
-                    median_pct_chg: row
-                        .try_get::<Option<f64>>("med_pct")?
-                        .filter(|value| value.is_finite()),
-                    strong_up_pct: Some(strong_up_cnt as f64 / total as f64 * 100.0),
-                    strong_down_pct: Some(strong_down_cnt as f64 / total as f64 * 100.0),
-                    limit_down_count,
-                    above_ma20_pct: (ma20_valid_cnt > 0)
-                        .then(|| above_ma20_cnt as f64 / ma20_valid_cnt as f64 * 100.0),
-                    broken_limit_count,
-                    broken_limit_data_available: has_broken_price_columns,
-                },
-            );
-        }
-    }
+    let breadth_map = if has_factor_pro {
+        load_breadth(conn, limit_lookback_start, end_date)?
+    } else {
+        BTreeMap::new()
+    };
 
     // 2. Batch load limit-up pools (ts_code set + max_board per date)
     let mut limit_codes_by_date: BTreeMap<NaiveDate, BTreeSet<String>> = BTreeMap::new();
@@ -415,28 +807,12 @@ pub fn assess_market_regime_series_from_duckdb(
     let mut csi300_scores: BTreeMap<NaiveDate, f64> = BTreeMap::new();
     let mut cn2000_scores: BTreeMap<NaiveDate, f64> = BTreeMap::new();
     if has_index_pro {
-        let mut csi300_series: Vec<(NaiveDate, f64)> = Vec::new();
-        let mut cn2000_series: Vec<(NaiveDate, f64)> = Vec::new();
-        for row in conn.query_rows(
-            "SELECT ts_code, trade_date, CAST(MAX(close) AS DOUBLE) AS close \
-             FROM index_idx_factor_pro \
-             WHERE ts_code IN ('000300.SH', '399303.SZ') AND trade_date >= $1 AND trade_date <= $2 AND close IS NOT NULL AND isfinite(close) \
-             GROUP BY ts_code, trade_date \
-             ORDER BY trade_date, ts_code",
-            &[
-                DuckDbParameter::Date(index_lookback_start),
-                DuckDbParameter::Date(end_date),
-            ],
-        )? {
-            let code = row.try_get::<String>("ts_code")?;
-            let trade_date = row.try_get::<NaiveDate>("trade_date")?;
-            let close = row.try_get::<f64>("close")?;
-            if code == "000300.SH" {
-                csi300_series.push((trade_date, close));
-            } else if code == "399303.SZ" {
-                cn2000_series.push((trade_date, close));
-            }
-        }
+        let [csi300_series, cn2000_series] = load_regime_index_histories(
+            conn,
+            "index_idx_factor_pro",
+            index_lookback_start,
+            end_date,
+        )?;
         csi300_scores = score_index_environment_series(&csi300_series);
         cn2000_scores = score_index_environment_series(&cn2000_series);
     }
@@ -449,19 +825,7 @@ pub fn assess_market_regime_series_from_duckdb(
 
     let sentiment_breadth_map: BTreeMap<NaiveDate, MarketBreadth> = breadth_map
         .iter()
-        .map(|(&date, row)| {
-            (
-                date,
-                MarketBreadth {
-                    total_count: row.total_count,
-                    up_count: row.up_count,
-                    down_count: row.down_count,
-                    up_ratio: row.up_count as f64 / row.total_count as f64,
-                    limit_down_count: row.limit_down_count,
-                    median_pct_chg: row.median_pct_chg,
-                },
-            )
-        })
+        .map(|(&date, row)| (date, row.sentiment_breadth()))
         .collect();
 
     let limit_dates_ordered: Vec<NaiveDate> = limit_codes_by_date.keys().copied().collect();
@@ -527,47 +891,22 @@ pub fn assess_market_regime_series_from_duckdb(
             csi300_index_score: csi300_scores.get(&day).copied(),
             cn2000_index_score: cn2000_scores.get(&day).copied(),
         };
-        let env_score = compute_market_env_score_with_availability(
-            &facts,
-            limit_data_available,
-            seal_rate.is_some(),
-        );
-
-        // Compute 4-phase sentiment cycle using up to 6 trailing limit-up days ending on `day`
-        let raw_cycle = limit_stats_all
+        let trailing_limit_stats = limit_stats_all
             .as_slice()
             .binary_search_by_key(&day, |item| item.trade_date)
             .ok()
-            .and_then(|pos| {
+            .map(|pos| {
                 let start_pos = pos.saturating_sub(5);
-                assess_sentiment_cycle(
-                    day,
-                    &limit_stats_all[start_pos..=pos],
-                    &sentiment_breadth_map,
-                )
-            });
+                limit_stats_all[start_pos..=pos].to_vec()
+            })
+            .unwrap_or_default();
 
-        let (sentiment_cycle, weak_vetoed) = match raw_cycle {
-            Some(cycle) => {
-                let (adjusted, vetoed) = apply_weak_regime_veto(cycle, &env_score);
-                (Some(adjusted), vetoed)
-            }
-            None => (None, false),
-        };
-        let limit_up_ratio = sentiment_cycle.as_ref().map(|c| {
-            let denom = c.limit_up_ma5.max(1.0);
-            c.limit_up_count as f64 / denom
-        });
-        let sentiment_phase = sentiment_cycle.as_ref().map(|c| c.phase);
-
-        output.push(DailyMarketRegime {
+        output.push(MarketRegimeInputs {
             trade_date: day,
             facts,
-            env_score,
-            sentiment_cycle,
-            sentiment_phase,
-            limit_up_ratio,
-            weak_vetoed,
+            limit_data_available,
+            trailing_limit_stats,
+            breadth_by_date: sentiment_breadth_map.clone(),
         });
     }
     Ok(output)
@@ -577,6 +916,147 @@ pub fn assess_market_regime_series_from_duckdb(
 mod tests {
     use super::*;
     use crate::db::open_duckdb;
+
+    #[test]
+    fn intraday_regime_uses_live_breadth_and_limit_rules() {
+        let previous = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
+        let today = previous.succ_opt().unwrap();
+        let baseline = IntradayRegimeBaseline {
+            previous_trade_date: previous,
+            trailing_breadth: BTreeMap::new(),
+            trailing_limit_stats: (0..5)
+                .rev()
+                .map(|days| DailyLimitStats {
+                    trade_date: previous - Duration::days(days),
+                    limit_up_count: 2,
+                    max_board: 3,
+                })
+                .collect(),
+            prev_limit_up_boards: std::iter::once(("000001.SZ".into(), 4))
+                .chain((0..9).map(|i| (format!("prior-{i}"), 1)))
+                .collect(),
+            csi300_history: (0..70)
+                .map(|i| (previous - Duration::days(69 - i), 100.0 + i as f64))
+                .collect(),
+            cn2000_history: Vec::new(),
+            st_codes: BTreeSet::new(),
+        };
+        let quote = |code: &str, high: f64, close: f64, above_ma20, is_st| IntradayRegimeQuote {
+            ts_code: code.to_owned(),
+            open: 10.0,
+            high,
+            low: 9.0,
+            close,
+            pre_close: 10.0,
+            above_ma20,
+            is_st,
+        };
+        let mut quotes = vec![
+            quote("000001.SZ", 11.0, 11.0, Some(true), false),
+            quote("300001.SZ", 12.0, 11.0, Some(false), false),
+            quote("920001.BJ", 13.0, 13.0, None, false),
+            quote("600001.SH", 10.0, 9.5, None, true),
+            quote("600002.SH", 10.0, 9.05, None, false),
+            quote("600003.SH", 10.5, 10.5, None, true),
+            quote("600004.SH", 10.3, 10.3, None, false),
+        ];
+        quotes.extend((0..43).map(|i| quote(&format!("flat-{i}"), 10.0, 10.0, None, false)));
+        assert!(
+            build_intraday_market_regime_inputs(today, &baseline, &quotes[..49], &BTreeMap::new())
+                .is_none()
+        );
+        let inputs =
+            build_intraday_market_regime_inputs(today, &baseline, &quotes, &BTreeMap::new())
+                .unwrap();
+        assert_eq!(inputs.facts.total_count, 50);
+        assert_eq!(inputs.facts.up_count, 5);
+        assert_eq!(inputs.facts.down_count, 2);
+        assert_eq!(inputs.facts.up_ratio, Some(0.1));
+        assert_eq!(inputs.facts.median_pct_chg, Some(0.0));
+        assert_eq!(inputs.facts.strong_up_pct, Some(10.0));
+        assert_eq!(inputs.facts.above_ma20_pct, Some(50.0));
+        assert_eq!(inputs.facts.limit_up_count, 3);
+        assert_eq!(inputs.facts.limit_down_count, 2);
+        assert_eq!(inputs.facts.broken_limit_count, 1);
+        assert_eq!(inputs.facts.seal_rate, Some(0.75));
+        assert_eq!(inputs.facts.max_board, 5);
+        assert_eq!(inputs.facts.promo_rate, Some(0.1));
+        assert!((inputs.facts.prev_limit_up_premium.unwrap() - 10.0).abs() < 1e-10);
+        assert_eq!(inputs.facts.cn2000_index_score, None);
+        assert_eq!(
+            inputs.facts.csi300_index_score,
+            score_index_environment_series(&baseline.csi300_history)
+                .get(&previous)
+                .copied()
+        );
+        assert_eq!(inputs.trailing_limit_stats.len(), 6);
+        assert_eq!(inputs.breadth_by_date[&today].up_count, 5);
+        assert!(
+            assess_daily_market_regime(&inputs)
+                .sentiment_cycle
+                .is_some()
+        );
+        let indices = BTreeMap::from([("000300.SH".to_string(), 80.0)]);
+        let live =
+            build_intraday_market_regime_inputs(today, &baseline, &quotes, &indices).unwrap();
+        assert_ne!(
+            live.facts.csi300_index_score,
+            inputs.facts.csi300_index_score
+        );
+    }
+
+    #[test]
+    fn intraday_baseline_stops_at_previous_trade_date_and_tolerates_optional_tables() {
+        let conn = open_duckdb(":memory:").unwrap();
+        let previous = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE stock_stk_factor_pro AS
+                 SELECT DATE '2026-12-01' + i::INTEGER AS trade_date, 2.0 AS pct_chg
+                 FROM range(8) t(i), range(50);",
+        )
+        .unwrap();
+        let baseline = load_intraday_regime_baseline_from_duckdb(&conn, previous).unwrap();
+        assert_eq!(baseline.previous_trade_date, previous);
+        assert_eq!(
+            baseline.trailing_breadth.last_key_value().unwrap().0,
+            &previous
+        );
+        assert_eq!(baseline.trailing_breadth[&previous].up_count, 50);
+        assert!(baseline.trailing_limit_stats.is_empty());
+        assert!(baseline.csi300_history.is_empty());
+        assert!(baseline.st_codes.is_empty());
+
+        conn.execute_batch(
+            "CREATE TABLE stock_limit_list_ths(trade_date DATE, ts_code VARCHAR, limit_type VARCHAR, tag VARCHAR);
+             INSERT INTO stock_limit_list_ths VALUES
+                 ('2026-12-05', 'A', '涨停池', '首板'),
+                 ('2026-12-07', 'A', '涨停池', '2天2板'),
+                 ('2026-12-07', 'B', '炸板池', NULL),
+                 ('2026-12-08', 'B', '涨停池', '首板');
+             CREATE TABLE stock_basic(ts_code VARCHAR, name VARCHAR);
+             INSERT INTO stock_basic VALUES ('A', '*st甲'), ('B', '乙');
+             CREATE TABLE index_idx_factor_pro(ts_code VARCHAR, trade_date DATE, close DOUBLE);
+             INSERT INTO index_idx_factor_pro VALUES
+                 ('000300.SH', '2026-12-07', 3900), ('000300.SH', '2026-12-08', 3999),
+                 ('399303.SZ', '2026-12-07', 8100);"
+        ).unwrap();
+        let baseline = load_intraday_regime_baseline_from_duckdb(&conn, previous).unwrap();
+        assert_eq!(
+            baseline.prev_limit_up_boards,
+            BTreeMap::from([("A".into(), 2)])
+        );
+        assert_eq!(
+            baseline
+                .trailing_limit_stats
+                .iter()
+                .map(|d| d.limit_up_count)
+                .collect::<Vec<_>>(),
+            [1, 0, 1]
+        );
+        assert_eq!(baseline.st_codes, BTreeSet::from(["A".into()]));
+        assert_eq!(baseline.csi300_history, [(previous, 3900.0)]);
+        assert_eq!(baseline.cn2000_history, [(previous, 8100.0)]);
+    }
 
     fn sample_facts(up_ratio: f64, strong_down_pct: f64, index_score: f64) -> DailyMarketFacts {
         DailyMarketFacts {

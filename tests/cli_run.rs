@@ -1547,7 +1547,7 @@ fn b2_intraday_run_manual_environment_does_not_persist_daily_environment() {
 }
 
 #[test]
-fn b2_intraday_run_without_candidates_requires_tushare_token() {
+fn b2_intraday_run_with_explicit_tushare_requires_token() {
     let temp = tempfile::tempdir().unwrap();
     write_lightgbm_model_artifacts(temp.path());
 
@@ -1563,12 +1563,64 @@ fn b2_intraday_run_without_candidates_requires_tushare_token() {
             "--method",
             "b2",
             "--intraday",
+            "--intraday-source",
+            "tushare",
         ])
         .assert()
         .failure()
         .stderr(predicate::str::contains(
-            "A Tushare token is required for intraday mode.",
+            "TUSHARE_TOKEN is required for --intraday-source tushare",
         ));
+}
+
+#[test]
+fn b2_intraday_run_selects_tdx_without_a_tushare_token() {
+    let temp = tempfile::tempdir().unwrap();
+    let candidates_path = write_candidates(temp.path());
+    write_lightgbm_model_artifacts(temp.path());
+
+    for (cli_source, env_source, dotenv_source) in [
+        (Some("TDX"), Some("tushare"), "tushare"),
+        (None, Some("tdxrs"), "tushare"),
+        (None, None, "tdx"),
+        (None, None, ""),
+    ] {
+        std::fs::write(
+            temp.path().join(".env"),
+            format!("STOCK_SELECT_INTRADAY_SOURCE={dotenv_source}\n"),
+        )
+        .unwrap();
+        let mut cmd = Command::cargo_bin("stock-select-rs").unwrap();
+        cmd.current_dir(temp.path())
+            .env_remove("DUCKDB_PATH")
+            .env_remove("TUSHARE_TOKEN")
+            .env_remove("STOCK_SELECT_INTRADAY_SOURCE")
+            .env_remove("TDXRS_HOST")
+            .env_remove("TDXRS_POOL_SIZE")
+            .args([
+                "run",
+                "--runtime-root",
+                temp.path().to_str().unwrap(),
+                "--pick-date",
+                "2026-05-25",
+                "--intraday",
+                "--environment-state",
+                "neutral",
+                "--candidates-path",
+                candidates_path.to_str().unwrap(),
+            ]);
+        if let Some(source) = cli_source {
+            cmd.args(["--intraday-source", source]);
+        }
+        if let Some(source) = env_source {
+            cmd.env("STOCK_SELECT_INTRADAY_SOURCE", source);
+        }
+        cmd.assert().success();
+
+        let run_path = temp.path().join("select/2026-05-25.intraday.b2/run.json");
+        let run: Value = serde_json::from_slice(&std::fs::read(run_path).unwrap()).unwrap();
+        assert_eq!(run["data_source"]["source_id"], "duckdb+tdxrs");
+    }
 }
 
 #[test]

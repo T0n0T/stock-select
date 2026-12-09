@@ -259,6 +259,114 @@ fn quack_parameters_validate_missing_null_and_empty_list_values() {
     );
 }
 
+#[test]
+fn quack_float_list_parameters_use_double_precision_and_reject_non_finite_values() {
+    for (values, expected) in [
+        (
+            vec![-1.25, 0.0, 2.5],
+            "SELECT CAST([-1.25e0, 0e0, 2.5e0] AS DOUBLE[])",
+        ),
+        (vec![], "SELECT CAST([] AS DOUBLE[])"),
+    ] {
+        assert_eq!(
+            inline_quack_parameters("SELECT $1", &[DuckDbParameter::FloatList(values)]).unwrap(),
+            expected,
+        );
+    }
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(
+            inline_quack_parameters("SELECT $1", &[DuckDbParameter::FloatList(vec![value])])
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn native_duckdb_binds_double_list_parameters() {
+    let client = open_duckdb(":memory:").unwrap();
+    let rows = client
+        .query_map(
+            "SELECT unnest($1::DOUBLE[]) AS value",
+            &[DuckDbParameter::FloatList(vec![-1.25, 0.0, 2.5])],
+            |row| row.try_get::<f64>("value"),
+        )
+        .unwrap();
+    assert_eq!(rows, [-1.25, 0.0, 2.5]);
+}
+
+#[test]
+fn live_dea_pctile_counts_today_and_uses_asof_history_when_available() {
+    let client = open_duckdb(":memory:").unwrap();
+    client.execute_batch(
+        "CREATE TABLE stock_stk_factor_pro(ts_code VARCHAR, trade_date DATE, macd_dea_qfq DOUBLE);
+         INSERT INTO stock_stk_factor_pro VALUES
+             ('A', '2020-01-02', -2), ('A', '2023-01-02', -2), ('A', '2023-01-03', 2),
+             ('A', '2023-01-04', -2), ('A', '2023-01-05', NULL),
+             ('B', '2023-01-02', 1), ('B', '2023-01-03', 2);"
+    ).unwrap();
+    let date = NaiveDate::from_ymd_opt(2023, 1, 4).unwrap();
+    let targets = [("B".into(), 1.0), ("A".into(), 0.0), ("C".into(), -5.0)];
+    let pctiles = query_daily_macd_dea_pctiles(&client, &targets, date).unwrap();
+    assert_eq!(
+        pctiles,
+        BTreeMap::from([
+            ("A".into(), 0.75),
+            ("B".into(), 2.0 / 3.0),
+            ("C".into(), 1.0)
+        ])
+    );
+
+    client
+        .execute_batch(
+            "CREATE TABLE calc_daily_indicators(
+             ts_code VARCHAR, trade_date DATE, source_dataset VARCHAR, calc_version VARCHAR,
+             daily_macd_dea_asof DOUBLE
+         );
+         INSERT INTO calc_daily_indicators VALUES
+             ('A', '2023-01-02', 'stock_stk_factor_pro', 'v3-macd-kdj-czsc-1', 1),
+             ('A', '2023-01-03', 'stock_stk_factor_pro', 'v3-macd-kdj-czsc-1', NULL),
+             ('A', '2023-01-03', 'stock_stk_factor_pro', 'older', -2);",
+        )
+        .unwrap();
+    let pctiles = query_daily_macd_dea_pctiles(&client, &targets, date).unwrap();
+    assert_eq!(
+        pctiles,
+        BTreeMap::from([
+            ("A".into(), 0.5),
+            ("B".into(), 2.0 / 3.0),
+            ("C".into(), 1.0)
+        ])
+    );
+}
+
+#[test]
+fn repository_index_history_falls_back_to_index_factors_and_prefers_daily_index() {
+    let client = open_duckdb(":memory:").unwrap();
+    client
+        .execute_batch(
+            "CREATE TABLE index_idx_factor_pro AS
+         SELECT '399303.SZ' AS ts_code, DATE '2026-12-07' AS trade_date, 10.0 AS open,
+                12.0 AS high, 9.0 AS low, 11.0 AS close, 100.0 AS vol;",
+        )
+        .unwrap();
+    let date = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
+    assert_eq!(
+        query_index_history(&client, "399303.SZ", date, date).unwrap()[0].close,
+        11.0
+    );
+
+    client
+        .execute_batch(
+            "CREATE TABLE daily_index AS
+         SELECT * REPLACE (10.5 AS close) FROM index_idx_factor_pro;",
+        )
+        .unwrap();
+    assert_eq!(
+        query_index_history(&client, "399303.SZ", date, date).unwrap()[0].close,
+        10.5
+    );
+}
+
 fn security_identity_fixture() -> DuckDbConnection {
     let client = open_duckdb(":memory:").unwrap();
     client
@@ -1022,6 +1130,77 @@ fn instrument_info_queries_keep_stock_and_industry_scans_separate() {
     assert!(!SW_L2_INDUSTRY_QUERY.contains("stock_basic"));
     assert!(!SW_L2_INDUSTRY_QUERY.contains("index_ths"));
     assert!(!SW_L2_INDUSTRY_QUERY.contains("index_sw_l2_member"));
+}
+
+#[test]
+fn czsc_history_reads_only_requested_symbols_and_trading_days_before_pick_date()
+-> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("history.duckdb");
+    let path = path.to_str().unwrap();
+    let environment = Environment::new()?;
+    let instance = Instance::new(&environment)?;
+    instance.attach(
+        AttachBuilder::new(StorageLocation::OnDisk(path.to_owned()))
+            .options([("read_only", "false")])
+            .make_default(),
+    )?;
+    let connection = instance.connect()?;
+    let execute = |sql| connection.execute(sql, Parameters::None).map(|_| ());
+    let previous = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+    let off_calendar = previous.succ_opt().unwrap();
+    let pick = off_calendar.succ_opt().unwrap();
+    let symbols = ["000001.SZ".into()];
+    let repository = MarketRepository::new(path);
+
+    execute("CREATE TABLE stock_stk_factor_pro (ts_code VARCHAR, trade_date DATE)")?;
+    assert!(
+        repository
+            .fetch_stock_qfq_ohlc_history(&symbols, pick)?
+            .is_empty()
+    );
+    execute(
+        "CREATE OR REPLACE TABLE stock_stk_factor_pro AS SELECT * FROM (VALUES
+        ('000001.SZ', DATE '2026-06-03', 30.0, 31.0, 29.0, 30.0, 24.0),
+        ('000001.SZ', DATE '2026-06-02', 20.0, 21.0, 19.0, 20.0, 16.0),
+        ('000002.SZ', DATE '2026-06-01', 50.0, 51.0, 49.0, 50.0, 40.0),
+        ('000001.SZ', DATE '2026-06-01', 10.0, 11.0, 9.0, NULL, 8.0)
+    ) AS s(ts_code, trade_date, open_qfq, high_qfq, low_qfq, close_qfq, close)",
+    )?;
+    assert_eq!(
+        repository.fetch_stock_raw_closes(&symbols, previous, previous)?,
+        vec![("000001.SZ".into(), previous, 8.0)]
+    );
+    assert_eq!(
+        repository.fetch_trade_calendar()?,
+        vec![previous, off_calendar, pick]
+    );
+    assert_eq!(
+        repository.fetch_stock_qfq_ohlc_history(&symbols, pick)?["000001.SZ"]
+            .iter()
+            .map(|bar| bar.trade_date)
+            .collect::<Vec<_>>(),
+        vec![previous, off_calendar]
+    );
+
+    execute(
+        "CREATE TABLE cache_trade_calendar AS SELECT * FROM
+        (VALUES (DATE '2026-06-03'), (DATE '2026-06-01')) AS c(trade_date)",
+    )?;
+    assert_eq!(repository.fetch_trade_calendar()?, vec![previous, pick]);
+    let bars = repository.fetch_stock_qfq_ohlc_history(&symbols, pick)?;
+    assert_eq!(bars.len(), 1);
+    assert_eq!(
+        bars["000001.SZ"],
+        [stock_cache::calc::czsc::OhlcBar {
+            trade_date: previous,
+            open: Some(10.0),
+            high: Some(11.0),
+            low: Some(9.0),
+            close: None,
+        }]
+    );
+    Ok(())
 }
 
 #[test]

@@ -9,7 +9,12 @@ use crate::cache::{
     PreparedSelectionCache, history_payloads_by_code, load_prepared_selection_cache_for_mode,
     prepared_cache_start_date,
 };
-use crate::db::fetch_instrument_info;
+use crate::data::czsc::refresh_live_czsc_factors;
+use crate::data::{
+    DataCapability, DataFreshness, DataSourceDescriptor, EodMarketDataProvider, MarketDataProvider,
+    MarketRegimeInputs, ScreeningDataLoad,
+};
+use crate::db::{MarketDataSource, MarketRepository, StreamOrder};
 use crate::display::fill_missing_display_instrument_info;
 use crate::engine::artifacts::{
     ArtifactFileRef, ArtifactProvenance, ArtifactStore, SelectionArtifactManifest,
@@ -35,8 +40,11 @@ use crate::factors::market_state::MarketStateByDateAccumulator;
 use crate::factors::registry::build_candidate_factor_rows_with_market_state;
 use crate::factors::series::FactorList;
 use crate::methods::{EnrichContext, enrichers_for_required_features, method_spec};
-use crate::model::{Candidate, DbDataGap, IntradayTodayBar, Method, PreparedDataset, PreparedRow};
-use crate::screening::load_db_native_prepared_window;
+use crate::model::{
+    Candidate, DbDataGap, InstrumentInfo, IntradayTodayBar, MarketRow, Method, PreparedDataset,
+    PreparedRow,
+};
+use crate::screening::load_db_native_prepared_window_with_loader;
 
 const FEATURE_VECTORS_ARTIFACT: &str = "feature_vectors.json";
 
@@ -65,6 +73,95 @@ pub struct SelectionRunResult {
 }
 
 pub fn run_selection(request: SelectionRunRequest) -> anyhow::Result<SelectionRunResult> {
+    let configured = !request.duckdb_path.trim().is_empty();
+    let repo = MarketRepository::new(&request.duckdb_path);
+    if request.intraday {
+        let provider = LegacyIntradayMetadataProvider {
+            history: repo,
+            configured,
+        };
+        run_selection_with_provider(request, &provider)
+    } else {
+        let provider = EodMarketDataProvider::with_configured(repo, configured);
+        run_selection_with_provider(request, &provider)
+    }
+}
+
+struct LegacyIntradayMetadataProvider {
+    history: MarketRepository,
+    configured: bool,
+}
+
+impl MarketDataProvider for LegacyIntradayMetadataProvider {
+    fn descriptor(&self) -> DataSourceDescriptor {
+        let caps = if self.configured {
+            vec![DataCapability::InstrumentMetadata]
+        } else {
+            Vec::new()
+        };
+        DataSourceDescriptor::new(
+            "duckdb_intraday_metadata",
+            DataFreshness::IntradaySnapshot {
+                trade_time: "15:00:00".to_string(),
+            },
+            caps,
+        )
+    }
+
+    fn load_screening_data(&self, _pick_date: NaiveDate) -> anyhow::Result<ScreeningDataLoad> {
+        anyhow::bail!("legacy intraday metadata provider does not support screening data load")
+    }
+
+    fn stream_screening_rows(
+        &self,
+        _pick_date: NaiveDate,
+        _order: StreamOrder,
+        _consume: &mut dyn FnMut(MarketRow) -> anyhow::Result<()>,
+    ) -> anyhow::Result<BTreeMap<String, DbDataGap>> {
+        anyhow::bail!("legacy intraday metadata provider does not support streaming rows")
+    }
+
+    fn load_index_history(
+        &self,
+        ts_code: &str,
+        start_date: NaiveDate,
+        end_date: NaiveDate,
+    ) -> anyhow::Result<Vec<MarketRow>> {
+        self.history
+            .fetch_index_history(ts_code, start_date, end_date)
+    }
+
+    fn load_market_regime_inputs(
+        &self,
+        _pick_date: NaiveDate,
+    ) -> anyhow::Result<Option<MarketRegimeInputs>> {
+        Ok(None)
+    }
+
+    fn load_instrument_info(
+        &self,
+        codes: &[String],
+    ) -> anyhow::Result<BTreeMap<String, InstrumentInfo>> {
+        if !self.configured || codes.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        self.history.fetch_instrument_info(codes)
+    }
+}
+
+pub fn run_selection_with_provider(
+    request: SelectionRunRequest,
+    provider: &dyn MarketDataProvider,
+) -> anyhow::Result<SelectionRunResult> {
+    run_selection_with_provider_and_cache(request, provider, None)
+}
+
+pub fn run_selection_with_provider_and_cache(
+    request: SelectionRunRequest,
+    provider: &dyn MarketDataProvider,
+    preloaded_cache: Option<PreparedSelectionCache>,
+) -> anyhow::Result<SelectionRunResult> {
+    let descriptor = provider.descriptor();
     let artifact_key = artifact_key_for_run(request.pick_date, request.intraday);
     let paths = SelectionRunPaths::new(&request.runtime_root, request.method, &artifact_key);
     eprintln!(
@@ -103,14 +200,29 @@ pub fn run_selection(request: SelectionRunRequest) -> anyhow::Result<SelectionRu
         .iter()
         .map(|candidate| candidate.code.clone())
         .collect::<BTreeSet<_>>();
-    let prepared_context = load_prepared_context_for_selection(
-        &request.runtime_root,
-        &request.duckdb_path,
-        request.method,
-        request.pick_date,
-        request.intraday,
-        &candidate_codes,
-    )?;
+    let mut prepared_context = match preloaded_cache {
+        Some(cache) => Some(SelectionPreparedContext::from_selection_cache(cache)),
+        None => load_prepared_context_for_selection(
+            &request.runtime_root,
+            &request.duckdb_path,
+            request.method,
+            request.pick_date,
+            request.intraday,
+            &candidate_codes,
+            provider,
+            &descriptor,
+        )?,
+    };
+    if request.intraday && descriptor.supports(DataCapability::LiveCzscStructure) {
+        if let Some(context) = prepared_context.as_mut() {
+            refresh_live_czsc_factors(
+                provider,
+                request.pick_date,
+                &candidate_codes,
+                &mut context.candidate_rows,
+            )?;
+        }
+    }
     let factor_started = Instant::now();
     let mut factors = match factor_rows_from_prepared_context(
         prepared_context.as_ref(),
@@ -179,21 +291,12 @@ pub fn run_selection(request: SelectionRunRequest) -> anyhow::Result<SelectionRu
         request.method,
         request.intraday,
     )?;
-    let market_regime = if !request.intraday && !request.duckdb_path.trim().is_empty() {
-        match crate::db::open_duckdb(&request.duckdb_path) {
-            Ok(conn) => {
-                match crate::environment::market_regime::assess_market_regime_series_from_duckdb(
-                    &conn,
-                    request.pick_date,
-                    request.pick_date,
-                ) {
-                    Ok(mut items) => items.pop(),
-                    Err(err) => {
-                        eprintln!("[selection] market_regime unavailable: {err:#}");
-                        None
-                    }
-                }
+    let market_regime = if descriptor.supports(DataCapability::MarketRegimeFacts) {
+        match provider.load_market_regime_inputs(request.pick_date) {
+            Ok(Some(inputs)) => {
+                Some(crate::environment::market_regime::assess_daily_market_regime(&inputs))
             }
+            Ok(None) => None,
             Err(err) => {
                 eprintln!("[selection] market_regime unavailable: {err:#}");
                 None
@@ -228,7 +331,7 @@ pub fn run_selection(request: SelectionRunRequest) -> anyhow::Result<SelectionRu
         &ranked,
         request.intraday.then_some(&intraday_bars),
     );
-    fill_display_instrument_info_best_effort(&mut display, &request.duckdb_path);
+    fill_display_instrument_info_best_effort(&mut display, provider, &descriptor);
 
     let provenance = match model.as_ref() {
         Some(bundle) => bundle.artifact_provenance()?,
@@ -296,6 +399,7 @@ pub fn run_selection(request: SelectionRunRequest) -> anyhow::Result<SelectionRu
     let mut run_payload = json!({
         "intraday": request.intraday,
         "pick_date": request.pick_date,
+        "data_source": descriptor,
         "model_path": model_artifacts.model_path,
         "metadata_path": model_artifacts.metadata_path,
         "score_entry_policy": entry_binding.as_ref().map(|(policy, _)| policy),
@@ -348,8 +452,12 @@ pub fn run_selection(request: SelectionRunRequest) -> anyhow::Result<SelectionRu
     })
 }
 
-fn fill_display_instrument_info_best_effort(display: &mut [DisplayRow], duckdb_path: &str) {
-    if duckdb_path.trim().is_empty() {
+fn fill_display_instrument_info_best_effort(
+    display: &mut [DisplayRow],
+    provider: &dyn MarketDataProvider,
+    descriptor: &DataSourceDescriptor,
+) {
+    if !descriptor.supports(DataCapability::InstrumentMetadata) {
         return;
     }
     let missing_codes: Vec<String> = display
@@ -367,7 +475,7 @@ fn fill_display_instrument_info_best_effort(display: &mut [DisplayRow], duckdb_p
     if missing_codes.is_empty() {
         return;
     }
-    if let Ok(instruments) = fetch_instrument_info(duckdb_path, &missing_codes) {
+    if let Ok(instruments) = provider.load_instrument_info(&missing_codes) {
         fill_missing_display_instrument_info(display, &instruments);
     }
 }
@@ -477,6 +585,7 @@ impl SelectionPreparedContext {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_prepared_context_for_selection(
     runtime_root: &Path,
     duckdb_path: &str,
@@ -484,6 +593,8 @@ fn load_prepared_context_for_selection(
     pick_date: NaiveDate,
     intraday: bool,
     candidate_codes: &BTreeSet<String>,
+    provider: &dyn MarketDataProvider,
+    descriptor: &DataSourceDescriptor,
 ) -> anyhow::Result<Option<SelectionPreparedContext>> {
     let start_date = prepared_cache_start_date(pick_date);
     if let Some(cache) = load_prepared_selection_cache_for_mode(
@@ -499,12 +610,19 @@ fn load_prepared_context_for_selection(
     }
     // Without a cache, selection needs the same history factors; rebuild the EOD window in memory
     // instead of silently degrading to payload-only factors. Intraday has no in-memory rebuild path.
-    if intraday || duckdb_path.trim().is_empty() {
+    if intraday
+        || descriptor.freshness.is_intraday()
+        || !descriptor.supports(DataCapability::DailyOhlcvHistory)
+    {
         return Ok(None);
     }
     eprintln!("[selection] prepared cache missing; rebuilding EOD window in memory");
-    Ok(load_db_native_prepared_window(duckdb_path, pick_date)?
-        .map(|dataset| SelectionPreparedContext::from_full_dataset(dataset, candidate_codes)))
+    Ok(load_db_native_prepared_window_with_loader(
+        duckdb_path,
+        pick_date,
+        |_path, _start, _end| Ok(provider.load_screening_data(pick_date)?.dataset),
+    )?
+    .map(|dataset| SelectionPreparedContext::from_full_dataset(dataset, candidate_codes)))
 }
 
 fn inject_prepared_history_if_available(

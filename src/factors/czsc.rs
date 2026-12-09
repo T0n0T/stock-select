@@ -38,7 +38,7 @@ pub(crate) const SNAPSHOT_DURATION_FIELDS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-// 盘中计算时，盘中距离使用最新价格，日线结构距离使用上一根正式收盘价。
+// 盘中距离使用实时价，回退至前日结构时日线结构距离使用前日收盘价。
 pub(crate) const INTRADAY_DISTANCE_FIELDS: &[(&str, &str)] = &[
     ("intraday_czsc_close_to_last_bi_high_pct", "last_bi_high"),
     ("intraday_czsc_close_to_last_bi_low_pct", "last_bi_low"),
@@ -79,10 +79,14 @@ pub(crate) fn push_czsc_factors_from_view(
     history: &StockHistoryView<'_>,
 ) {
     let latest_idx = history.len().checked_sub(1);
-    let intraday = latest_idx
-        .and_then(|idx| raw(history, idx, "intraday_structure_source_previous_eod"))
+    let live_czsc = latest_idx
+        .and_then(|idx| raw(history, idx, "_czsc_live_recomputed"))
         .is_some_and(|value| value == 1.0);
-    let official_len = if intraday && !history.is_empty() {
+    let intraday_prev_eod = !live_czsc
+        && latest_idx
+            .and_then(|idx| raw(history, idx, "intraday_structure_source_previous_eod"))
+            .is_some_and(|value| value == 1.0);
+    let official_len = if intraday_prev_eod && !history.is_empty() {
         history.len() - 1
     } else {
         history.len()
@@ -98,7 +102,7 @@ pub(crate) fn push_czsc_factors_from_view(
         );
     }
     let intraday_close = latest_idx
-        .filter(|_| intraday)
+        .filter(|_| live_czsc || intraday_prev_eod)
         .map(|idx| history.row_close(idx));
     for (output, input) in INTRADAY_DISTANCE_FIELDS {
         let base = latest_idx.and_then(|idx| raw(history, idx, &format!("_czsc_{input}")));
@@ -869,6 +873,45 @@ mod tests {
             .rev()
             .find_map(|(candidate, value)| (candidate == key).then_some(value))
             .unwrap_or_else(|| panic!("missing factor {key}"))
+    }
+
+    #[test]
+    fn live_czsc_uses_today_for_distances_and_lifecycle() {
+        let date = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+        let mut rows = [
+            pricing_row(date, 0, 9.5, 9.4, 800.0),
+            pricing_row(date, 1, 8.9, 8.8, 800.0),
+            pricing_row(date, 2, 10.2, 9.7, 1000.0),
+        ];
+        rows[2].db_factors.extend([
+            ("intraday_structure_source_previous_eod".into(), 1.0),
+            ("_czsc_live_recomputed".into(), 1.0),
+        ]);
+        let mut factors = FactorList::new();
+        push_czsc_factors(&mut factors, &rows);
+        assert_eq!(
+            factor(&factors, "czsc_close_to_pricing_line_pct"),
+            factor(&factors, "intraday_czsc_close_to_pricing_line_pct")
+        );
+        assert_eq!(
+            factor(&factors, "czsc_pricing_days_since_breakout"),
+            &FactorValue::Number(0.0)
+        );
+        assert_eq!(
+            factor(&factors, "czsc_pricing_lifecycle_state"),
+            &FactorValue::Category("active".into())
+        );
+        rows[2].db_factors.remove("_czsc_live_recomputed");
+        let mut fallback = FactorList::new();
+        push_czsc_factors(&mut fallback, &rows);
+        assert_eq!(
+            factor(&fallback, "czsc_close_to_pricing_line_pct"),
+            &FactorValue::Number(-1.1111)
+        );
+        assert_eq!(
+            factor(&fallback, "czsc_pricing_lifecycle_state"),
+            &FactorValue::Category("waiting_breakout".into())
+        );
     }
 
     #[test]

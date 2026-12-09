@@ -520,6 +520,34 @@ pub(crate) const SW_L2_INDUSTRY_QUERY: &str = "
         ORDER BY r.ts_code, m.in_date DESC NULLS LAST
         ";
 
+pub(crate) const STOCK_DAILY_MACD_DEA_PCTILE_QUERY: &str = "
+    WITH live_targets AS (
+        SELECT unnest($1::VARCHAR[]) AS ts_code, unnest($2::DOUBLE[]) AS live_dea
+    ),
+    hist AS (
+        SELECT s.ts_code, COALESCE(a.daily_macd_dea_asof, s.macd_dea_qfq)::DOUBLE AS hist_dea
+        FROM stock_stk_factor_pro s
+        LEFT JOIN calc_daily_indicators a
+          ON a.ts_code = s.ts_code
+         AND a.trade_date = s.trade_date
+         AND a.source_dataset = 'stock_stk_factor_pro'
+         AND a.calc_version = 'v3-macd-kdj-czsc-1'
+        WHERE s.trade_date < $3
+    )
+    SELECT t.ts_code,
+           (COUNT(*) FILTER (WHERE h.hist_dea <= t.live_dea)::DOUBLE + 1.0)
+             / (COUNT(h.hist_dea)::DOUBLE + 1.0) AS macd_daily_dea_pctile
+    FROM live_targets t
+    LEFT JOIN hist h ON h.ts_code = t.ts_code AND isfinite(h.hist_dea)
+    GROUP BY t.ts_code, t.live_dea
+";
+
+pub(crate) const EMPTY_DAILY_MACD_DEA_ASOF_RELATION: &str = "(
+    SELECT NULL::VARCHAR AS ts_code, NULL::DATE AS trade_date, NULL::VARCHAR AS source_dataset,
+           NULL::VARCHAR AS calc_version, NULL::DOUBLE AS daily_macd_dea_asof
+    WHERE FALSE
+)";
+
 pub(crate) const INDEX_HISTORY_QUERY: &str = "
         SELECT
             ts_code,
@@ -534,6 +562,28 @@ pub(crate) const INDEX_HISTORY_QUERY: &str = "
           AND trade_date BETWEEN $2 AND $3
         ORDER BY trade_date ASC
         ";
+
+pub const CACHE_TRADE_CALENDAR_QUERY: &str =
+    "SELECT trade_date FROM cache_trade_calendar ORDER BY trade_date ASC";
+
+pub const STOCK_TRADE_CALENDAR_QUERY: &str =
+    "SELECT DISTINCT trade_date FROM stock_stk_factor_pro ORDER BY trade_date ASC";
+
+pub const STOCK_QFQ_OHLC_HISTORY_QUERY: &str = r#"
+    SELECT s.ts_code, s.trade_date, s.open_qfq::DOUBLE AS open_qfq,
+           s.high_qfq::DOUBLE AS high_qfq, s.low_qfq::DOUBLE AS low_qfq,
+           s.close_qfq::DOUBLE AS close_qfq
+    FROM stock_stk_factor_pro s
+    {calendar_join}
+    WHERE s.ts_code = ANY($1) AND s.trade_date < $2
+    ORDER BY s.ts_code ASC, s.trade_date ASC
+"#;
+
+pub(crate) const STOCK_RAW_CLOSES_QUERY: &str = "
+    SELECT ts_code, trade_date, close::DOUBLE AS close
+    FROM stock_stk_factor_pro
+    WHERE ts_code = ANY($1) AND trade_date BETWEEN $2 AND $3 AND close IS NOT NULL
+";
 
 pub struct StockCacheQueryBuilder;
 

@@ -9,10 +9,13 @@ use chrono::{Duration, NaiveDate};
 use serde_json::json;
 
 use crate::cache::{
-    DbNativePreparedCacheStreamWriter, MIN_DB_NATIVE_WINDOW_TRADING_DAYS, candidate_output_path,
-    load_prepared_dataset, prepared_cache_start_date as cache_prepared_cache_start_date,
-    write_db_native_prepared_dataset, write_prepared_cache, write_prepared_dataset_for_mode,
+    DbNativePreparedCacheStreamWriter, MIN_DB_NATIVE_WINDOW_TRADING_DAYS, PreparedSelectionCache,
+    candidate_output_path, load_prepared_dataset,
+    prepared_cache_start_date as cache_prepared_cache_start_date, write_db_native_prepared_dataset,
+    write_prepared_cache, write_prepared_dataset_for_mode,
 };
+use crate::data::czsc::refresh_live_czsc_factors;
+use crate::data::{DataCapability, DataFreshness, MarketDataProvider};
 use crate::db::{MarketDataSource, StockCacheMapper};
 use crate::environment::{normalize_environment_state, prepared_market_state};
 use crate::factors::cyq::{enrich_factor_rows_from_tushare, log_cyq_enrichment};
@@ -77,6 +80,12 @@ pub struct ScreenRequest {
     pub pool_file: Option<PathBuf>,
     pub export_factors: bool,
     pub environment_state: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScreenRunOutput {
+    pub candidates_path: PathBuf,
+    pub selection_cache: PreparedSelectionCache,
 }
 
 pub fn screen_window(pick_date: NaiveDate) -> (NaiveDate, NaiveDate) {
@@ -165,6 +174,65 @@ impl<S: MarketDataSource> ScreeningPipeline<S> {
     }
 }
 
+/// 统一选股入口：面向 [`MarketDataProvider`]，屏蔽盘后（批量/流式）与盘中实时拼装差异。
+pub fn run_screen_with_provider(
+    request: ScreenRequest,
+    provider: &dyn MarketDataProvider,
+) -> anyhow::Result<PathBuf> {
+    Ok(run_screen_with_provider_output(request, provider)?.candidates_path)
+}
+
+/// 统一选股入口（附带内存中的候选作用域 [`PreparedSelectionCache`]），
+/// 供 `run` 流水线在不落盘 prepared cache 时直接复用本次筛选计算结果。
+pub fn run_screen_with_provider_output(
+    request: ScreenRequest,
+    provider: &dyn MarketDataProvider,
+) -> anyhow::Result<ScreenRunOutput> {
+    let descriptor = provider.descriptor();
+    match &descriptor.freshness {
+        DataFreshness::IntradaySnapshot { trade_time } => {
+            let load = provider.load_screening_data(request.pick_date)?;
+            let prepared = PreparedDataset {
+                rows: prepare_rows(load.dataset.rows)?,
+                db_data_gaps: load.dataset.db_data_gaps,
+            };
+            write_intraday_screen_output_with_extra_stats(
+                request,
+                &descriptor.source_id,
+                trade_time,
+                load.start_date,
+                prepared,
+                load.intraday_bars,
+                load.extra_stats,
+                descriptor
+                    .supports(DataCapability::LiveCzscStructure)
+                    .then_some(provider),
+            )
+        }
+        DataFreshness::EodFinal => {
+            let pick_date = request.pick_date;
+            if request.recompute {
+                run_db_native_screen_with_stream_loader_internal(
+                    request,
+                    |_duckdb_path, _start_date, _end_date, order, consume| {
+                        provider.stream_screening_rows(pick_date, order, consume)
+                    },
+                    true,
+                )
+            } else {
+                run_screen_with_loaders_internal(
+                    request,
+                    |_duckdb_path, _start_date, _end_date| {
+                        Ok(provider.load_screening_data(pick_date)?.dataset)
+                    },
+                    true,
+                    true,
+                )
+            }
+        }
+    }
+}
+
 pub fn run_screen_with_loader<F>(request: ScreenRequest, loader: F) -> anyhow::Result<PathBuf>
 where
     F: FnOnce(&str, NaiveDate, NaiveDate) -> anyhow::Result<Vec<MarketRow>>,
@@ -219,8 +287,25 @@ where
 /// [`MarketStateByDateAccumulator`] 复现全量路径的市场状态因子。
 pub fn run_db_native_screen_with_stream_loader<F>(
     request: ScreenRequest,
-    mut loader: F,
+    loader: F,
 ) -> anyhow::Result<PathBuf>
+where
+    F: for<'a> FnMut(
+        &str,
+        NaiveDate,
+        NaiveDate,
+        StreamOrder,
+        &'a mut dyn FnMut(MarketRow) -> anyhow::Result<()>,
+    ) -> anyhow::Result<BTreeMap<String, DbDataGap>>,
+{
+    Ok(run_db_native_screen_with_stream_loader_internal(request, loader, false)?.candidates_path)
+}
+
+fn run_db_native_screen_with_stream_loader_internal<F>(
+    request: ScreenRequest,
+    mut loader: F,
+    capture_selection_cache: bool,
+) -> anyhow::Result<ScreenRunOutput>
 where
     F: for<'a> FnMut(
         &str,
@@ -233,6 +318,7 @@ where
     if !request.recompute {
         anyhow::bail!("streaming screen requires recompute.");
     }
+    let retain_selection_context = request.export_factors || capture_selection_cache;
     let (start_date, end_date) = screen_window(request.pick_date);
     let mut cache_writer = if request.write_prepared_cache {
         Some(DbNativePreparedCacheStreamWriter::new(
@@ -264,7 +350,7 @@ where
                 let prepared = prepare_symbol_rows(rows)?;
                 let code = prepared[0].ts_code.clone();
                 for row in &prepared {
-                    if request.export_factors {
+                    if retain_selection_context {
                         market_state_accumulator.observe_row(row);
                     }
                     if row.trade_date == request.pick_date {
@@ -276,8 +362,8 @@ where
                 }
                 let references = prepared.iter().collect::<Vec<_>>();
                 let strategy = run_screen_strategy(request.method, &references, request.pick_date)?;
-                if request.export_factors && !strategy.candidates.is_empty() {
-                    // 仅保留候选股的完整历史行，供因子导出使用。
+                if retain_selection_context && !strategy.candidates.is_empty() {
+                    // 仅保留候选股的完整历史行，供因子导出或同进程选股复用。
                     factor_candidate_rows.extend(prepared.iter().cloned());
                 }
                 strategy_by_code.push((code, strategy));
@@ -365,14 +451,25 @@ where
     let output_path = timed_stage("write_candidates", || {
         write_screen_result(&request.runtime_root, &result)
     })?;
+    let pick_date_market_state = if retain_selection_context {
+        market_state_accumulator.market_state_for_date(request.pick_date)
+    } else {
+        None
+    };
+    let market_state_by_date = if retain_selection_context {
+        market_state_accumulator.finish()
+    } else {
+        BTreeMap::new()
+    };
+    if retain_selection_context {
+        factor_candidate_rows.retain(|row| pool_codes.contains(row.ts_code.as_str()));
+    }
     if request.export_factors {
         timed_stage("export_factors", || {
-            factor_candidate_rows.retain(|row| pool_codes.contains(row.ts_code.as_str()));
             let prepared_refs = factor_candidate_rows.iter().collect::<Vec<_>>();
-            let market_state_by_date = market_state_accumulator.finish();
             let environment_state = match request.environment_state.as_deref() {
                 Some(state) => Some(normalize_environment_state(state)?),
-                None => market_state_accumulator.market_state_for_date(request.pick_date),
+                None => pick_date_market_state.clone(),
             };
             write_screen_factor_artifact_with_market_state(
                 &request,
@@ -386,7 +483,15 @@ where
             )
         })?;
     }
-    Ok(output_path)
+    Ok(ScreenRunOutput {
+        candidates_path: output_path,
+        selection_cache: PreparedSelectionCache {
+            candidate_rows: factor_candidate_rows,
+            market_state_by_date,
+            pick_date_market_state,
+            db_data_gaps: summary.db_data_gaps,
+        },
+    })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -543,6 +648,19 @@ where
     F: FnOnce(&str, NaiveDate, NaiveDate) -> anyhow::Result<D>,
     D: IntoMarketDataset,
 {
+    Ok(run_screen_with_loaders_internal(request, loader, db_native_source, false)?.candidates_path)
+}
+
+fn run_screen_with_loaders_internal<F, D>(
+    request: ScreenRequest,
+    loader: F,
+    db_native_source: bool,
+    capture_selection_cache: bool,
+) -> anyhow::Result<ScreenRunOutput>
+where
+    F: FnOnce(&str, NaiveDate, NaiveDate) -> anyhow::Result<D>,
+    D: IntoMarketDataset,
+{
     let (start_date, end_date) = screen_window(request.pick_date);
     let prepared = if request.recompute {
         load_and_prepare(&request, start_date, end_date, loader, db_native_source)?
@@ -633,7 +751,29 @@ where
             )
         })?;
     }
-    Ok(output_path)
+    let selection_cache = if capture_selection_cache {
+        let candidate_codes = result
+            .candidates
+            .iter()
+            .map(|candidate| candidate.code.clone())
+            .collect::<BTreeSet<_>>();
+        PreparedSelectionCache::from_prepared_dataset(
+            &prepared,
+            &candidate_codes,
+            request.pick_date,
+        )
+    } else {
+        PreparedSelectionCache {
+            candidate_rows: Vec::new(),
+            market_state_by_date: BTreeMap::new(),
+            pick_date_market_state: None,
+            db_data_gaps: BTreeMap::new(),
+        }
+    };
+    Ok(ScreenRunOutput {
+        candidates_path: output_path,
+        selection_cache,
+    })
 }
 
 pub fn run_intraday_screen_with_provider<P, F>(
@@ -764,8 +904,9 @@ where
         rows: prepare_rows(market_rows)?,
         db_data_gaps: history_dataset.db_data_gaps,
     };
-    write_intraday_screen_output_with_extra_stats(
+    Ok(write_intraday_screen_output_with_extra_stats(
         request,
+        "tushare_rt_k",
         fallback_trade_time,
         start_date,
         prepared,
@@ -784,7 +925,9 @@ where
                 skipped_missing_live_qfq_price,
             ),
         ]),
-    )
+        None,
+    )?
+    .candidates_path)
 }
 
 fn db_native_intraday_history_universe(
@@ -869,39 +1012,36 @@ fn write_intraday_screen_output(
     prepared: Vec<PreparedRow>,
     intraday_bars: BTreeMap<String, IntradayTodayBar>,
 ) -> anyhow::Result<PathBuf> {
-    write_intraday_screen_output_with_extra_stats(
+    Ok(write_intraday_screen_output_with_extra_stats(
         request,
+        "tushare_rt_k",
         fallback_trade_time,
         start_date,
         PreparedDataset::complete(prepared),
         intraday_bars,
         BTreeMap::new(),
-    )
+        None,
+    )?
+    .candidates_path)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_intraday_screen_output_with_extra_stats(
     request: ScreenRequest,
+    source_id: &str,
     fallback_trade_time: &str,
     start_date: NaiveDate,
-    prepared: PreparedDataset,
+    mut prepared: PreparedDataset,
     intraday_bars: BTreeMap<String, IntradayTodayBar>,
     extra_stats: BTreeMap<String, usize>,
-) -> anyhow::Result<PathBuf> {
+    live_czsc_provider: Option<&dyn MarketDataProvider>,
+) -> anyhow::Result<ScreenRunOutput> {
     let metadata_start_date = prepared
         .rows
         .iter()
         .map(|row| row.trade_date)
         .min()
         .unwrap_or(start_date);
-    write_prepared_dataset_for_mode(
-        &request.runtime_root,
-        request.method,
-        request.pick_date,
-        metadata_start_date,
-        request.pick_date,
-        true,
-        &prepared,
-    )?;
     let (pool_codes, resolved_pool_file) = match request.pool_source {
         PoolSource::TurnoverTop => (
             filter_turnover_top_pool_codes(&prepared.rows, request.method, request.pick_date, 5000),
@@ -917,6 +1057,30 @@ fn write_intraday_screen_output_with_extra_stats(
     };
     let pool = pool_refs(&prepared.rows, &pool_codes);
     let strategy_output = run_screen_strategy(request.method, &pool, request.pick_date)?;
+    if let Some(provider) = live_czsc_provider {
+        let codes = strategy_output
+            .candidates
+            .iter()
+            .map(|candidate| candidate.code.clone())
+            .collect();
+        refresh_live_czsc_factors(provider, request.pick_date, &codes, &mut prepared.rows)?;
+    }
+    if request.write_prepared_cache {
+        write_prepared_dataset_for_mode(
+            &request.runtime_root,
+            request.method,
+            request.pick_date,
+            metadata_start_date,
+            request.pick_date,
+            true,
+            &prepared,
+        )?;
+    } else {
+        eprintln!(
+            "[screen] intraday prepared cache write skipped rows={}",
+            prepared.rows.len()
+        );
+    }
     let mut stats = strategy_output.stats;
     stats.extend(extra_stats);
     let count = stats.get("selected").copied().unwrap_or(0);
@@ -937,7 +1101,7 @@ fn write_intraday_screen_output_with_extra_stats(
         trade_date: Some(request.pick_date),
         fetched_at: Some(fallback_trade_time.to_string()),
         run_id: Some(fallback_trade_time.to_string()),
-        source: Some("tushare_rt_k".to_string()),
+        source: Some(source_id.to_string()),
         pool_source: request.pool_source.as_str().to_string(),
         pool_file: resolved_pool_file
             .as_ref()
@@ -966,7 +1130,20 @@ fn write_intraday_screen_output_with_extra_stats(
             &prepared.db_data_gaps,
         )?;
     }
-    Ok(output_path)
+    let candidate_codes = result
+        .candidates
+        .iter()
+        .map(|candidate| candidate.code.clone())
+        .collect::<BTreeSet<_>>();
+    let selection_cache = PreparedSelectionCache::from_prepared_dataset(
+        &prepared,
+        &candidate_codes,
+        request.pick_date,
+    );
+    Ok(ScreenRunOutput {
+        candidates_path: output_path,
+        selection_cache,
+    })
 }
 
 fn missing_pick_date_rows_message(

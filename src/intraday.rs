@@ -259,6 +259,34 @@ pub fn build_intraday_market_rows_with_macd_states(
     trade_date: NaiveDate,
     macd_states: &[MacdPeriodState],
 ) -> Vec<MarketRow> {
+    build_intraday_market_rows_with_pre_closes(
+        history,
+        snapshot,
+        trade_date,
+        macd_states,
+        &BTreeMap::new(),
+    )
+}
+
+pub(crate) fn live_qfq_scale(
+    source_close: f64,
+    previous_close: f64,
+    pre_close: Option<f64>,
+) -> Option<f64> {
+    let reference = pre_close
+        .filter(|price| price.is_finite() && *price > 0.0)
+        .unwrap_or(previous_close);
+    let scale = source_close / reference;
+    (reference > 0.0 && scale.is_finite() && scale > 0.0).then_some(scale)
+}
+
+pub(crate) fn build_intraday_market_rows_with_pre_closes(
+    history: Vec<MarketRow>,
+    snapshot: &[IntradaySnapshotRow],
+    trade_date: NaiveDate,
+    macd_states: &[MacdPeriodState],
+    pre_closes: &BTreeMap<&str, f64>,
+) -> Vec<MarketRow> {
     let snapshot_codes = snapshot
         .iter()
         .map(|row| row.ts_code.as_str())
@@ -288,6 +316,26 @@ pub fn build_intraday_market_rows_with_macd_states(
         .iter()
         .filter_map(|row| (row.trade_date < trade_date).then_some(row.trade_date))
         .max();
+    let mut latest_qfq_scale_by_code = BTreeMap::<&str, (NaiveDate, f64)>::new();
+    for row in history
+        .iter()
+        .filter(|row| row.trade_date < trade_date && snapshot_codes.contains(row.ts_code.as_str()))
+    {
+        let code = row.ts_code.as_str();
+        if latest_qfq_scale_by_code
+            .get(code)
+            .is_none_or(|(date, _)| row.trade_date > *date)
+            && let Some(&source_close) = row.db_factors.get("_source_close_qfq")
+            && let Some(scale) =
+                live_qfq_scale(source_close, row.close, pre_closes.get(code).copied())
+        {
+            latest_qfq_scale_by_code.insert(code, (row.trade_date, scale));
+        }
+    }
+    let latest_qfq_scale_by_code: BTreeMap<String, f64> = latest_qfq_scale_by_code
+        .into_iter()
+        .map(|(code, (_, scale))| (code.to_owned(), scale))
+        .collect();
     let latest_structure_factors_by_code = history
         .iter()
         .filter(|row| Some(row.trade_date) == previous_trade_date)
@@ -334,8 +382,12 @@ pub fn build_intraday_market_rows_with_macd_states(
         let adj_factor = latest_adj_factor_by_code
             .get(row.ts_code.as_str())
             .map(|(_date, value)| *value);
-        if let Some(adj_factor) = adj_factor.filter(|value| value.is_finite() && *value > 0.0) {
-            let price_live_qfq = row.close * adj_factor;
+        let qfq_scale = latest_qfq_scale_by_code
+            .get(row.ts_code.as_str())
+            .copied()
+            .or(adj_factor);
+        if let Some(qfq_scale) = qfq_scale {
+            let price_live_qfq = row.close * qfq_scale;
             db_factors.insert("intraday_price_live_qfq".to_string(), price_live_qfq);
             if let Some(states) = macd_states_by_code.get(row.ts_code.as_str()) {
                 for state in states {
